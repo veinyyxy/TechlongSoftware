@@ -2,9 +2,11 @@
 
 后续工作先遵守[执行手册：主线顺序、开窗门槛与禁止偏离](aws-auto-deployment-execution-runbook.md)。下方历史阶段文字保留追溯，不构成当前执行指令或批准。
 
-## 当前主线状态：SaaS 租户首开 T3 已验收（2026-11-24，温尼伯）
+## 当前主线状态：T4.2「安装候选」进行中（2026-11-25，温尼伯）
 
-**当前唯一继续点已在 T3 验收收尾，等待用户确认后续阶段。** 按原方案完成模拟 ECS 单次启动、同进程自检、原子激活、页面回读及故障验证。T4 安装、T5 单实例真实验收分别另审，原云环境继续停费。[方案第 6.1 节](saas-first-open-ecs-migration-plan.md#61-跟踪表每次推进更新哪一行)
+T4.2「安装候选」进行中。I1 的六路径修复已锁定为本地 main 的 `3ba416ae…`。公开远端 `main` 从 `c4f73507…` 快进至该 SHA 只新增此提交，匹配两个已启用的 CI。当前唯一继续点是取得本次普通快进及两项 CI 副作用的明确批准，复核远端基线后至多推送一次并核对首次运行。镜像仓库发布和云端安装另行审批。[第 6.1 节回执](saas-first-open-ecs-migration-plan.md#t42-i1-ci-fix-lock)
+
+11 月 24 日 T4.1 验收收尾时，继续点曾停在 T4.2 开始前。 现有 Neon 18.7 测试库及本地 `SpeedFeastMain` 15.3 通过适配与合成数据导出、恢复、对账和回退。租户原订单只读，`test` schema 的合成演练对象已回滚。正式的整库基线恢复待适用 PostgreSQL 16.14 隔离目标核验。本地 SaaS 只用现有 Neon 测试库，租户服务端只用用户已有的本地数据库。确认租户库未启动时，通知用户启动，暂停依赖该库的用例，不自行启停或建库。部署到 AWS 后，SaaS 和租户 ECS 分别使用各自的私有 Amazon RDS for PostgreSQL。AWS 继续按既有安排停费。各步的等待原因、范围核对和实际证据以第 6.1 节为准。[数据库环境规则](saas-first-open-ecs-migration-plan.md#rds-migration) · [进度与范围跟踪表](saas-first-open-ecs-migration-plan.md#61-跟踪表每次推进更新哪一行)
 
 T1 同镜像双入口、T2 实例级审批和 T3 模拟 ECS 串联的离线验收均已通过。[T1 完成记录](saas-first-open-ecs-migration-plan.md#t1-完成记录2026-11-24-164542温尼伯) · [T2 完成记录](saas-first-open-ecs-migration-plan.md#t2-完成记录2026-11-24温尼伯) · [T3 完成记录](saas-first-open-ecs-migration-plan.md#t3-完成记录2026-11-24温尼伯)
 
