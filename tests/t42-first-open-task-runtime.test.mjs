@@ -5,9 +5,11 @@ import test from "node:test";
 import {
   FIRST_OPEN_TASK_ACCOUNT, FIRST_OPEN_TASK_REGION, FIRST_OPEN_TASK_CLUSTER, FIRST_OPEN_TASK_FAMILY,
   FIRST_OPEN_TASK_CONTAINER, FIRST_OPEN_TASK_ROLE, attestFirstOpenTask, readFirstOpenTaskBinding,
+  FIRST_OPEN_WEB_CHILD_FAMILY, FIRST_OPEN_WEB_CHILD_ROLE, readFirstOpenWebChildBinding,
 } from "../ops/platform-hosting-v1/first-open-task-identity.ts";
 import { createFirstOpenTaskRds } from "../ops/platform-hosting-v1/first-open-task-rds.mjs";
-import { prepareFirstOpenTaskRuntime, runPreparedFirstOpenTask } from "../ops/platform-hosting-v1/first-open-task-runtime.ts";
+import { prepareFirstOpenTaskRuntime, prepareFirstOpenWebChildRuntime, runPreparedFirstOpenTask } from "../ops/platform-hosting-v1/first-open-task-runtime.ts";
+import { CLAIM_FIRST_ONBOARDING } from "../lib/deployments/first-onboarding.ts";
 
 const now = () => 1_700_000_000_000;
 const taskArn = `arn:aws:ecs:${FIRST_OPEN_TASK_REGION}:${FIRST_OPEN_TASK_ACCOUNT}:task/techlong-sandbox-platform/${"8".repeat(32)}`;
@@ -54,6 +56,102 @@ const approval = {
 const ack = {
   ...approval, startedAt: now() - 4_000, ackAt: now() - 3_000, outcome: "acknowledged", taskArn, taskDefinitionArn,
 };
+
+function webChildFixture(execution, { wrongDigest = false, wrongRevision = false, wrongRole = false } = {}) {
+  const configJson = JSON.stringify({ ...config, version: "techlong/web-child-host/v1", family: FIRST_OPEN_WEB_CHILD_FAMILY,
+    containerName: "web", taskRoleArn: FIRST_OPEN_WEB_CHILD_ROLE });
+  const env = { ...environment(), TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_JSON: configJson,
+    TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_SHA256: createHash("sha256").update(configJson).digest("hex") };
+  const webDefinitionArn = taskDefinitionArn.replace(FIRST_OPEN_TASK_FAMILY, FIRST_OPEN_WEB_CHILD_FAMILY);
+  const pid = execution.executionId === id ? 241 : 242;
+  const tokenSha256 = execution.executionId === id ? "1".repeat(64) : "2".repeat(64);
+  const seen = [];
+  const statement = (source, fn) => ({ prepare(sql) {
+    return { bind(...args) { return { async first() { seen.push(source); return fn(sql, args); } }; } };
+  } });
+  const child = { pid, tokenSha256, async announceReady() { seen.push("ready"); } };
+  const options = {
+    env, signal: signal(), now, pause: async () => { assert.fail("terminal ACK unexpectedly polled"); },
+    async readLocal(url) {
+      return url.pathname.endsWith("/task")
+        ? { ...metadata, Family: FIRST_OPEN_WEB_CHILD_FAMILY, Containers: [{ ...metadata.Containers[0], Name: "web" }] }
+        : { ...localCredentials, RoleArn: wrongRole ? FIRST_OPEN_TASK_ROLE : FIRST_OPEN_WEB_CHILD_ROLE };
+    },
+    openRds() {
+      return { close: async () => { seen.push("closed"); }, verifyWriter: async () => {},
+        repositorySql: {}, readDb: statement("ack", (sql, args) => {
+          assert.match(sql, /e\.dispatch_kind = 'web_child'/);
+          assert.match(sql, /e\.dispatch_child_token_sha256/);
+          assert.deepEqual(args, [execution.executionId]);
+          return { ...ack, ...execution, taskDefinitionArn: wrongRevision ? taskDefinitionArn : webDefinitionArn,
+            pid, tokenSha256: wrongDigest ? "9".repeat(64) : tokenSha256 };
+        }),
+        db: statement("worker", (sql, args) => {
+          assert.match(sql, /dispatch_kind = 'web_child'/);
+          assert.match(sql, /dispatch_child_token_sha256/);
+          if (sql.startsWith("SELECT opened.id")) {
+            assert.deepEqual(args, [execution.executionId, taskArn, webDefinitionArn, pid, tokenSha256]);
+            return execution;
+          }
+          assert.equal(args.at(-2), pid);
+          assert.equal(args.at(-1), tokenSha256);
+          if (sql.startsWith("WITH approval AS MATERIALIZED")) {
+            assert.equal(args[1], execution.executionId);
+            assert.equal(args[18], taskArn);
+            return { jobId: execution.jobId };
+          }
+          assert.equal(args[0], execution.executionId);
+          return { execution_id: execution.executionId };
+        }),
+      };
+    },
+    async createResources({ approval: stored, identity }) {
+      seen.push("resources");
+      assert.deepEqual(stored, execution);
+      assert.equal(identity.taskArn, taskArn);
+      assert.equal(identity.roleArn, FIRST_OPEN_WEB_CHILD_ROLE);
+      return {
+        settings: { baselineDigest: "e".repeat(64), databaseSchemaVersion: "fixture-1", dnsTarget: "tenant.internal",
+          writeBefore: now() + 20_000 },
+        management: { databaseProfile: "full_password", config: { workerEnabled: false, applyEnabled: false,
+          environmentKey: "aws-sandbox-ca-central-1", expectedAccountId: FIRST_OPEN_TASK_ACCOUNT,
+          expectedRegion: FIRST_OPEN_TASK_REGION, workerRoleArn: FIRST_OPEN_WEB_CHILD_ROLE },
+        dependencies: { tenantExternalOperationCoordinator: {}, tenantDatabase: {} } },
+        reader: { capture: () => assert.fail("no provider calls during preparation") },
+      };
+    },
+  };
+  return { options, child, seen };
+}
+
+test("Web children bind two exact receipts on one attested host and use execution-scoped Worker fences", async () => {
+  const second = { ...approval, executionId: "exec_" + "9".repeat(32), jobId: "job_" + "8".repeat(24), instanceId: "app_other" };
+  for (const execution of [approval, second]) {
+    const f = webChildFixture(execution);
+    assert.equal(readFirstOpenWebChildBinding(f.options.env).taskRoleArn, FIRST_OPEN_WEB_CHILD_ROLE);
+    const runtime = await prepareFirstOpenWebChildRuntime(execution.executionId, f.options, f.child);
+    assert.deepEqual(f.seen, ["ready", "ack", "resources"]);
+    const fullApproval = await runtime.ports.readApproval(execution.executionId);
+    assert.equal(fullApproval.instanceId, execution.instanceId);
+    const claim = await runtime.ports.claimApproved(fullApproval, CLAIM_FIRST_ONBOARDING,
+      [execution.jobId, execution.executionId, ...Array.from({ length: 16 }, () => "binding")]);
+    assert.deepEqual(claim, { jobId: execution.jobId, executionId: execution.executionId });
+    await runtime.ports.lifecycle.record(fullApproval, { id: execution.jobId, leaseToken: "lease_fixture" },
+      { step: "database_initialization", status: "started" });
+    assert.deepEqual(runtime.ports.management.rdsAuthority.transport, "web_child");
+    await runtime.close();
+    assert.deepEqual(f.seen, ["ready", "ack", "resources", "worker", "worker", "worker", "closed"]);
+  }
+});
+
+test("Web child denies a foreign receipt, legacy revision or role before resource access", async () => {
+  for (const mismatch of [{ wrongDigest: true }, { wrongRevision: true }, { wrongRole: true }]) {
+    const f = webChildFixture(approval, mismatch);
+    await assert.rejects(prepareFirstOpenWebChildRuntime(id, f.options, f.child),
+      mismatch.wrongRole ? /TASK_ROLE_SCOPE/ : /DISPATCH_ACK_REQUIRED/);
+    assert.deepEqual(f.seen, mismatch.wrongRole ? [] : ["ready", "ack", "closed"]);
+  }
+});
 
 test("T4.2 task identity binds immutable config, ECS direct metadata, exact image and temporary role", async () => {
   const env = environment();

@@ -12,6 +12,7 @@ import { FIRST_OPEN_RDS_AUTHORITY_TABLE_ARN } from "../ops/platform-hosting-v1/f
 import { createFirstOpenRdsManagement } from "../ops/platform-hosting-v1/first-open-rds-management.ts";
 import { createFirstOpenRdsInspector } from "../ops/platform-hosting-v1/first-open-rds-inspector.ts";
 import { runFirstOpenCommand } from "../ops/platform-hosting-v1/first-open.ts";
+import { readFirstOpenWebChildResourceBinding } from "../ops/platform-hosting-v1/first-open-resources-binding.ts";
 import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, FIRST_OPEN_TASK_CLUSTER as clusterArn,
   FIRST_OPEN_TASK_FAMILY as family, FIRST_OPEN_TASK_ROLE as roleArn, FIRST_OPEN_TASK_CONTAINER as containerName } from "../ops/platform-hosting-v1/first-open-task-identity.ts";
 
@@ -24,9 +25,12 @@ const productId = "prd_restaurant_order_system", environmentId = "env_aws_sandbo
 const repoPrefix = `${account}.dkr.ecr.${region}.amazonaws.com/`, manifestDigest = `sha256:${hex("e")}`;
 const stackId = name => `arn:aws:cloudformation:${region}:${account}:stack/${name}/11111111-2222-3333-4444-555555555555`;
 const elbPrefix = `arn:aws:elasticloadbalancing:${region}:${account}:`;
+const legacyControlListenerArn = elbPrefix + "listener/app/legacy-fixture/dddddddddddddddd/eeeeeeeeeeeeeeee";
 const ingress = { albArn: elbPrefix + "loadbalancer/app/fixture/aaaaaaaaaaaaaaaa", dnsName: `internal-fixture.${region}.elb.amazonaws.com`,
   httpsListenerArn: elbPrefix + "listener/app/fixture/aaaaaaaaaaaaaaaa/1111111111111111",
-  controlListenerArn: elbPrefix + "listener/app/fixture/aaaaaaaaaaaaaaaa/2222222222222222", vpcId: "vpc-12345678", clusterArn };
+  controlListenerArn: elbPrefix + "listener/app/fixture/aaaaaaaaaaaaaaaa/2222222222222222", vpcId: "vpc-12345678", clusterArn,
+  public: { albArn: elbPrefix + "loadbalancer/app/public-fixture/bbbbbbbbbbbbbbbb", dnsName: `public-fixture.${region}.elb.amazonaws.com`,
+    canonicalHostedZoneId: "ZALBFIXTURE1", httpsListenerArn: elbPrefix + "listener/app/public-fixture/bbbbbbbbbbbbbbbb/3333333333333333" } };
 const secret = name => ({ arn: `arn:aws:secretsmanager:${region}:${account}:secret:${name}-abc123`, versionId: "d".repeat(32) });
 const trustStoreArn = elbPrefix + "truststore/fixture/cccccccccccccccc";
 const cellStackId = stackId("techlong-sandbox-cell-sandbox-1");
@@ -65,7 +69,7 @@ async function fixture() {
   const review = await reviewFirstOnboarding({ ...row, scope: fullScope, release }, undefined, "full_password");
   assert.ok(review);
   const selection = { jobId: held.jobId, instanceId: appInstanceId, workspaceId, releaseId: release.id, reviewSha256: review.reviewSha256, hostname };
-  const settings = { baselineDigest: FIRST_OPEN_BASELINE_OBJECTS.archive.sha256, databaseSchemaVersion: "fixture-v1", dnsTarget: ingress.dnsName,
+  const settings = { baselineDigest: FIRST_OPEN_BASELINE_OBJECTS.archive.sha256, databaseSchemaVersion: "fixture-v1", dnsTarget: `dualstack.${ingress.public.dnsName}`,
     writeBefore: now() + 60_000 };
   const identity = await deriveTenantResourceIdentityFromPlan({ appInstanceId, workspaceId, productId, environmentId, cellKey: desiredPlan.cellKey },
     desiredPlan.resources.tenant.database);
@@ -82,7 +86,8 @@ async function fixture() {
     runtimeSecretArn: applicationSecret.arn };
   const binding = { environmentId, status: "active", workerRoleArn: `arn:aws:iam::${account}:role/TechlongSandboxProvisionerRole`,
     cloudFormationRoleArn: `arn:aws:iam::${account}:role/TechlongSandboxCloudFormationExecutionRole`, tenantStackParameters: {
-      VpcId: ingress.vpcId, HttpsListenerArn: ingress.httpsListenerArn, ControlListenerArn: ingress.controlListenerArn, ClusterName: clusterArn,
+      VpcId: ingress.vpcId, HttpsListenerArn: ingress.public.httpsListenerArn, ControlListenerArn: legacyControlListenerArn, ClusterName: clusterArn,
+      FirstOpenPrivateHttpsListenerArn: ingress.httpsListenerArn, FirstOpenPrivateControlListenerArn: ingress.controlListenerArn,
       ControlPublicKeyValueFrom: controlPublicKey.arn, ControlIssuer: "https://techlong.cloud", SubnetIds: legacySubnets,
     } };
   const boundScope = { ...scope, deploymentId: held.deploymentId };
@@ -93,7 +98,8 @@ async function fixture() {
     inspector: { stackName: awsSandboxTenantStackName(appInstanceId), tenant, ingress, readSecret: secret("fixture/inspector-read"),
       route53Endpoint: "https://vpce-123456789-abc.route53.us-east-1.vpce.amazonaws.com", mediaPublicBaseUrl: "https://fixture.cloudfront.net",
       sampling: { cellStackId, platformStackId: stackId("techlong-sandbox-platform-hosting-v1"), apiHostname: hostname, hostedZoneId: "ZFIXTURE1",
-        cellOutputParameters: { HttpsListenerArn: "HttpsListenerArn", ControlListenerArn: "ControlListenerArn", ClusterName: "ClusterName",
+        cellOutputParameters: { HttpsListenerArn: "HttpsListenerArn", FirstOpenPrivateHttpsListenerArn: "FirstOpenPrivateHttpsListenerArn",
+          FirstOpenPrivateControlListenerArn: "FirstOpenPrivateControlListenerArn", ClusterName: "ClusterName",
           SubnetIds: privateOutput },
         database: { identifier: dbInstanceIdentifier, kind: "instance", profile: "full_password", schemaVersion: "fixture-v1" },
         secrets: [{ ...applicationSecret }, { ...controlPublicKey }], persistence: { bucket: "fixture-private-media", providerVariable: "IMAGE_STORAGE_PROVIDER",
@@ -168,18 +174,31 @@ async function fixture() {
       assert.equal(endpoint, pin.inspector.route53Endpoint);
       assert.equal(typeof credentials, "function");
       return { async caller() { calls.push("task-role"); return { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/TechlongSandboxFirstOpenTaskRole/fixture` }; },
-        async read(service, action) {
+        async read(service, action, input) {
           calls.push(`${service}/${action}`);
           if (action === "describe-stacks") return { Stacks: [{ StackId: cellStackId, StackStatus: "CREATE_COMPLETE", Outputs: [
-            ["VpcId", ingress.vpcId], ["HttpsListenerArn", ingress.httpsListenerArn], ["ControlListenerArn", ingress.controlListenerArn], ["ClusterName", clusterArn],
+            ["VpcId", ingress.vpcId], ["HttpsListenerArn", ingress.public.httpsListenerArn], ["ControlListenerArn", legacyControlListenerArn],
+            ["FirstOpenPrivateHttpsListenerArn", ingress.httpsListenerArn], ["FirstOpenPrivateControlListenerArn", ingress.controlListenerArn], ["ClusterName", clusterArn],
             ["SubnetIds", legacySubnets], [privateOutput, privateSubnetIds.join(",")],
           ].map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] };
           if (action === "get-template") return { TemplateBody: JSON.stringify(cellTemplate) };
-          if (action === "describe-load-balancers") return { LoadBalancers: [{ LoadBalancerArn: ingress.albArn, Scheme: "internal", DNSName: ingress.dnsName, VpcId: ingress.vpcId }] };
-          if (action === "describe-listeners") return { Listeners: [[ingress.httpsListenerArn, 443], [ingress.controlListenerArn, 8443]].map(([ListenerArn, Port]) => ({
-            ListenerArn, Port, Protocol: "HTTPS", LoadBalancerArn: ingress.albArn,
-            MutualAuthentication: { Mode: "verify", TrustStoreArn: trustStoreArn, TrustStoreAssociationStatus: "active" },
-          })) };
+          if (action === "describe-load-balancers") {
+            assert.deepEqual(input, { LoadBalancerArns: [ingress.public.albArn, ingress.albArn] });
+            return { LoadBalancers: [
+              { LoadBalancerArn: ingress.public.albArn, Scheme: "internet-facing", DNSName: ingress.public.dnsName,
+                VpcId: ingress.vpcId, Type: "application", CanonicalHostedZoneId: ingress.public.canonicalHostedZoneId, State: { Code: "active" } },
+              { LoadBalancerArn: ingress.albArn, Scheme: "internal", DNSName: ingress.dnsName, VpcId: ingress.vpcId, Type: "application", State: { Code: "active" } },
+            ] };
+          }
+          if (action === "describe-listeners") {
+            assert.deepEqual(input, { ListenerArns: [ingress.public.httpsListenerArn, ingress.httpsListenerArn, ingress.controlListenerArn] });
+            return { Listeners: [
+              { ListenerArn: ingress.public.httpsListenerArn, Port: 443, Protocol: "HTTPS", LoadBalancerArn: ingress.public.albArn },
+              { ListenerArn: ingress.httpsListenerArn, Port: 443, Protocol: "HTTPS", LoadBalancerArn: ingress.albArn },
+              { ListenerArn: ingress.controlListenerArn, Port: 8443, Protocol: "HTTPS", LoadBalancerArn: ingress.albArn,
+                MutualAuthentication: { Mode: "verify", TrustStoreArn: trustStoreArn, TrustStoreAssociationStatus: "active" } },
+            ] };
+          }
           if (action === "describe-db-instances") return { DBInstances: [{ DBInstanceArn: `arn:aws:rds:${region}:${account}:db:${dbInstanceIdentifier}`,
             DbiResourceId: tenant.dbiResourceId, Engine: "postgres", EngineVersion: "16.14", DBInstanceStatus: "available", PubliclyAccessible: false,
             StorageEncrypted: true, DeletionProtection: true, Endpoint: { Address: host, Port: 5432 }, DBSubnetGroup: { VpcId: ingress.vpcId },
@@ -192,6 +211,19 @@ async function fixture() {
     env: { ...env, ...pinEnv("TECHLONG_FIRST_OPEN_RESOURCES", adjusted) } });
   return { pin, env, options, calls, start, executionId, claimAttempts: () => claimAttempts };
 }
+
+test("one Web host selects exactly the approved job from its immutable reviewed resources", async () => {
+  const { pin } = await fixture();
+  const second = { ...pin, selection: { ...pin.selection, jobId: "job_" + "8".repeat(24), instanceId: "app_other" } };
+  const env = pinEnv("TECHLONG_FIRST_OPEN_WEB_CHILD_RESOURCES", [pin, second]);
+  assert.deepEqual(readFirstOpenWebChildResourceBinding(env, pin.selection), pin);
+  assert.deepEqual(readFirstOpenWebChildResourceBinding(env, second.selection), second);
+  assert.throws(() => readFirstOpenWebChildResourceBinding(env, { ...pin.selection, reviewSha256: "a".repeat(64) }), /BINDING_SCOPE/);
+  assert.throws(() => readFirstOpenWebChildResourceBinding({ ...env, TECHLONG_FIRST_OPEN_WEB_CHILD_RESOURCES_SHA256: "0".repeat(64) },
+    pin.selection), /BINDING_SCOPE/);
+  assert.throws(() => readFirstOpenWebChildResourceBinding(pinEnv("TECHLONG_FIRST_OPEN_WEB_CHILD_RESOURCES", [pin, { ...pin }]),
+    pin.selection), /BINDING_SCOPE/);
+});
 
 test("existing opening command assembles production ports for the exact local fixture and reaches the single claim boundary", async () => {
   const f = await fixture();
@@ -241,4 +273,19 @@ test("the version-pinned public signing key must match the private signer's revi
   assert.ok(f.calls.includes("public-key-version"));
   assert.ok(!f.calls.includes("writer"));
   assert.equal(f.calls.at(-1), "close");
+});
+
+test("the opening command rejects a private customer alias target or a substituted public ALB before provider reads or claim", async () => {
+  for (const change of [
+    pin => { pin.settings.dnsTarget = pin.inspector.ingress.dnsName; },
+    pin => { pin.inspector.ingress.public.albArn = pin.inspector.ingress.albArn; },
+    pin => { pin.inspector.ingress.public.httpsListenerArn = pin.inspector.ingress.httpsListenerArn; },
+  ]) {
+    const f = await fixture();
+    const pin = structuredClone(f.pin);
+    change(pin);
+    await assert.rejects(f.start(pin), /ECS_FIRST_OPEN_RESOURCE_BINDING/);
+    assert.equal(f.claimAttempts(), 0);
+    assert.ok(!f.calls.includes("writer") && !f.calls.includes("task-role"));
+  }
 });

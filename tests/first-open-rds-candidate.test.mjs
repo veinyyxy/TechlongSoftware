@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderFirstOpenRdsCandidate } from "../ops/aws-sandbox/first-open-rds-candidate.mjs";
+import { renderFirstOpenRdsCandidate, renderFirstOpenSharedRdsCandidate } from "../ops/aws-sandbox/first-open-rds-candidate.mjs";
+import { sharedRdsTenantNames } from "../lib/deployments/execution/first-open-shared-rds.mjs";
+import { firstOnboardingExpressNames } from "../lib/deployments/first-onboarding.ts";
 
 function fixture() {
   const target = (vpcId, databaseName, subnetPrefix, applicationSecurityGroups) => ({
@@ -58,4 +60,92 @@ test("T4.2 RDS fragments reject public or unmatched routes, AZs, databases and c
     change(input);
     assert.throws(() => renderFirstOpenRdsCandidate(input), reason);
   }
+});
+
+const stableIdentityHash = "3a".repeat(32);
+const tenant = sharedRdsTenantNames(stableIdentityHash);
+function sharedFixture() {
+  const { control } = fixture();
+  return { vpcId: control.subnets[0].vpcId, subnets: control.subnets, kmsKeyArn: control.kmsKeyArn,
+    webGroupId: { "Fn::GetAtt": ["FirstOpenPlatformWebSecurityGroup", "GroupId"] },
+    tenantApiGroupId: { "Fn::GetAtt": ["FirstOpenSharedTenantSecurityGroup", "GroupId"] },
+    tenantIdentity: { stableIdentityHash, databaseName: tenant.database, roleName: tenant.applicationRole } };
+}
+
+test("shared baseline creates one platform-owned PostgreSQL instance and a pair of logical database names", () => {
+  const input = sharedFixture();
+  const plan = renderFirstOpenSharedRdsCandidate(input);
+  assert.equal(plan.installationAuthorized, false);
+  assert.equal(plan.databasePlan.installationAuthorized, false);
+  assert.equal(plan.platform.ownerStack, "techlong-sandbox-platform-hosting-v1");
+  assert.equal(Object.values(plan.platform.Resources).filter(({ Type }) => Type === "AWS::RDS::DBInstance").length, 1);
+  const { FirstOpenPostgresDatabase: instance, FirstOpenPostgresParameters: parameters, FirstOpenPostgresSubnetGroup: subnets,
+    FirstOpenPostgresSecurityGroup: group, FirstOpenPostgresIngressWeb: web, FirstOpenPostgresIngressTenantApi: api } = plan.platform.Resources;
+  assert.deepEqual([instance.Properties.DBInstanceIdentifier, instance.Properties.EngineVersion, instance.Properties.DBInstanceClass,
+    instance.Properties.DBName, instance.Properties.AllocatedStorage, instance.Properties.Port, instance.Properties.MultiAZ,
+    instance.Properties.PubliclyAccessible, instance.Properties.DeletionProtection, instance.Properties.BackupRetentionPeriod],
+  ["techlong-sandbox-control-pg16", "16.14", "db.t4g.micro", "techlong_control", "20", 5432, false, false, true, 1]);
+  assert.ok([instance, parameters, subnets, group].every(resource =>
+    resource.DeletionPolicy === "Retain" && resource.UpdateReplacePolicy === "Retain"));
+  assert.deepEqual(parameters.Properties.Parameters, { "rds.force_ssl": "1" });
+  assert.equal(group.Properties.VpcId, input.vpcId);
+  assert.deepEqual([web, api].map(resource => resource.Properties), [input.webGroupId, input.tenantApiGroupId].map(source => ({
+    GroupId: { "Fn::GetAtt": ["FirstOpenPostgresSecurityGroup", "GroupId"] }, IpProtocol: "tcp", FromPort: 5432,
+    ToPort: 5432, SourceSecurityGroupId: source,
+  })));
+  assert.deepEqual(plan.platform.Outputs.FirstOpenPostgresHost.Value, { "Fn::GetAtt": ["FirstOpenPostgresDatabase", "Endpoint.Address"] });
+  assert.equal(plan.platform.Outputs.FirstOpenPostgresControlDatabase.Value, "techlong_control");
+  assert.equal(plan.platform.Outputs.FirstOpenPostgresTenantDatabase.Value, tenant.database);
+  assert.equal(plan.databasePlan.tenant.database, tenant.database);
+});
+
+test("shared RDS plan isolates logical database access and makes the tenant-only withdrawal non-destructive", () => {
+  const { databasePlan: plan } = renderFirstOpenSharedRdsCandidate(sharedFixture());
+  const provision = plan.installDatabaseBoundary;
+  for (const database of [plan.control.database, plan.tenant.database]) {
+    assert.ok(provision.includes(`REVOKE CONNECT, TEMPORARY ON DATABASE "${database}" FROM PUBLIC`));
+  }
+  assert.match(plan.createTenantDatabase.preflightSql, /FIRST_OPEN_SHARED_RDS_DATABASE_OCCUPIED/);
+  assert.match(plan.createTenantDatabase.preflightSql, /^BEGIN READ ONLY;/);
+  assert.match(plan.createTenantDatabase.sql, /CREATE DATABASE "tenant_[a-f0-9]{16}_db" WITH OWNER "tenant_[a-f0-9]{16}_owner" TEMPLATE template0 ALLOW_CONNECTIONS false/);
+  assert.equal(plan.createTenantDatabase.transaction, false);
+  assert.ok(provision.includes(`REVOKE ALL PRIVILEGES ON DATABASE "techlong_control" FROM ${plan.tenant.roles.map(name => `"${name}"`).join(", ")}`));
+  assert.ok(plan.tenant.roles.every(role => !plan.control.roles.includes(role)));
+  assert.match(plan.verifyDatabaseBoundary, /has_database_privilege\(r.oid, 'techlong_control', 'CONNECT'\)/);
+  assert.match(plan.verifyDatabaseBoundary, /FIRST_OPEN_SHARED_RDS_CROSS_DATABASE_CONNECT/);
+  assert.match(plan.verifyDatabaseBoundary, /^BEGIN READ ONLY;/);
+  assert.equal(plan.enablePreparedLogins.requiresApprovedFixedSecretVersions, true);
+  assert.equal(plan.withdrawTenant.requiresConfirmedTenantDrain, true);
+  const withdraw = plan.withdrawTenant.sql;
+  assert.match(withdraw, /FIRST_OPEN_SHARED_RDS_TENANT_NOT_DRAINED/);
+  assert.ok(withdraw.includes(`ALTER DATABASE "${tenant.database}" ALLOW_CONNECTIONS false`));
+  assert.ok(plan.tenant.roles.every(role => withdraw.includes(`ALTER ROLE "${role}" NOLOGIN`)));
+  assert.doesNotMatch(withdraw, /\b(DROP|TRUNCATE|DELETE|UPDATE)\b|\b(?:ALTER|REVOKE|GRANT)\b[^\n]*"techlong_control"/);
+  assert.doesNotMatch(withdraw, new RegExp(sharedRdsTenantNames("9c".repeat(32)).database));
+});
+
+test("shared RDS rejects public subnets, foreign VPC, invalid source group and alternate tenant identity", () => {
+  for (const alter of [
+    input => { input.subnets[0].ipv4DefaultRoutePresent = true; },
+    input => { input.subnets[0].vpcId = "vpc-00000000"; },
+    input => { input.subnets[0].availabilityZone = input.subnets[1].availabilityZone; },
+    input => { input.webGroupId["Fn::GetAtt"][0] = "ForeignGroup"; },
+    input => { input.tenantApiGroupId = "0.0.0.0/0"; },
+    input => { input.tenantIdentity.databaseName = "techlong_control"; },
+    input => { input.tenantIdentity.roleName = sharedRdsTenantNames("cd".repeat(32)).applicationRole; },
+  ]) {
+    const input = sharedFixture();
+    alter(input);
+    assert.throws(() => renderFirstOpenSharedRdsCandidate(input), /FIRST_OPEN_(?:SHARED_RDS|RDS_)/);
+  }
+});
+
+test("shared first-open identity matches the frozen names used by the existing held planner", async () => {
+  const previous = await firstOnboardingExpressNames({ appInstanceId: "instance_fixture", workspaceId: "workspace_fixture",
+    productId: "prd_restaurant_order_system", environmentId: "env_aws_sandbox_ca_central_1", cellKey: "cell-sandbox-1" });
+  const input = sharedFixture();
+  input.tenantIdentity = { stableIdentityHash: previous.stableIdentity, databaseName: previous.databaseName, roleName: previous.roleName };
+  const { databasePlan } = renderFirstOpenSharedRdsCandidate(input);
+  assert.equal(databasePlan.tenant.database, previous.databaseName);
+  assert.equal(databasePlan.applicationRole, previous.roleName);
 });

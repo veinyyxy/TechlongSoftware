@@ -1,8 +1,13 @@
 import type { DeploymentExecutionBinding, SharedCellSecurityPreflightPort } from "../../lib/deployments/execution/contracts.ts";
-import { FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT, isFirstOpenRdsPrivateSubnetIds } from "../../lib/deployments/execution/first-open-tenant-network.ts";
+import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT, FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT,
+  FIRST_OPEN_SHARED_ALB_ARN_OUTPUT, FIRST_OPEN_SHARED_ALB_DNS_OUTPUT, FIRST_OPEN_SHARED_ALB_SECURITY_GROUP_OUTPUT, FIRST_OPEN_SHARED_ALB_ZONE_OUTPUT,
+  FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT, FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT,
+  FIRST_OPEN_SHARED_WEB_TARGET_GROUP_OUTPUT, FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT, isFirstOpenPublicSubnetIds,
+  isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds, isFirstOpenSharedIngress, type FirstOpenSharedIngress } from "../../lib/deployments/execution/first-open-tenant-network.ts";
 import { sha256Hex } from "../../lib/deployments/execution/hash.ts";
 import type { SingleDeploymentClaimScope } from "../../lib/deployments/execution/single-deployment-scope.ts";
 import type { SupervisedCleanupReadinessPort } from "../../lib/deployments/execution/single-tenant-workload-strategy.ts";
+import { assertFirstOpenSharedListenerRoster } from "../../lib/deployments/releases/sampling.ts";
 import { createFirstOpenInspectorSdk } from "./first-open-inspector-sdk.ts";
 import type { FirstOpenRdsInspectorMaterial } from "./first-open-rds-inspector.ts";
 import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region } from "./first-open-task-identity.ts";
@@ -12,7 +17,8 @@ type Tenant = Omit<FirstOpenRdsInspectorMaterial["tenant"], "databaseUrl">;
 export type FirstOpenCellBinding = {
   templateSha256: string;
   parametersSha256: string;
-  privateSubnetIds: readonly string[];
+  privateSubnetIds?: readonly string[];
+  publicSubnetIds?: readonly string[];
   trustStoreArn: string;
   cleanup: { scopeSha256: string; reviewSha256: string; permissionsEvidenceSha256: string; observedAt: number;
     validUntil: number; expiresAt: number; responsibleCallerArn: "arn:aws:iam::402010193138:user/techlong-sandbox-dev" };
@@ -24,19 +30,66 @@ const trustedRole = `arn:aws:iam::${account}:role/TechlongSandboxProvisionerRole
 const executionRole = `arn:aws:iam::${account}:role/TechlongSandboxCloudFormationExecutionRole`;
 const splitSubnetIds = (value: string) => value.split(",").map(id => id.trim());
 
+export const sharedCellOutputParameters = { ClusterName: "ClusterName", HttpsListenerArn: "HttpsListenerArn",
+  ControlListenerArn: "ControlListenerArn", VpcId: "VpcId", TaskSecurityGroupId: "TaskSecurityGroupId",
+  SubnetIds: FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT } as const;
+
+type ObservedStack = { StackId?: string; StackStatus?: string; Outputs?: { OutputKey?: string; OutputValue?: string }[] };
+type ObserveStacks = { Stacks?: ObservedStack[]; NextToken?: string };
+
+export function assertFirstOpenSharedStackOutputs(observed: ObserveStacks, stackId: string, which: "platform" | "cell",
+  ingress: FirstOpenSharedIngress, publicSubnetIds: readonly string[], tenant: Tenant) {
+  const stack = observed.Stacks?.[0];
+  if (observed.NextToken || observed.Stacks?.length !== 1 || stack?.StackId !== stackId || !healthyStacks.includes(stack.StackStatus ?? "")) {
+    throw Error("ECS_FIRST_OPEN_SHARED_STACK_UNVERIFIED");
+  }
+  const pinned = {
+    [FIRST_OPEN_SHARED_ALB_ARN_OUTPUT]: ingress.albArn, [FIRST_OPEN_SHARED_ALB_DNS_OUTPUT]: ingress.dnsName,
+    [FIRST_OPEN_SHARED_ALB_ZONE_OUTPUT]: ingress.canonicalHostedZoneId, [FIRST_OPEN_SHARED_ALB_SECURITY_GROUP_OUTPUT]: ingress.albSecurityGroupId,
+    [FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT]: ingress.httpsListenerArn, [FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT]: ingress.controlListenerArn,
+    [FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT]: publicSubnetIds.join(","),
+    ...(which === "platform" ? {
+      FirstOpenSharedVpcId: ingress.vpcId, [FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT]: ingress.tenantSecurityGroupId,
+      [FIRST_OPEN_SHARED_WEB_TARGET_GROUP_OUTPUT]: ingress.webTargetGroupArn,
+      FirstOpenPostgresInstanceIdentifier: tenant.dbInstanceIdentifier, FirstOpenPostgresHost: tenant.host,
+      FirstOpenPostgresResourceId: tenant.dbiResourceId, FirstOpenPostgresPort: "5432", FirstOpenPostgresControlDatabase: "techlong_control",
+      FirstOpenPostgresTenantDatabase: tenant.database,
+    } : { VpcId: ingress.vpcId, HttpsListenerArn: ingress.httpsListenerArn, ControlListenerArn: ingress.controlListenerArn,
+      TaskSecurityGroupId: ingress.tenantSecurityGroupId }),
+  };
+  const output = (name: string) => stack.Outputs?.filter(row => row.OutputKey === name).map(row => row.OutputValue) ?? [];
+  for (const [name, value] of Object.entries(pinned)) {
+    const entries = output(name);
+    if (entries.length !== 1 || entries[0] !== value) throw Error("ECS_FIRST_OPEN_SHARED_STACK_OUTPUT_UNVERIFIED");
+  }
+  if (which === "cell") {
+    const cluster = output("ClusterName");
+    if (cluster.length !== 1 || ![cluster[0], `arn:aws:ecs:${region}:${account}:cluster/${cluster[0]}`].includes(ingress.clusterArn)) {
+      throw Error("ECS_FIRST_OPEN_SHARED_STACK_OUTPUT_UNVERIFIED");
+    }
+  }
+}
+
 export async function bindFirstOpenRdsCell(input: {
   pin: FirstOpenCellBinding; scope: SingleDeploymentClaimScope; cellStackId: string; ingress: FirstOpenRdsInspectorMaterial["ingress"];
-  tenant: Tenant; cellOutputParameters: Record<string, string>; writeBefore: number; now: () => number; read: Reader;
+  platformStackId?: string; tenant: Tenant; cellOutputParameters: Record<string, string>; writeBefore: number; now: () => number; read: Reader;
 }) {
-  const { pin, scope, cellStackId, ingress, tenant, cellOutputParameters, writeBefore, now, read } = input;
+  const { pin, scope, cellStackId, platformStackId, ingress, tenant, cellOutputParameters, writeBefore, now, read } = input;
   const { cleanup } = pin;
+  const shared = isFirstOpenSharedIngress(ingress) ? ingress : undefined;
+  const legacy = isFirstOpenRdsIngress(ingress) ? ingress : undefined;
   const check = (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (now() >= writeBefore || now() < cleanup.observedAt || now() >= cleanup.validUntil || cleanup.expiresAt <= now() + 5 * 60_000) {
       throw Error("ECS_FIRST_OPEN_CELL_EVIDENCE_WINDOW");
     }
   };
-  if (!isFirstOpenRdsPrivateSubnetIds(pin.privateSubnetIds) || cellOutputParameters.SubnetIds !== FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT ||
+  if ((!shared && !legacy) || (shared ? !isFirstOpenPublicSubnetIds(pin.publicSubnetIds) || pin.privateSubnetIds !== undefined ||
+    typeof platformStackId !== "string" || !/^arn:aws:cloudformation:ca-central-1:402010193138:stack\/techlong-sandbox-platform-hosting-v1\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(platformStackId) ||
+    Object.keys(cellOutputParameters).length !== Object.keys(sharedCellOutputParameters).length ||
+    Object.entries(sharedCellOutputParameters).some(([key, value]) => cellOutputParameters[key] !== value) :
+    !isFirstOpenRdsPrivateSubnetIds(pin.privateSubnetIds) || pin.publicSubnetIds !== undefined ||
+    cellOutputParameters.SubnetIds !== FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT) ||
     ![pin.templateSha256, pin.parametersSha256, cleanup.reviewSha256, cleanup.permissionsEvidenceSha256].every(v => sha.test(v)) ||
     cleanup.scopeSha256 !== await sha256Hex(scope) || cleanup.responsibleCallerArn !== cleanupCaller ||
     ![cleanup.observedAt, cleanup.validUntil, cleanup.expiresAt].every(Number.isSafeInteger) || cleanup.observedAt > now() ||
@@ -45,8 +98,10 @@ export async function bindFirstOpenRdsCell(input: {
     !/^arn:aws:elasticloadbalancing:ca-central-1:402010193138:truststore\/[A-Za-z0-9-]+\/[a-f0-9]{16}$/.test(pin.trustStoreArn)) {
     throw Error("ECS_FIRST_OPEN_CELL_EVIDENCE_SCOPE");
   }
-  const privateSubnetIds = [...pin.privateSubnetIds];
+  const privateSubnetIds = [...(pin.privateSubnetIds ?? [])];
+  const publicSubnetIds = [...(pin.publicSubnetIds ?? [])];
   const privateSubnetCsv = privateSubnetIds.join(",");
+  const publicHttpsArn = shared?.httpsListenerArn ?? legacy!.public.httpsListenerArn;
 
   const checkBinding = async (binding: DeploymentExecutionBinding | null) => {
     if (binding?.status !== "active" || binding.environmentId !== scope.environmentId || binding.workerRoleArn !== trustedRole ||
@@ -55,44 +110,52 @@ export async function bindFirstOpenRdsCell(input: {
     }
     const p = binding.tenantStackParameters;
     const legacySubnetIds = typeof p.SubnetIds === "string" ? splitSubnetIds(p.SubnetIds) : [];
-    if (p.VpcId !== ingress.vpcId || p.HttpsListenerArn !== ingress.httpsListenerArn || p.ControlListenerArn !== ingress.controlListenerArn ||
+    if (p.VpcId !== ingress.vpcId || p.HttpsListenerArn !== publicHttpsArn ||
       ![p.ClusterName, `arn:aws:ecs:${region}:${account}:cluster/${p.ClusterName}`].includes(ingress.clusterArn) ||
-      legacySubnetIds.length < 2 || legacySubnetIds.length > 6 || new Set(legacySubnetIds).size !== legacySubnetIds.length ||
-      legacySubnetIds.some(id => !/^subnet-[a-f0-9]{8,17}$/.test(id) || privateSubnetIds.includes(id))) {
+      (shared ? p.ControlListenerArn !== shared.controlListenerArn || p.TaskSecurityGroupId !== shared.tenantSecurityGroupId ||
+        legacySubnetIds.join(",") !== publicSubnetIds.join(",") :
+        legacySubnetIds.length < 2 || legacySubnetIds.length > 6 || new Set(legacySubnetIds).size !== legacySubnetIds.length ||
+        legacySubnetIds.some(id => !/^subnet-[a-f0-9]{8,17}$/.test(id) || privateSubnetIds.includes(id)))) {
       throw Error("ECS_FIRST_OPEN_CELL_BINDING_CHANGED");
     }
   };
   async function observeStack(parameters: DeploymentExecutionBinding["tenantStackParameters"], signal: AbortSignal) {
     check(signal);
-    const result = await read("cloudformation", "describe-stacks", { StackName: cellStackId }, signal) as {
-      Stacks?: { StackId?: string; StackStatus?: string; Outputs?: { OutputKey?: string; OutputValue?: string }[] }[];
-    };
+    const result = await read("cloudformation", "describe-stacks", { StackName: cellStackId }, signal) as ObserveStacks;
     const stack = result.Stacks?.[0];
-    if (result.Stacks?.length !== 1 || stack?.StackId !== cellStackId || !healthyStacks.includes(stack.StackStatus ?? "")) {
+    if (result.NextToken || result.Stacks?.length !== 1 || stack?.StackId !== cellStackId || !healthyStacks.includes(stack.StackStatus ?? "")) {
       throw Error("ECS_FIRST_OPEN_CELL_STACK_UNVERIFIED");
     }
     const outputs = stack.Outputs ?? [];
     const out = (name: string) => outputs.filter(x => x.OutputKey === name).map(x => x.OutputValue);
-    for (const [name, value] of [["VpcId", ingress.vpcId], ["HttpsListenerArn", ingress.httpsListenerArn], ["ControlListenerArn", ingress.controlListenerArn]]) {
-      const observed = out(name);
-      if (observed.length !== 1 || observed[0] !== value) throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
-    }
-    const cluster = out("ClusterName");
-    if (cluster.length !== 1 || ![cluster[0], `arn:aws:ecs:${region}:${account}:cluster/${cluster[0]}`].includes(ingress.clusterArn)) {
-      throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
-    }
-    const legacySubnets = out("SubnetIds");
-    const privateSubnets = out(FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT);
-    if (legacySubnets.length !== 1 || typeof legacySubnets[0] !== "string" || typeof parameters.SubnetIds !== "string" ||
-      splitSubnetIds(legacySubnets[0]).sort().join(",") !== splitSubnetIds(parameters.SubnetIds).sort().join(",") ||
-      privateSubnets.length !== 1 || privateSubnets[0] !== privateSubnetCsv) {
-      throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
-    }
-    for (const name of Object.keys(cellOutputParameters)) {
-      if (name === "SubnetIds") continue;
-      const values = out(name), expected = parameters[name];
-      if (values.length !== 1 || !values[0] || !expected || values[0] !== expected) {
+    if (shared) {
+      assertFirstOpenSharedStackOutputs(result, cellStackId, "cell", shared, publicSubnetIds, tenant);
+      const platform = await read("cloudformation", "describe-stacks", { StackName: platformStackId }, signal) as ObserveStacks;
+      assertFirstOpenSharedStackOutputs(platform, platformStackId!, "platform", shared, publicSubnetIds, tenant);
+    } else {
+      const pinnedOutputs: Record<string, string> = { VpcId: ingress.vpcId, HttpsListenerArn: publicHttpsArn,
+        [FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT]: ingress.httpsListenerArn, [FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT]: ingress.controlListenerArn };
+      for (const [name, value] of Object.entries(pinnedOutputs)) {
+        const observed = out(name);
+        if (observed.length !== 1 || observed[0] !== value) throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
+      }
+      const cluster = out("ClusterName");
+      if (cluster.length !== 1 || ![cluster[0], `arn:aws:ecs:${region}:${account}:cluster/${cluster[0]}`].includes(ingress.clusterArn)) {
         throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
+      }
+      const legacySubnets = out("SubnetIds");
+      const privateSubnets = out(FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT);
+      if (legacySubnets.length !== 1 || typeof legacySubnets[0] !== "string" || typeof parameters.SubnetIds !== "string" ||
+        splitSubnetIds(legacySubnets[0]).sort().join(",") !== splitSubnetIds(parameters.SubnetIds).sort().join(",") ||
+        privateSubnets.length !== 1 || privateSubnets[0] !== privateSubnetCsv) {
+        throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
+      }
+      for (const [name, output] of Object.entries(cellOutputParameters)) {
+        if (name === "SubnetIds") continue;
+        const values = out(output), expected = pinnedOutputs[output] ?? parameters[name];
+        if (values.length !== 1 || !values[0] || !expected || values[0] !== expected) {
+          throw Error("ECS_FIRST_OPEN_CELL_OUTPUT_UNVERIFIED");
+        }
       }
     }
     const { TemplateBody } = await read("cloudformation", "get-template", { StackName: cellStackId, TemplateStage: "Original" }, signal) as { TemplateBody?: unknown };
@@ -103,21 +166,31 @@ export async function bindFirstOpenRdsCell(input: {
   async function observeSecurity(binding: DeploymentExecutionBinding, signal: AbortSignal) {
     await observeStack(binding.tenantStackParameters, signal);
     const [alb, listeners, db] = await Promise.all([
-      read("elbv2", "describe-load-balancers", { LoadBalancerArns: [ingress.albArn] }, signal),
-      read("elbv2", "describe-listeners", { ListenerArns: [ingress.httpsListenerArn, ingress.controlListenerArn] }, signal),
+      read("elbv2", "describe-load-balancers", { LoadBalancerArns: shared ? [shared.albArn] : [legacy!.public.albArn, ingress.albArn] }, signal),
+      read("elbv2", "describe-listeners", { ListenerArns: shared ? [shared.httpsListenerArn, shared.controlListenerArn] :
+        [publicHttpsArn, ingress.httpsListenerArn, ingress.controlListenerArn] }, signal),
       read("rds", "describe-db-instances", { DBInstanceIdentifier: tenant.dbInstanceIdentifier }, signal),
-    ]) as [{ LoadBalancers?: { LoadBalancerArn?: string; Scheme?: string; DNSName?: string; VpcId?: string }[] },
+    ]) as [{ LoadBalancers?: { LoadBalancerArn?: string; Scheme?: string; DNSName?: string; VpcId?: string; Type?: string;
+      CanonicalHostedZoneId?: string; State?: { Code?: string }; SecurityGroups?: string[];
+      AvailabilityZones?: { ZoneName?: string; SubnetId?: string }[] }[]; NextMarker?: string },
       { Listeners?: { ListenerArn?: string; LoadBalancerArn?: string; Port?: number; Protocol?: string;
-        MutualAuthentication?: { Mode?: string; TrustStoreArn?: string; TrustStoreAssociationStatus?: string } }[] },
+        DefaultActions?: { Type?: string; FixedResponseConfig?: { StatusCode?: string } }[];
+        MutualAuthentication?: { Mode?: string; TrustStoreArn?: string; TrustStoreAssociationStatus?: string; IgnoreClientCertificateExpiry?: boolean } }[]; NextMarker?: string },
       { Marker?: string; DBInstances?: { DBInstanceArn?: string; DbiResourceId?: string; Engine?: string; EngineVersion?: string;
         DBInstanceStatus?: string; PubliclyAccessible?: boolean; StorageEncrypted?: boolean; DeletionProtection?: boolean;
         Endpoint?: { Address?: string; Port?: number }; DBSubnetGroup?: { VpcId?: string } }[] }];
-    const loadBalancer = alb.LoadBalancers?.[0];
+    const loadBalancer = alb.LoadBalancers?.find(lb => lb.LoadBalancerArn === ingress.albArn);
+    const publicAlb = alb.LoadBalancers?.find(lb => lb.LoadBalancerArn === (shared?.albArn ?? legacy!.public.albArn));
+    const publicHttps = listeners.Listeners?.find(l => l.ListenerArn === publicHttpsArn);
     const https = listeners.Listeners?.find(l => l.ListenerArn === ingress.httpsListenerArn);
     const control = listeners.Listeners?.find(l => l.ListenerArn === ingress.controlListenerArn);
     const database = db.DBInstances?.[0];
-    if (alb.LoadBalancers?.length !== 1 || loadBalancer?.LoadBalancerArn !== ingress.albArn || loadBalancer.Scheme !== "internal" ||
-      loadBalancer.DNSName !== ingress.dnsName || loadBalancer.VpcId !== ingress.vpcId || listeners.Listeners?.length !== 2 ||
+    if (alb.NextMarker || alb.LoadBalancers?.length !== (shared ? 1 : 2) || loadBalancer?.Scheme !== (shared ? "internet-facing" : "internal") ||
+      loadBalancer.DNSName !== ingress.dnsName || publicAlb?.Scheme !== "internet-facing" || publicAlb.DNSName !== (shared?.dnsName ?? legacy!.public.dnsName) ||
+      publicAlb.CanonicalHostedZoneId !== (shared?.canonicalHostedZoneId ?? legacy!.public.canonicalHostedZoneId) ||
+      ![publicAlb, loadBalancer].every(lb => lb.VpcId === ingress.vpcId && lb.Type === "application" && lb.State?.Code === "active") ||
+      listeners.NextMarker || listeners.Listeners?.length !== (shared ? 2 : 3) || publicHttps?.Port !== 443 || publicHttps.Protocol !== "HTTPS" ||
+      publicHttps.LoadBalancerArn !== publicAlb.LoadBalancerArn || (publicHttps.MutualAuthentication && publicHttps.MutualAuthentication.Mode !== "off") ||
       ![https, control].every(l => l?.Protocol === "HTTPS" && l.LoadBalancerArn === ingress.albArn) || https?.Port !== 443 ||
       control?.Port !== 8443 || control.MutualAuthentication?.Mode !== "verify" || control.MutualAuthentication.TrustStoreArn !== pin.trustStoreArn ||
       control.MutualAuthentication.TrustStoreAssociationStatus !== "active" || db.Marker || db.DBInstances?.length !== 1 ||
@@ -126,9 +199,21 @@ export async function bindFirstOpenRdsCell(input: {
       database.DBInstanceStatus !== "available" || database.PubliclyAccessible !== false || database.StorageEncrypted !== true ||
       database.DeletionProtection !== true || database.DBSubnetGroup?.VpcId !== ingress.vpcId || database.Endpoint?.Address !== tenant.host ||
       database.Endpoint.Port !== 5432) throw Error("ECS_FIRST_OPEN_CELL_SECURITY_UNVERIFIED");
+    if (shared) {
+      if (loadBalancer.SecurityGroups?.length !== 1 || loadBalancer.SecurityGroups[0] !== shared.albSecurityGroupId ||
+        loadBalancer.AvailabilityZones?.length !== 2 || new Set(loadBalancer.AvailabilityZones.map(zone => zone.ZoneName)).size !== 2 ||
+        !publicSubnetIds.every(id => loadBalancer.AvailabilityZones!.some(zone => zone.SubnetId === id)) ||
+        control.MutualAuthentication.IgnoreClientCertificateExpiry === true || [publicHttps, control].some(listener =>
+          listener.DefaultActions?.length !== 1 || listener.DefaultActions[0].Type !== "fixed-response" ||
+          listener.DefaultActions[0].FixedResponseConfig?.StatusCode !== "404")) throw Error("ECS_FIRST_OPEN_CELL_SECURITY_UNVERIFIED");
+      for (const arn of [publicHttpsArn, shared.controlListenerArn]) {
+        const roster = await read("elbv2", "describe-rules", { ListenerArn: arn, PageSize: 100 }, signal) as Parameters<typeof assertFirstOpenSharedListenerRoster>[0];
+        assertFirstOpenSharedListenerRoster(roster, shared, arn);
+      }
+    }
     check(signal);
     return sha256Hex({ cellStackId, templateSha256: pin.templateSha256, parametersSha256: pin.parametersSha256,
-      privateSubnetIds, alb: loadBalancer, https, control, database });
+      ...(shared ? { publicSubnetIds } : { privateSubnetIds }), publicAlb, publicHttps, alb: loadBalancer, https, control, database });
   }
   const sharedCellSecurityPreflight: SharedCellSecurityPreflightPort = {
     async verify({ environment, binding, signal }) {
@@ -147,7 +232,7 @@ export async function bindFirstOpenRdsCell(input: {
       await observeStack(context.binding!.tenantStackParameters, signal);
       return { scopeSha256: cleanup.scopeSha256, reviewSha256: cleanup.reviewSha256,
         permissionsEvidenceSha256: cleanup.permissionsEvidenceSha256, cellStackId, verifiedAt: now(), expiresAt: cleanup.expiresAt,
-        responsibleCallerArn: cleanupCaller, order: "workload_database_role_generation_secret_then_cell" };
+        responsibleCallerArn: cleanupCaller, order: shared ? "workload_tenant_login_then_retain_shared" : "workload_database_role_generation_secret_then_cell" };
     },
   };
   return { sharedCellSecurityPreflight, cleanupReadiness, observeSecurity, checkBinding };

@@ -1,11 +1,8 @@
 import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
-import { lookup } from "node:dns/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
-import { Agent, request as httpsRequest, type RequestOptions } from "node:https";
-import { isIPv4, type LookupFunction } from "node:net";
+import { request as httpsRequest, type RequestOptions } from "node:https";
 import { checkServerIdentity, rootCertificates, type TLSSocket } from "node:tls";
 import { GetSecretValueCommand, SecretsManagerClient, type GetSecretValueCommandOutput } from "@aws-sdk/client-secrets-manager";
-import { NodeHttpHandler } from "@smithy/node-http-handler";
 import { MtlsSaaSControlClient, type SaaSControlTransport } from "../../lib/deployments/execution/control-client.ts";
 import { assertPrivateControlUrl } from "../../lib/deployments/execution/control-https-transport.ts";
 import { Rs256SaaSControlTokenProvider } from "../../lib/deployments/execution/control-jwt.ts";
@@ -17,10 +14,13 @@ import { canonicalJson, sha256Hex } from "../../lib/deployments/execution/hash.t
 import { tenantRuntimeSecretExactJsonKeys } from "../../lib/deployments/execution/tenant-aws-one-shot-adapters.ts";
 import { deriveTenantRuntimeSecretName } from "../../lib/deployments/execution/tenant-database.ts";
 import { validateConfigurationSchema, type TemplateConfiguration } from "../../lib/templates/validation.ts";
-import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, FIRST_OPEN_TASK_ROLE as roleArn,
-  type attestFirstOpenTask } from "./first-open-task-identity.ts";
+import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, isFirstOpenRuntimeRole,
+  type FirstOpenRuntimeIdentity } from "./first-open-task-identity.ts";
+import { createFirstOpenHttpsHandler, isFirstOpenPrivateV4, type FirstOpenAwsRouting } from "./first-open-https-scope.ts";
+import { firstOpenSharedAlbDnsName, firstOpenTenantHostname as hostPattern, lookupFirstOpenV4, resolveFirstOpenSharedAlbV4,
+  type FirstOpenAddressLookup as Resolve } from "./first-open-shared-alb.ts";
 
-type Task = Pick<Awaited<ReturnType<typeof attestFirstOpenTask>>, "roleArn" | "credentials">;
+type Task = Pick<FirstOpenRuntimeIdentity, "roleArn" | "credentials">;
 type SecretPin = { arn: string; versionId: string };
 export type FirstOpenRdsControlCredentialPin = SecretPin & {
   subject: string;
@@ -30,16 +30,13 @@ export type FirstOpenRdsControlCredentialPin = SecretPin & {
 };
 type KeyMaterial = { signingPrivateKeyPem: string; signingPublicKeyPem: string; clientCertificatePem: string; clientPrivateKeyPem: string; clientCaPem: string };
 type ReadSecret = (request: GetSecretValueCommand, signal: AbortSignal) => Promise<GetSecretValueCommandOutput>;
-type Resolve = (hostname: string) => Promise<readonly { address: string; family: number }[]>;
 type Request = (options: RequestOptions, receive: (response: IncomingMessage) => void) => ClientRequest;
 const baseDomain = "sandbox.techlong.cloud";
-const hostPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sandbox\.techlong\.cloud$/;
 const albPattern = /^internal-[a-z0-9-]{2,128}\.ca-central-1\.elb\.amazonaws\.com$/;
 const hash = /^[a-f0-9]{64}$/;
 const version = /^[A-Za-z0-9-]{32,64}$/;
 const secretPrefix = `arn:aws:secretsmanager:${region}:${account}:secret:`;
 const keyNames = ["clientCaPem", "clientCertificatePem", "clientPrivateKeyPem", "signingPrivateKeyPem", "signingPublicKeyPem"];
-const resolveV4: Resolve = hostname => lookup(hostname, { all: true, family: 4 });
 const requestTimeoutMs = 8_000;
 
 function fail(reason: string, retryable = false): never {
@@ -47,24 +44,19 @@ function fail(reason: string, retryable = false): never {
   throw Object.assign(Error(code), { code, retryable });
 }
 
-function privateIpv4(address: string) {
-  if (!isIPv4(address)) return false;
-  const [first, second] = address.split(".").map(Number);
-  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
-}
-
 async function resolvePrivate(hostname: string, resolve: Resolve) {
   const records = await resolve(hostname).catch(() => fail("PRIVATE_DNS_UNAVAILABLE", true));
-  if (!records.length || records.some(row => row.family !== 4 || !privateIpv4(row.address))) fail("PRIVATE_DNS_SCOPE");
+  if (!records.length || records.some(row => row.family !== 4 || !isFirstOpenPrivateV4(row.address))) fail("PRIVATE_DNS_SCOPE");
   return records;
 }
 
-/** The older frozen transport only connects to the public tenant DNS name.
- * This leaf keeps tenant SNI and Host while dialing one checked private ALB IP. */
-export function createFirstOpenPrivateControlTransport({ hostname, albDnsName, clientCertificatePem, clientPrivateKeyPem,
-  resolve = resolveV4, request = httpsRequest,
-}: { hostname: string; albDnsName: string; clientCertificatePem: string; clientPrivateKeyPem: string; resolve?: Resolve; request?: Request }): SaaSControlTransport {
-  if (!hostPattern.test(hostname) || !albPattern.test(albDnsName)) fail("ENDPOINT_SCOPE");
+type TransportInput = { hostname: string; albDnsName: string; clientCertificatePem: string; clientPrivateKeyPem: string; resolve?: Resolve; request?: Request };
+
+/** Dial an attested ALB address while retaining the tenant certificate name and Host route. */
+function createFirstOpenControlTransport({ hostname, albDnsName, clientCertificatePem, clientPrivateKeyPem,
+  resolve = lookupFirstOpenV4, request = httpsRequest,
+}: TransportInput, shared: boolean): SaaSControlTransport {
+  if (!hostPattern.test(hostname) || !(shared ? firstOpenSharedAlbDnsName : albPattern).test(albDnsName)) fail("ENDPOINT_SCOPE");
   return Object.freeze<SaaSControlTransport>({ async send(input, { signal }) {
     signal.throwIfAborted();
     const url = assertPrivateControlUrl(input.url, baseDomain);
@@ -74,7 +66,8 @@ export function createFirstOpenPrivateControlTransport({ hostname, albDnsName, c
     const bodyBytes = input.body === undefined ? 0 : Buffer.byteLength(input.body);
     if (bodyBytes > 262_144) fail("REQUEST_SIZE");
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
-    const [{ address }] = await resolvePrivate(albDnsName, resolve);
+    const address = shared ? await resolveFirstOpenSharedAlbV4(hostname, albDnsName, resolve) :
+      (await resolvePrivate(albDnsName, resolve))[0].address;
     deadline.throwIfAborted();
     return new Promise((resolve, reject) => {
       const rejectTransport = () => {
@@ -114,20 +107,13 @@ export function createFirstOpenPrivateControlTransport({ hostname, albDnsName, c
   } });
 }
 
-export function createFirstOpenPrivateSecretReader(identity: Task): ReadSecret {
-  const hostname = `secretsmanager.${region}.amazonaws.com`;
-  const privateLookup: LookupFunction = (name, options, callback) => {
-    if (name !== hostname) return callback(Error("ECS_FIRST_OPEN_CONTROL_SECRET_ENDPOINT"), "");
-    void resolvePrivate(hostname, resolveV4).then(rows => {
-      if (options.all) callback(null, [...rows]);
-      else callback(null, rows[0].address, 4);
-    }, (error: Error) => callback(error, ""));
-  };
-  const secrets = new SecretsManagerClient({ region, credentials: identity.credentials, endpoint: `https://${hostname}`,
-    maxAttempts: 1, ignoreConfiguredEndpointUrls: true, requestHandler: new NodeHttpHandler({
-      connectionTimeout: 4_000, requestTimeout: requestTimeoutMs, throwOnRequestTimeout: true,
-      httpsAgent: new Agent({ lookup: privateLookup, family: 4, keepAlive: false, rejectUnauthorized: true, minVersion: "TLSv1.2" }),
-    }) });
+export const createFirstOpenPrivateControlTransport = (input: TransportInput): SaaSControlTransport => createFirstOpenControlTransport(input, false);
+export const createFirstOpenSharedControlTransport = (input: TransportInput): SaaSControlTransport => createFirstOpenControlTransport(input, true);
+
+export function createFirstOpenPrivateSecretReader(identity: Task, routing: FirstOpenAwsRouting = "private"): ReadSecret {
+  const endpoint = `https://secretsmanager.${region}.amazonaws.com`;
+  const secrets = new SecretsManagerClient({ region, credentials: identity.credentials, endpoint,
+    maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint, routing) });
   return (command, signal) => secrets.send(command, { abortSignal: signal });
 }
 
@@ -169,6 +155,8 @@ export function createFirstOpenRdsControl(input: {
   fence: TenantExternalOperationFence;
   hostname: string;
   albDnsName: string;
+  sharedAlb?: boolean;
+  firstOpenExecutionId?: string;
   templateVersionId: string;
   configurationHash: string;
   configurationSchemaSha256: string;
@@ -179,18 +167,20 @@ export function createFirstOpenRdsControl(input: {
   credentials: FirstOpenRdsControlCredentialPin;
   applicationSecret: SecretPin;
   now?: () => number;
-}, { readSecret: readSecretOverride, transport = createFirstOpenPrivateControlTransport }:
+}, { readSecret: readSecretOverride, transport: transportOverride }:
   { readSecret?: ReadSecret; transport?: typeof createFirstOpenPrivateControlTransport } = {}): {
   controlClient: SaaSControlPort;
   controlPayloadCompiler: SaaSControlPayloadCompilerPort;
 } {
   const fence = structuredClone(input.fence), pin = { ...input.credentials }, appSecret = { ...input.applicationSecret };
-  const { identity, hostname, albDnsName, templateVersionId, configurationHash, artifactRef,
+  const { identity, hostname, albDnsName, sharedAlb, firstOpenExecutionId, templateVersionId, configurationHash, artifactRef,
     configurationSchemaSha256, readDb, writeBefore, assertActive, now = Date.now } = input;
   const { resourceFence, ownerDeploymentId } = fence;
   const { appInstanceId, workspaceId, productId, environmentId, stableIdentityHash, cellKey } = resourceFence.identity;
   const appArnPrefix = secretPrefix + deriveTenantRuntimeSecretName(resourceFence) + "-";
-  if (identity.roleArn !== roleArn || typeof identity.credentials !== "function" || !hostPattern.test(hostname) || !albPattern.test(albDnsName) ||
+  if (!isFirstOpenRuntimeRole(identity.roleArn) || typeof identity.credentials !== "function" || !hostPattern.test(hostname) ||
+    !(sharedAlb ? firstOpenSharedAlbDnsName : albPattern).test(albDnsName) ||
+    (sharedAlb ? !/^exec_[a-f0-9]{32}$/.test(firstOpenExecutionId ?? "") : firstOpenExecutionId !== undefined) ||
     !/^tplver_(?:restaurant_standard_v1|[a-f0-9]{32})$/.test(templateVersionId) || !hash.test(configurationHash) || !hash.test(configurationSchemaSha256) ||
     !/^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$/.test(artifactRef) ||
     !Number.isSafeInteger(writeBefore) || writeBefore <= now() || writeBefore > now() + 3_600_000 ||
@@ -205,7 +195,8 @@ export function createFirstOpenRdsControl(input: {
     !/^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,255}$/.test(pin.subject) ||
     ![pin.signingPublicKeySha256, pin.clientCertificateSha256, pin.clientCaSha256].every(value => hash.test(value))) fail("SCOPE");
 
-  const readSecret = readSecretOverride ?? createFirstOpenPrivateSecretReader(identity);
+  const readSecret = readSecretOverride ?? createFirstOpenPrivateSecretReader(identity, sharedAlb ? "official" : "private");
+  const transport = transportOverride ?? (sharedAlb ? createFirstOpenSharedControlTransport : createFirstOpenPrivateControlTransport);
   const checkWindow = (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (now() >= writeBefore) fail("WINDOW");
@@ -290,7 +281,7 @@ export function createFirstOpenRdsControl(input: {
       return new MtlsSaaSControlClient(transport({ hostname, albDnsName, clientCertificatePem: keys.clientCertificatePem,
         clientPrivateKeyPem: keys.clientPrivateKeyPem }), new Rs256SaaSControlTokenProvider({ issuer: "https://techlong.cloud",
         subject: pin.subject, keyId: `first-open-${pin.signingPublicKeySha256.slice(0, 24)}`, lifetimeSeconds: 60,
-        privateKeyPem: keys.signingPrivateKeyPem, now }), { baseDomain });
+        privateKeyPem: keys.signingPrivateKeyPem, now, firstOpenExecutionId }), { baseDomain, firstOpenExecutionId });
     })();
     const client = await opened;
     checkWindow(request.signal);

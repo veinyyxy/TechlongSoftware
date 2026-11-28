@@ -42,10 +42,15 @@ export type FirstOpenDispatchObservation = {
   state: "reservation_not_observed" | "reserved" | "acknowledged" | "failed" | "result_unknown" | "inconsistent";
   reservedAt: number | null;
   taskArn: string | null;
+  mode?: "web_child";
+  hostTaskArn?: string | null;
+  childPid?: number | null;
+  childExit?: { at: number; code: number | null; signal: string | null } | null;
 };
 
 export interface FirstOpenApprovalOptions {
   databaseProfile: "full_password";
+  dispatchKind?: "web_child";
   afterCommit(executionId: string): Promise<void>;
 }
 
@@ -57,6 +62,7 @@ export interface FirstOpenAdminStore {
 
 const publicFailureReasons = {
   AccessDenied: "执行身份无权操作目标资源。",
+  CHILD_PROCESS_CREATION_FAILED: "无法启动开通子进程。",
   DATABASE_INITIALIZATION_FAILED: "数据库初始化失败。",
   API_DEPLOYMENT_FAILED: "API 部署失败。",
   SELF_CHECK_FAILED: "技术自检失败。",
@@ -95,7 +101,8 @@ type ApprovalTarget = FirstOnboardingReviewRow & { purchaseOrderId: string };
 
 // Conflicting clicks leave the winning execution and original audit time intact.
 // The caller reads persisted progress from a fresh statement within the same transaction.
-const REGISTER_APPROVAL = `WITH target AS MATERIALIZED (${heldApprovalTarget(true)}),
+function registerApprovalStatement(child: boolean) {
+  return `WITH target AS MATERIALIZED (${heldApprovalTarget(true)}),
   exact AS MATERIALIZED (
     SELECT target.*, (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS approved_at
     FROM target JOIN deployment_release.releases release ON release.id = target.job #>> '{payload,scope,releaseId}'
@@ -107,13 +114,17 @@ const REGISTER_APPROVAL = `WITH target AS MATERIALIZED (${heldApprovalTarget(tru
     FOR SHARE OF release
   ), inserted AS (
     INSERT INTO first_open_executions
-      (id, instance_id, job_id, deployment_id, purchase_order_id, release_id, artifact_ref, review_sha256, approved_by, approved_at)
+      (id, instance_id, job_id, deployment_id, purchase_order_id, release_id, artifact_ref, review_sha256, approved_by, approved_at${child ? ", dispatch_kind" : ""})
     SELECT $4, "appInstanceId", job->>'id', deployment->>'id', "purchaseOrderId", job #>> '{payload,scope,releaseId}',
-      deployment->>'artifactRef', $5, $3, approved_at FROM exact
+      deployment->>'artifactRef', $5, $3, approved_at${child ? ", 'web_child'" : ""} FROM exact
     ON CONFLICT (instance_id) DO NOTHING RETURNING id, approved_at
   )
   INSERT INTO first_open_execution_events (execution_id, sequence, step, status, at)
   SELECT id, 1, 'approval', 'completed', approved_at FROM inserted`;
+}
+
+const REGISTER_APPROVAL = registerApprovalStatement(false);
+const REGISTER_CHILD_APPROVAL = registerApprovalStatement(true);
 
 const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND instance.status = 'pending'
   AND instance.provisioning_source = 'payment_success' AND instance.provisioned_at IS NULL AND instance.access_url = ''
@@ -129,11 +140,15 @@ const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND ins
       AND job.available_at = ${FIRST_ONBOARDING_HOLD_AT} AND job.lease_owner IS NULL AND job.lease_token IS NULL
       AND job.lease_expires_at IS NULL AND job.completed_at IS NULL
   )) AS eligible, opened.id AS "executionId", opened.approved_at AS "approvedAt",
+  opened.dispatch_kind AS "dispatchKind", opened.dispatch_started_at AS "dispatchStartedAt",
   CASE
     WHEN progress.status IN ('failed', 'unknown') THEN progress.status
     WHEN progress.step = 'activation' AND progress.status = 'completed' THEN
       CASE WHEN instance.status = 'active' AND bound_deployment.status = 'ready' AND bound_job.status = 'succeeded'
         THEN 'succeeded' ELSE 'unknown' END
+    WHEN opened.dispatch_kind = 'web_child' AND (opened.dispatch_child_exit_at IS NOT NULL
+      OR (opened.dispatch_started_at IS NOT NULL
+        AND opened.approved_at + 3600000 <= (extract(epoch FROM clock_timestamp()) * 1000)::bigint)) THEN 'unknown'
     WHEN bound_job.status IS NULL OR bound_job.status NOT IN ('pending', 'running')
       OR (bound_job.status = 'running' AND (bound_job.lease_owner IS DISTINCT FROM opened.id
         OR bound_job.lease_expires_at IS NULL
@@ -164,8 +179,10 @@ const LOG_COLUMNS = `${SUMMARY_COLUMNS}, coalesce((
   ), '[]'::jsonb) AS events`;
 const READ_LOG = `SELECT ${LOG_COLUMNS} ${SUMMARY_TABLES} WHERE instance.id = $2`;
 const READ_DISPATCH_LOG = `SELECT ${LOG_COLUMNS},
-  opened.dispatch_token AS "dispatchToken", opened.dispatch_started_at AS "dispatchStartedAt",
-  opened.dispatch_outcome AS "dispatchOutcome", opened.dispatch_task_arn AS "dispatchTaskArn"
+  opened.dispatch_token AS "dispatchToken", opened.dispatch_outcome AS "dispatchOutcome", opened.dispatch_task_arn AS "dispatchTaskArn",
+  opened.dispatch_host_task_arn AS "dispatchHostTaskArn", opened.dispatch_child_pid AS "dispatchChildPid",
+  opened.dispatch_child_exit_at AS "dispatchChildExitAt", opened.dispatch_child_exit_code AS "dispatchChildExitCode",
+  opened.dispatch_child_exit_signal AS "dispatchChildExitSignal"
   ${SUMMARY_TABLES} WHERE instance.id = $2 AND opened.id = $3`;
 
 interface SummaryRow {
@@ -173,6 +190,8 @@ interface SummaryRow {
   eligible: boolean;
   executionId: string | null;
   approvedAt: number | string | null;
+  dispatchKind?: "web_child" | null;
+  dispatchStartedAt?: number | string | null;
   status: FirstOpenStatus;
   step: FirstOpenStep;
 }
@@ -183,6 +202,11 @@ type FirstOpenDispatchLogRow = FirstOpenLogRow & {
   dispatchStartedAt: number | string | null;
   dispatchOutcome: string | null;
   dispatchTaskArn: string | null;
+  dispatchHostTaskArn: string | null;
+  dispatchChildPid: number | null;
+  dispatchChildExitAt: number | string | null;
+  dispatchChildExitCode: number | null;
+  dispatchChildExitSignal: string | null;
 };
 
 export function isFirstOpenDispatchLookupId(value: string) {
@@ -191,6 +215,25 @@ export function isFirstOpenDispatchLookupId(value: string) {
 
 function dispatchObservation(row: FirstOpenDispatchLogRow): FirstOpenDispatchObservation {
   const { executionId, dispatchToken, dispatchStartedAt, dispatchOutcome, dispatchTaskArn } = row;
+  if (row.dispatchKind === "web_child") {
+    const childExit = row.dispatchChildExitAt === null ? null : { at: Number(row.dispatchChildExitAt),
+      code: row.dispatchChildExitCode, signal: row.dispatchChildExitSignal };
+    const details = { mode: "web_child" as const, taskArn: null, hostTaskArn: row.dispatchHostTaskArn, childPid: row.dispatchChildPid, childExit };
+    if (dispatchStartedAt === null && dispatchToken === null && dispatchOutcome === null && dispatchTaskArn === null) {
+      return { ...details, state: "reservation_not_observed", reservedAt: null };
+    }
+    const reservedAt = Number(dispatchStartedAt);
+    if (dispatchToken === executionId && dispatchTaskArn === null && row.dispatchHostTaskArn &&
+        Number.isSafeInteger(reservedAt) && reservedAt >= Number(row.approvedAt)) {
+      switch (dispatchOutcome) {
+        case "acknowledged": return { ...details, state: "acknowledged", reservedAt };
+        case "failed": return { ...details, state: "failed", reservedAt };
+        case "unknown": return { ...details, state: "result_unknown", reservedAt };
+        case null: return { ...details, state: "reserved", reservedAt };
+      }
+    }
+    return { ...details, state: "inconsistent", reservedAt: null };
+  }
   if (dispatchStartedAt === null && dispatchToken === null && dispatchOutcome === null && dispatchTaskArn === null) {
     // The DB snapshot cannot prove that a Web notification was not delivered.
     return { state: "reservation_not_observed", reservedAt: null, taskArn: null };
@@ -243,13 +286,23 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
     },
     async approve(instanceId: string, actorId: string, options?: FirstOpenApprovalOptions): Promise<FirstOpenExecutionView | null> {
       const readLatest = () => db.prepare(READ_SUMMARY).bind(actorId, instanceId);
+      const startApproved = async (row: SummaryRow, insertedId?: string) => {
+        if (!options || !row.executionId || (row.executionId !== insertedId &&
+          (options.dispatchKind !== "web_child" || row.dispatchKind !== "web_child" || row.dispatchStartedAt !== null))) return;
+        try { await options.afterCommit(row.executionId); }
+        catch { console.error(options.dispatchKind === "web_child" ? "FIRST_OPEN_WEB_CHILD_START_UNCONFIRMED" : "FIRST_OPEN_WEB_INVOKE_UNCONFIRMED"); }
+      };
       const readExecution = async () => {
         const row = await readLatest().first<SummaryRow>();
+        if (row) await startApproved(row);
         return row ? summary(row).execution : null;
       };
       const initial = await readLatest().first<SummaryRow>();
       if (!initial) return null;
-      if (initial.executionId || !initial.eligible) return summary(initial).execution;
+      if (initial.executionId || !initial.eligible) {
+        await startApproved(initial);
+        return summary(initial).execution;
+      }
 
       const jobId = await stableId("job", FIRST_ONBOARDING_PREFIX + instanceId);
       if (jobId === FIRST_OPEN_BASELINE_BINDING.jobId) return null;
@@ -268,14 +321,12 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
 
       const executionId = `exec_${randomUUID().replaceAll("-", "")}`;
       const { configuration, desiredPlan, deployment, job, purchaseOrderId } = target;
-      const [, current] = await db.batch<SummaryRow>([db.prepare(REGISTER_APPROVAL).bind(jobId, instanceId, actorId,
+      const register = options?.dispatchKind === "web_child" ? REGISTER_CHILD_APPROVAL : REGISTER_APPROVAL;
+      const [, current] = await db.batch<SummaryRow>([db.prepare(register).bind(jobId, instanceId, actorId,
         executionId, review.reviewSha256, canonicalJson({ configuration, desiredPlan, deployment, job, purchaseOrderId }),
         canonicalJson(release)), readLatest()]);
       const [row] = current.results;
-      if (options && row?.executionId === executionId) {
-        try { await options.afterCommit(executionId); }
-        catch { console.error("FIRST_OPEN_WEB_INVOKE_UNCONFIRMED"); }
-      }
+      if (row) await startApproved(row, executionId);
       return row ? summary(row).execution : null;
     },
   };

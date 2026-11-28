@@ -5,6 +5,8 @@ import type { ImageUpdatePlan, InstanceReleaseObservation } from "./contract.ts"
 import type { PostgresReleaseRepository, ReleaseEvidenceReference, ReleaseInspection } from "./repository.ts";
 import type { ReleaseEvidenceAdapter } from "./adapters.ts";
 
+type TargetHealth = { groupArn: string; targets: { ip: string; state: string }[] };
+
 /** Fresh metadata supplied by a separately authenticated, target-scoped reader. No business data.
  * This is an injection port, not a provider that loads credentials or opens network connections. */
 export interface ReleaseRuntimeFacts {
@@ -20,7 +22,8 @@ export interface ReleaseRuntimeFacts {
   service: Service;
   taskDefinition: TaskDefinition;
   tasks: Task[];
-  targets: { groupArn: string; targets: { ip: string; state: string }[] };
+  targets: TargetHealth;
+  privateTargets?: TargetHealth;
   relatedBindings: Record<string, string>; // Current Cell/platform/DNS/network/fixed-Secret references.
   openChangeSetIds: string[];
   albPresent: boolean;
@@ -50,7 +53,9 @@ export async function releaseRuntimeDigests(f: ReleaseRuntimeFacts) {
   });
   const s = f.service;
   const service = { arn: s.serviceArn, cluster: s.clusterArn, desired: s.desiredCount,
-    network: s.networkConfiguration, loadBalancers: s.loadBalancers, capacity: s.capacityProviderStrategy,
+    network: s.networkConfiguration, loadBalancers: f.privateTargets
+      ? [...(s.loadBalancers ?? [])].sort((a, b) => (a.targetGroupArn ?? "").localeCompare(b.targetGroupArn ?? "")) : s.loadBalancers,
+    capacity: s.capacityProviderStrategy,
     launchType: s.launchType, platformVersion: s.platformVersion, deployment: s.deploymentConfiguration,
     scheduling: s.schedulingStrategy, grace: s.healthCheckGracePeriodSeconds, executeCommand: s.enableExecuteCommand,
     managedTags: s.enableECSManagedTags, propagateTags: s.propagateTags, availabilityZoneRebalancing: s.availabilityZoneRebalancing };
@@ -92,9 +97,27 @@ function isLinuxAmd64Runtime(f: ReleaseRuntimeFacts): boolean {
       task.attributes?.some(a => a.name === "ecs.cpu-architecture" && a.value === "x86_64"));
 }
 
+export function targetHealthMatches(ips: readonly string[], groups: readonly TargetHealth[]) {
+  if (!ips.length || ips.some(ip => !ip) || new Set(ips).size !== ips.length) return false;
+  const expected = canonicalJson([...ips].sort());
+  return groups.every(group => group.targets.every(target => target.state === "healthy") &&
+    canonicalJson(group.targets.map(target => target.ip).sort()) === expected);
+}
+
 async function assertRuntime(plan: RuntimeChecks, f: ReleaseRuntimeFacts,
-  readStartedAt: number, now: number, requireHttp: boolean, requirePersistentUploads: boolean): Promise<InstanceReleaseObservation> {
+  readStartedAt: number, now: number, requireHttp: boolean, requirePersistentUploads: boolean,
+  firstOpenPrivateIngress = false): Promise<InstanceReleaseObservation> {
   const hashes = await releaseRuntimeDigests(f), image = plan.image;
+  const registrations = f.service.loadBalancers ?? [];
+  const groups = [f.targets];
+  if (firstOpenPrivateIngress) {
+    const privateTargets = f.privateTargets;
+    if (!privateTargets || f.resources.TenantPrivateTargetGroup?.physicalId !== privateTargets.groupArn ||
+      privateTargets.groupArn === f.targets.groupArn || registrations.some(row => row.containerName !== "speedfeast-backend")) {
+      throw new Error("RELEASE_RUNTIME_BINDING_CHANGED");
+    }
+    groups.push(privateTargets);
+  }
   if (f.observedAt < readStartedAt || f.observedAt > now || !Number.isSafeInteger(f.observedAt)) throw new Error("RELEASE_STALE_RUNTIME_FACTS");
   if (!f.albPresent || !f.databaseAvailable || !f.service.serviceArn || !f.service.desiredCount) throw new Error("RELEASE_RESTORE_REQUIRED");
   if (f.stackId !== plan.changeSet.StackName || hashes.templateSha256 !== plan.templateSha256 ||
@@ -103,16 +126,16 @@ async function assertRuntime(plan: RuntimeChecks, f: ReleaseRuntimeFacts,
     Object.entries(f.resources).some(([id, r]) => (f.template.Resources[id] as { Type?: string })?.Type !== r.type) ||
     f.resources.TenantService?.physicalId !== f.service.serviceArn ||
     f.resources.TenantTaskDefinition?.physicalId !== f.taskDefinition.taskDefinitionArn ||
-    f.resources.TenantTargetGroup?.physicalId !== f.targets.groupArn ||
-    f.service.loadBalancers?.length !== 1 || f.service.loadBalancers[0].targetGroupArn !== f.targets.groupArn ||
-    f.service.loadBalancers[0].containerPort !== plan.compatibility.applicationPort ||
+    f.resources.TenantTargetGroup?.physicalId !== f.targets.groupArn || Boolean(f.privateTargets) !== firstOpenPrivateIngress ||
+    canonicalJson(registrations.map(row => row.targetGroupArn).sort()) !== canonicalJson(groups.map(group => group.groupArn).sort()) ||
+    registrations.some(row => row.containerPort !== plan.compatibility.applicationPort) ||
     f.service.taskDefinition !== f.taskDefinition.taskDefinitionArn || f.service.status !== "ACTIVE") throw new Error("RELEASE_RUNTIME_BINDING_CHANGED");
   if (!["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"].includes(f.stackStatus) ||
     f.service.desiredCount !== plan.desiredCount || f.service.runningCount !== plan.desiredCount || f.service.pendingCount !== 0 ||
     f.service.deployments?.length !== 1 || f.service.deployments[0].status !== "PRIMARY" ||
     f.service.deployments[0].rolloutState !== "COMPLETED" || f.service.deployments[0].taskDefinition !== f.service.taskDefinition ||
     f.tasks.length !== plan.desiredCount) throw new Error("RELEASE_RUNTIME_NOT_STABLE");
-  const name = f.service.loadBalancers[0].containerName;
+  const name = registrations[0].containerName;
   const api = f.taskDefinition.containerDefinitions?.filter(c => c.name === name);
   if (api?.length !== 1 || api[0].image !== image.imageUri || f.parameters.ImageUri !== image.imageUri ||
     !isLinuxAmd64Runtime(f) ||
@@ -127,9 +150,9 @@ async function assertRuntime(plan: RuntimeChecks, f: ReleaseRuntimeFacts,
       !container[0].networkInterfaces?.[0]?.privateIpv4Address) throw new Error("RELEASE_RUNNING_DIGEST_MISMATCH");
     ips.push(container[0].networkInterfaces[0].privateIpv4Address);
   }
-  if (new Set(f.tasks.map(t => t.taskArn)).size !== f.tasks.length || new Set(ips).size !== ips.length ||
-    f.targets.targets.some(t => t.state !== "healthy") ||
-    canonicalJson(ips.sort()) !== canonicalJson(f.targets.targets.map(t => t.ip).sort())) throw new Error("RELEASE_TARGETS_UNHEALTHY");
+  if (new Set(f.tasks.map(t => t.taskArn)).size !== f.tasks.length || !targetHealthMatches(ips, groups)) {
+    throw new Error("RELEASE_TARGETS_UNHEALTHY");
+  }
   if (requireHttp && (["/health", "/ready"] as const).some(path => {
     const checks = f.checks.filter(c => c.path === path);
     return checks.length !== 1 || checks[0].status !== 200 || !checks[0].tlsVerified ||
@@ -147,7 +170,7 @@ export const assertBoundReleaseRuntime = (plan: ReleaseRuntimeExpectation, f: Re
 
 // A technical first-open proof is not a D2 binding and reports actual storage readiness.
 export const assertFirstOnboardingTechnicalRuntime = (plan: RuntimeChecks, f: ReleaseRuntimeFacts,
-  readStartedAt: number, now: number) => assertRuntime(plan, f, readStartedAt, now, true, false);
+  readStartedAt: number, now: number, firstOpenPrivateIngress = false) => assertRuntime(plan, f, readStartedAt, now, true, false, firstOpenPrivateIngress);
 
 export const assertReleaseRuntime = (plan: ImageUpdatePlan, f: ReleaseRuntimeFacts, expected: "from" | "to",
   readStartedAt: number, now: number, requireHttp = false) =>

@@ -14,12 +14,13 @@ import { FIRST_OPEN_BASELINE_BUCKET, FIRST_OPEN_BASELINE_OBJECTS, validFirstOpen
 import { canonicalJson, sha256Hex } from "../../lib/deployments/execution/hash.ts";
 import { assertFinalizedSupervisedTenantStack, type SupervisedWorkloadAwsPort } from "../../lib/deployments/execution/single-tenant-workload-strategy.ts";
 import { deriveTenantRuntimeSecretName } from "../../lib/deployments/execution/tenant-database.ts";
-import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, FIRST_OPEN_TASK_ROLE as roleArn,
-  type attestFirstOpenTask } from "./first-open-task-identity.ts";
+import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, isFirstOpenRuntimeRole,
+  isFirstOpenRuntimeSession, type FirstOpenRuntimeIdentity } from "./first-open-task-identity.ts";
+import { createFirstOpenHttpsHandler, type FirstOpenAwsRouting } from "./first-open-https-scope.ts";
 import { createTenantPostgresAdapter } from "./first-open-tenant-postgres.mjs";
 import { checkRdsCaBundle } from "./rds-ca.mjs";
 
-type Identity = Pick<Awaited<ReturnType<typeof attestFirstOpenTask>>, "roleArn" | "credentials">;
+type Identity = Pick<FirstOpenRuntimeIdentity, "roleArn" | "credentials">;
 type Target = {
   kind: "rds"; engine: "postgres"; host: string; port: 5432; dbInstanceIdentifier: string;
   database: string; username: string; owner: string; databaseOid: string; ownershipMarker: string; isolatedEmpty: true;
@@ -43,16 +44,20 @@ type Clients = {
 const caPath = "/app/certs/amazon-rds.pem";
 const versionPattern = /^[A-Za-z0-9-]{32,64}$/;
 const hashPattern = /^[a-f0-9]{64}$/;
-const roleSession = /^arn:aws:sts::402010193138:assumed-role\/TechlongSandboxFirstOpenTaskRole\/[A-Za-z0-9+=,.@_-]{2,64}$/;
 const originalBindingRole = `arn:aws:iam::${account}:role/TechlongSandboxProvisionerRole`;
 const stackExecutionRole = `arn:aws:iam::${account}:role/TechlongSandboxCloudFormationExecutionRole`;
 const never = () => { throw Error("ECS_FIRST_OPEN_MANAGEMENT_OPERATION_DISABLED"); };
 class DisabledStackCommand { constructor() { never(); } }
 
-function productionClients(identity: Identity): Clients {
-  const options = { region, credentials: identity.credentials, maxAttempts: 1, ignoreConfiguredEndpointUrls: true };
-  const cfn = new CloudFormationClient(options), sts = new STSClient(options);
-  const s3 = new S3Client({ ...options, followRegionRedirects: false }), secrets = new SecretsManagerClient(options);
+function productionClients(identity: Identity, routing: FirstOpenAwsRouting): Clients {
+  const optionsFor = (service: string) => {
+    const endpoint = `https://${service}.${region}.amazonaws.com`;
+    return { region, credentials: identity.credentials, maxAttempts: 1, endpoint,
+      requestHandler: createFirstOpenHttpsHandler(endpoint, routing) };
+  };
+  const cfn = new CloudFormationClient(optionsFor("cloudformation")), sts = new STSClient(optionsFor("sts"));
+  const s3 = new S3Client({ ...optionsFor("s3"), forcePathStyle: true, followRegionRedirects: false });
+  const secrets = new SecretsManagerClient(optionsFor("secretsmanager"));
   return {
     describe: (command, abortSignal) => cfn.send(command, { abortSignal }),
     create: (command, abortSignal) => cfn.send(command, { abortSignal }),
@@ -64,20 +69,22 @@ function productionClients(identity: Identity): Clients {
 
 /** Candidate-only provider ports. The caller must provide the separately reviewed
  * exact G1 scope, activate the real external fence and verify the application-secret binding. */
-export function createFirstOpenRdsManagement({ identity, scope: supplied, assertActive, now = Date.now, clients,
+export function createFirstOpenRdsManagement({ identity, scope: supplied, assertActive, now = Date.now, clients, sharedAlb, firstOpenExecutionId,
   openTarget = createTenantPostgresAdapter, readCa = async () => {
     await checkRdsCaBundle(caPath);
     return readFile(caPath, "utf8");
   },
 }: { identity: Identity; scope: ManagementScope;
   assertActive(fence: TenantExternalOperationFence, signal: AbortSignal): Promise<void>;
-  now?: () => number; clients?: Clients; openTarget?: typeof createTenantPostgresAdapter; readCa?: () => Promise<string>;
+  now?: () => number; clients?: Clients; sharedAlb?: boolean; firstOpenExecutionId?: string;
+  openTarget?: typeof createTenantPostgresAdapter; readCa?: () => Promise<string>;
 }): { tenantDatabase: TenantDatabasePort; aws: SupervisedWorkloadAwsPort } {
   const { fence, target, managementSecret, applicationSecretRef, baselineVersions, stack, writeBefore } = structuredClone(supplied);
   const { identity: tenant, ownershipMarker, generation, ownerDeploymentId } = fence.resourceFence;
   const secretPrefix = `arn:aws:secretsmanager:${region}:${account}:secret:`;
   const applicationSecretName = secretPrefix + deriveTenantRuntimeSecretName(fence.resourceFence) + "-";
-  if (identity.roleArn !== roleArn || typeof identity.credentials !== "function" || !Number.isSafeInteger(writeBefore) ||
+  if (!isFirstOpenRuntimeRole(identity.roleArn) || typeof identity.credentials !== "function" || !Number.isSafeInteger(writeBefore) ||
+    (sharedAlb ? !/^exec_[a-f0-9]{32}$/.test(firstOpenExecutionId ?? "") : firstOpenExecutionId !== undefined) ||
     writeBefore <= now() || writeBefore > now() + 3_600_000 || fence.state !== "active" || fence.intent !== "provision" ||
     fence.epoch !== 1 || generation !== 1 || fence.ownerDeploymentId !== ownerDeploymentId || tenant.cellKey !== "cell-sandbox-1" ||
     !hashPattern.test(tenant.stableIdentityHash) || !hashPattern.test(fence.operationHash) ||
@@ -90,7 +97,7 @@ export function createFirstOpenRdsManagement({ identity, scope: supplied, assert
     !validFirstOpenVersionId(baselineVersions.archive) || !validFirstOpenVersionId(baselineVersions.manifest) ||
     !hashPattern.test(stack.templateSha256) || !hashPattern.test(stack.parametersSha256)) throw Error("ECS_FIRST_OPEN_MANAGEMENT_SCOPE");
 
-  const sdk = clients ?? productionClients(identity);
+  const sdk = clients ?? productionClients(identity, sharedAlb ? "official" : "private");
   const check = (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (now() >= writeBefore) throw Error("ECS_FIRST_OPEN_MANAGEMENT_WINDOW");
@@ -109,7 +116,7 @@ export function createFirstOpenRdsManagement({ identity, scope: supplied, assert
     check(signal);
     const caller = await adapter.getCallerIdentity({ signal });
     check(signal);
-    if (caller.accountId !== account || !roleSession.test(caller.arn)) throw Error("ECS_FIRST_OPEN_MANAGEMENT_CALLER");
+    if (caller.accountId !== account || !isFirstOpenRuntimeSession(caller.arn, identity.roleArn)) throw Error("ECS_FIRST_OPEN_MANAGEMENT_CALLER");
     return caller;
   };
   const requireFence = async (input: Parameters<TenantDatabasePort["ensureTenantDatabase"]>[0]) => {
@@ -217,6 +224,7 @@ export function createFirstOpenRdsManagement({ identity, scope: supplied, assert
     applySupervisedTenantStack: async (candidate, input) => {
       assertFinalizedSupervisedTenantStack(candidate);
       const tags = candidate.tags;
+      const { FirstOpenExecutionId, ...reviewedParameters } = candidate.parameters;
       if (input.createOnly !== true || createAttempted || candidate.stackName !== stackName ||
         candidate.cloudFormationRoleArn !== stackExecutionRole || Buffer.byteLength(candidate.templateBody) > 51_200 ||
         tags.AppInstanceId !== tenant.appInstanceId || tags.DeploymentId !== ownerDeploymentId ||
@@ -224,7 +232,10 @@ export function createFirstOpenRdsManagement({ identity, scope: supplied, assert
         tags.ExternalOperationEpoch !== String(fence.epoch) || tags.ExternalOperationIntent !== fence.intent ||
         tags.ExternalOperationMarker !== fence.marker || tags.ExternalOperationHash !== fence.operationHash ||
         createHash("sha256").update(candidate.templateBody).digest("hex") !== stack.templateSha256 ||
-        await sha256Hex(candidate.parameters) !== stack.parametersSha256) throw Error("ECS_FIRST_OPEN_STACK_SCOPE");
+        (sharedAlb && FirstOpenExecutionId !== firstOpenExecutionId) ||
+        await sha256Hex(sharedAlb ? reviewedParameters : candidate.parameters) !== stack.parametersSha256) {
+        throw Error("ECS_FIRST_OPEN_STACK_SCOPE");
+      }
       // Consume the local attempt before the first further await. The durable
       // Worker claim is responsible for excluding any second process.
       if (createAttempted) throw Error("ECS_FIRST_OPEN_STACK_SCOPE");

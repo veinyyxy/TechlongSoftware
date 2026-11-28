@@ -888,6 +888,14 @@ export const firstOpenExecutions = pgTable("first_open_executions", {
 	dispatchTaskArn: text("dispatch_task_arn").unique("first_open_executions_dispatch_task_arn_key"),
 	dispatchOutcome: text("dispatch_outcome"),
 	dispatchTaskDefinitionArn: text("dispatch_task_definition_arn"),
+	dispatchKind: text("dispatch_kind"),
+	dispatchHostTaskArn: text("dispatch_host_task_arn"),
+	dispatchHostTaskDefinitionArn: text("dispatch_host_task_definition_arn"),
+	dispatchChildPid: integer("dispatch_child_pid"),
+	dispatchChildTokenSha256: text("dispatch_child_token_sha256"),
+	dispatchChildExitAt: bigint("dispatch_child_exit_at", { mode: "number" }),
+	dispatchChildExitCode: integer("dispatch_child_exit_code"),
+	dispatchChildExitSignal: text("dispatch_child_exit_signal"),
 }, (table) => [
 	check("first_open_executions_id_check", sql`${table.id} ~ '^exec_[a-f0-9]{32}$'`),
 	check("first_open_executions_release_id_check", sql`${table.releaseId} ~ '^release_[a-f0-9]{32}$'`),
@@ -895,7 +903,8 @@ export const firstOpenExecutions = pgTable("first_open_executions", {
 	check("first_open_executions_review_sha256_check", sql`${table.reviewSha256} ~ '^[a-f0-9]{64}$'`),
 	check("first_open_executions_approved_at_check", sql`${table.approvedAt} > 0`),
 	check("first_open_executions_dispatch_check", sql`(
-		(${table.dispatchStartedAt} IS NULL AND ${table.dispatchToken} IS NULL AND ${table.dispatchOutcome} IS NULL AND ${table.dispatchTaskArn} IS NULL)
+		${table.dispatchKind} IS NOT DISTINCT FROM 'web_child'
+		OR (${table.dispatchStartedAt} IS NULL AND ${table.dispatchToken} IS NULL AND ${table.dispatchOutcome} IS NULL AND ${table.dispatchTaskArn} IS NULL)
 		OR (${table.dispatchStartedAt} >= ${table.approvedAt} AND ${table.dispatchToken} = ${table.id} AND (
 			(${table.dispatchOutcome} IS NULL AND ${table.dispatchTaskArn} IS NULL)
 			OR (${table.dispatchOutcome} IN ('failed', 'unknown') AND ${table.dispatchTaskArn} IS NULL)
@@ -909,6 +918,30 @@ export const firstOpenExecutions = pgTable("first_open_executions", {
 			AND ${table.dispatchTaskDefinitionArn} ~ '^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/[A-Za-z0-9_-]{1,255}:[1-9][0-9]*$'
 			AND split_part(${table.dispatchTaskDefinitionArn}, ':', 4) = split_part(${table.dispatchTaskArn}, ':', 4)
 			AND split_part(${table.dispatchTaskDefinitionArn}, ':', 5) = split_part(${table.dispatchTaskArn}, ':', 5))
+	) IS TRUE`),
+	check("first_open_executions_child_dispatch_check", sql`(
+		(${table.dispatchKind} IS NULL AND ${table.dispatchHostTaskArn} IS NULL AND ${table.dispatchHostTaskDefinitionArn} IS NULL
+			AND ${table.dispatchChildPid} IS NULL AND ${table.dispatchChildTokenSha256} IS NULL AND ${table.dispatchChildExitAt} IS NULL
+			AND ${table.dispatchChildExitCode} IS NULL AND ${table.dispatchChildExitSignal} IS NULL)
+		OR (${table.dispatchKind} = 'web_child' AND ${table.dispatchTaskArn} IS NULL AND ${table.dispatchTaskDefinitionArn} IS NULL AND (
+			(${table.dispatchStartedAt} IS NULL AND ${table.dispatchToken} IS NULL AND ${table.dispatchOutcome} IS NULL
+				AND ${table.dispatchHostTaskArn} IS NULL AND ${table.dispatchHostTaskDefinitionArn} IS NULL)
+			OR (${table.dispatchStartedAt} >= ${table.approvedAt} AND ${table.dispatchToken} = ${table.id}
+				AND ${table.dispatchHostTaskArn} ~ '^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task/[A-Za-z0-9_-]{1,255}/[0-9a-f]{32}$'
+				AND ${table.dispatchHostTaskDefinitionArn} ~ '^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/[A-Za-z0-9_-]{1,255}:[1-9][0-9]*$'
+				AND split_part(${table.dispatchHostTaskDefinitionArn}, ':', 4) = split_part(${table.dispatchHostTaskArn}, ':', 4)
+				AND split_part(${table.dispatchHostTaskDefinitionArn}, ':', 5) = split_part(${table.dispatchHostTaskArn}, ':', 5))
+		) AND (
+			((${table.dispatchOutcome} IS NULL OR ${table.dispatchOutcome} IN ('failed', 'unknown'))
+				AND ${table.dispatchChildPid} IS NULL AND ${table.dispatchChildTokenSha256} IS NULL AND ${table.dispatchChildExitAt} IS NULL
+				AND ${table.dispatchChildExitCode} IS NULL AND ${table.dispatchChildExitSignal} IS NULL)
+			OR (${table.dispatchOutcome} = 'acknowledged' AND ${table.dispatchChildPid} > 0 AND ${table.dispatchChildTokenSha256} ~ '^[a-f0-9]{64}$' AND (
+				(${table.dispatchChildExitAt} IS NULL AND ${table.dispatchChildExitCode} IS NULL AND ${table.dispatchChildExitSignal} IS NULL)
+				OR (${table.dispatchChildExitAt} >= ${table.dispatchStartedAt}
+					AND (${table.dispatchChildExitCode} IS NULL OR (${table.dispatchChildExitCode} >= 0 AND ${table.dispatchChildExitSignal} IS NULL))
+					AND (${table.dispatchChildExitSignal} IS NULL OR ${table.dispatchChildExitSignal} ~ '^SIG[A-Z0-9]{1,20}$'))
+			))
+		))
 	) IS TRUE`),
 ]);
 
@@ -926,7 +959,7 @@ export const firstOpenExecutionEvents = pgTable("first_open_execution_events", {
 	check("first_open_execution_events_step_check", sql`${table.step} IN ('approval', 'task_start', 'database_initialization', 'api_deployment', 'self_check', 'activation')`),
 	check("first_open_execution_events_status_check", sql`${table.status} IN ('started', 'completed', 'failed', 'unknown')`),
 	check("first_open_execution_events_at_check", sql`${table.at} > 0`),
-	check("first_open_execution_events_error_code_check", sql`${table.errorCode} IN ('AccessDenied', 'DATABASE_INITIALIZATION_FAILED', 'API_DEPLOYMENT_FAILED', 'SELF_CHECK_FAILED', 'ACTIVATION_FAILED', 'RESULT_UNCONFIRMED')`),
+	check("first_open_execution_events_error_code_check", sql`${table.errorCode} IN ('AccessDenied', 'CHILD_PROCESS_CREATION_FAILED', 'DATABASE_INITIALIZATION_FAILED', 'API_DEPLOYMENT_FAILED', 'SELF_CHECK_FAILED', 'ACTIVATION_FAILED', 'RESULT_UNCONFIRMED')`),
 	check("first_open_execution_events_check", sql`(${table.sequence} = 1) = (${table.step} = 'approval') AND (${table.step} <> 'approval' OR ${table.status} = 'completed')`),
 	check("first_open_execution_events_check1", sql`${table.errorCode} IS NULL OR ${table.status} IN ('failed', 'unknown')`),
 ]);

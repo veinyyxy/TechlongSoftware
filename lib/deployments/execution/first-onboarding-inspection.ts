@@ -43,7 +43,9 @@ export async function verifyFirstOnboardingRuntime(input: {
   const hostname = stack.parameters.TenantHostname;
   const resource = context.tenantResources;
   const databaseProfile = input.databaseProfile ?? "express_iam";
-  if ((input.completion && databaseProfile !== "express_iam") || !("protocol" in stack) || !resource || resource.generation !== 1 ||
+  const firstOpenPrivateIngress = Boolean((stack.template.Resources as Record<string, unknown> | undefined)?.TenantPrivateTargetGroup);
+  if ((input.completion && databaseProfile !== "express_iam") || (firstOpenPrivateIngress && databaseProfile !== "full_password") ||
+    !("protocol" in stack) || !resource || resource.generation !== 1 ||
     resource.lifecycleStatus !== "verified" || resource.baselineDigest !== input.baselineDigest ||
     !stackId.startsWith(`arn:aws:cloudformation:${stack.region}:${stack.accountId}:stack/${stack.stackName}/`)) {
     throw Error("FIRST_ONBOARDING_INSPECTION_SCOPE_MISMATCH");
@@ -68,7 +70,7 @@ export async function verifyFirstOnboardingRuntime(input: {
   const runtime = await assertFirstOnboardingTechnicalRuntime({ selection: { instanceId: context.appInstance.id }, changeSet: { StackName: stackId },
     templateSha256: stack.templateSha256, configurationSha256, desiredCount: 1, image,
     compatibility: { databaseProfile, databaseSchemaVersion: input.databaseSchemaVersion, applicationPort: 3000 },
-  }, facts, startedAt, now());
+  }, facts, startedAt, now(), firstOpenPrivateIngress);
   return { runtime, initialBindingText: input.completion
     ? await buildFirstOnboardingBinding({ ...input.completion, runtime, facts, sampling, hostname })
     : undefined };

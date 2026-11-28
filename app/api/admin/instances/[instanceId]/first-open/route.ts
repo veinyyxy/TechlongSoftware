@@ -10,10 +10,12 @@ const handlers = createFirstOpenAdminHandlers({
   authorize: requirePlatformAdminApi,
   store: () => createFirstOpenAdminStore(getDatabase()),
   approvalOptions: () => {
-    const afterCommit = env.TECHLONG_FIRST_OPEN_WEB_NOTIFY;
-    if (typeof afterCommit === "function") return {
+    const afterCommit = env.TECHLONG_FIRST_OPEN_WEB_CHILD;
+    if (typeof afterCommit !== "function") throw Error("FIRST_OPEN_WEB_CHILD_UNAVAILABLE");
+    return {
       databaseProfile: "full_password",
-      async afterCommit(executionId) { await afterCommit(executionId); },
+      dispatchKind: "web_child",
+      async afterCommit(executionId) { await afterCommit(executionId, getDatabase()); },
     };
   },
 });

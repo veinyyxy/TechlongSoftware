@@ -1,7 +1,12 @@
+import { isRdsControlDatabaseDeployment, readRdsControlDatabaseTarget, RDS_CONTROL_DATABASE_MODE,
+  SAAS_CONTROL_DATABASE_MODE } from "../../db/postgres-rds-target.ts";
+
 export const SANDBOX_PURCHASE_ORIGIN = "https://console.sandbox.techlong.cloud";
 export const SANDBOX_PURCHASE_PRODUCT = "prd_restaurant_order_system";
 export const SANDBOX_PURCHASE_ENVIRONMENT = "env_aws_sandbox_ca_central_1";
+export const SANDBOX_PURCHASE_WEB_ROLE = "techlong_platform_web_acceptance_v1";
 export const SANDBOX_PURCHASE_WEBHOOK_ROLE = "techlong_sandbox_first_purchase_webhook";
+export const SANDBOX_PURCHASE_WEBHOOK_URL = "TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB";
 
 // Stripe owns the routing prefix. Bind the exact HTTPS authority and the final
 // test-session segment, reject query or URL normalization, and keep the fragment opaque.
@@ -24,7 +29,7 @@ export const SANDBOX_PURCHASE_BINDINGS = [
   "TECHLONG_SANDBOX_FIRST_PURCHASE_IMAGE_URI",
   "TECHLONG_SANDBOX_STRIPE_TEST_KEY",
   "TECHLONG_SANDBOX_STRIPE_TEST_WEBHOOK_SECRET",
-  "TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB",
+  SANDBOX_PURCHASE_WEBHOOK_URL,
 ] as const;
 
 export type SandboxPurchaseScope = { workspaceId: string; planId: string; releaseId: string; imageUri: string };
@@ -45,10 +50,23 @@ export function readSandboxPurchaseConfiguration(bindings: Record<string, unknow
   };
   const stripeKey = value("TECHLONG_SANDBOX_STRIPE_TEST_KEY");
   const signingSecret = value("TECHLONG_SANDBOX_STRIPE_TEST_WEBHOOK_SECRET");
-  const webhookDatabase = value("TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB");
+  const webhookDatabase = value(SANDBOX_PURCHASE_WEBHOOK_URL);
   if (!validSandboxPurchaseScope(scope) || bindings.TECHLONG_PLATFORM_INGRESS !== "alb-https-v1" ||
       bindings.TECHLONG_PLATFORM_PUBLIC_ORIGIN !== SANDBOX_PURCHASE_ORIGIN ||
       !/^(?:sk|rk)_test_[A-Za-z0-9_]{8,}$/.test(stripeKey) || !/^whsec_[A-Za-z0-9_]{8,}$/.test(signingSecret)) return null;
+  const mode = bindings[SAAS_CONTROL_DATABASE_MODE];
+  if (mode === RDS_CONTROL_DATABASE_MODE) {
+    if (bindings.DATABASE_URL || bindings.AWS_REGION !== "ca-central-1" || bindings.NODE_USE_ENV_PROXY === "1" ||
+        !isRdsControlDatabaseDeployment(bindings)) return null;
+    try {
+      const web = readRdsControlDatabaseTarget(bindings);
+      const webhook = readRdsControlDatabaseTarget(bindings, SANDBOX_PURCHASE_WEBHOOK_URL);
+      if (web.user !== SANDBOX_PURCHASE_WEB_ROLE || webhook.user !== SANDBOX_PURCHASE_WEBHOOK_ROLE ||
+          webhook.password === web.password) return null;
+      return { ...scope, stripeKey, signingSecret, webhookDatabase, databaseMode: RDS_CONTROL_DATABASE_MODE };
+    } catch { return null; }
+  }
+  if (mode !== undefined && mode !== "neon") return null;
   try {
     const webhook = new URL(webhookDatabase);
     const web = new URL(value("DATABASE_URL"));
@@ -56,5 +74,5 @@ export function readSandboxPurchaseConfiguration(bindings: Record<string, unknow
         webhook.host !== web.host || !webhook.hostname.endsWith(".neon.tech") || webhook.pathname !== web.pathname ||
         webhook.searchParams.get("sslmode") !== "verify-full") return null;
   } catch { return null; }
-  return { ...scope, stripeKey, signingSecret, webhookDatabase };
+  return { ...scope, stripeKey, signingSecret, webhookDatabase, databaseMode: "neon" as const };
 }

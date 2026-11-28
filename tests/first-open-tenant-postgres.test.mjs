@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { rootCertificates } from "node:tls";
+import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, sharedRdsTenantNames } from "../lib/deployments/execution/first-open-shared-rds.mjs";
 import { loadFirstOpenTenantPostgresPrograms } from "../ops/platform-hosting-v1/first-open-backend.mjs";
 import {
   createTenantPostgresAdapter,
@@ -30,6 +31,8 @@ function fixture(target, options = {}) {
       async query(text, values) {
         calls.push(values ? [text, values] : text);
         if (text.startsWith("BEGIN")) readOnly = text === "BEGIN READ ONLY";
+        if (text.includes('AS "otherTenantConnect"')) return { rows: options.sharedIsolation ?? [] };
+        if (text.includes('AS "applicationRoleVerified"')) return { rows: options.inspectionRows ?? [] };
         if (text.includes("FROM pg_catalog.pg_database")) return { rows: [{
           database: target.database, username: target.username, effectiveUsername: target.username, owner: target.owner,
           serverVersionNum: 150003, serverVersion: "15.3", databaseOid: "16384", databaseComment: metadata,
@@ -120,4 +123,98 @@ test("standard RDS branch pins the instance, hostname, role, database, CA, marke
   const wrongVersion = fixture(rds, { observed: { serverVersionNum: 170009 } });
   await assert.rejects(createTenantPostgresAdapter({ target: rds, databaseUrl: url, ca, createClient: wrongVersion.createClient }).inspect(),
     { code: "TENANT_POSTGRES_RDS_SESSION" });
+});
+
+const stableIdentityHash = "55".repeat(32);
+const sharedNames = sharedRdsTenantNames(stableIdentityHash);
+const sharedTarget = {
+  kind: "rds", engine: "postgres", host: `${FIRST_OPEN_SHARED_RDS_INSTANCE_ID}.abcdef.ca-central-1.rds.amazonaws.com`,
+  dbInstanceIdentifier: FIRST_OPEN_SHARED_RDS_INSTANCE_ID, port: 5432, database: sharedNames.database,
+  username: sharedNames.managementRole, owner: sharedNames.managementRole, databaseOid: "16384",
+  ownershipMarker: sharedNames.ownershipMarker, isolatedEmpty: true,
+};
+const sharedUrl = target => `postgresql://${target.username}:fixture@${target.host}:5432/${target.database}?sslmode=verify-full`;
+const sharedDatabaseComment = (kind = "techlong_tenant_database", lifecycleState = "reserved", baselineDigest) => JSON.stringify({
+  schemaVersion: 1, kind, ownershipMarker: sharedNames.ownershipMarker, marker: { resourceGeneration: 1, stableIdentityHash,
+    ownershipMarker: sharedNames.ownershipMarker, lifecycleState, baselineDigest, migrationContract: "speedfeast-saas-control-v1" },
+});
+function sharedFixture(target = sharedTarget, updated = {}) {
+  const { observed, ...extra } = updated;
+  const connectedRoles = [sharedNames.managementRole, sharedNames.applicationRole, sharedNames.inspectorRole];
+  return fixture(target, { sharedIsolation: connectedRoles.map(username => ({ username, isolatedLogin: true,
+    tenantConnect: true, controlConnect: false, otherTenantConnect: false })), ...extra,
+  observed: { serverVersionNum: 160014, serverVersion: "16.14", databaseComment: sharedDatabaseComment(),
+    serverAddress: "10.8.1.44", ...observed } });
+}
+const createSharedAdapter = (target, result, databaseUrl = sharedUrl(target)) => createTenantPostgresAdapter({
+  target, databaseUrl, ca: rootCertificates[0], createClient: result.createClient,
+});
+
+test("same shared hostname cannot bind the control database, another tenant, or another login", () => {
+  const result = sharedFixture();
+  for (const candidate of [{ ...sharedTarget, database: "techlong_control" },
+    { ...sharedTarget, database: "tenant_deadbeefcafebabe_db" }, { ...sharedTarget, username: "techlongadmin" },
+    { ...sharedTarget, owner: "tenant_deadbeefcafebabe_owner" }]) {
+    assert.throws(() => createSharedAdapter(candidate, result), { code: "TENANT_POSTGRES_SHARED_TARGET" });
+  }
+  for (const url of [sharedUrl(sharedTarget).replace(sharedTarget.database, "techlong_control"),
+    sharedUrl(sharedTarget).replace(sharedTarget.username, "techlong_saas_first_open_writer"),
+    sharedUrl(sharedTarget).replace("?sslmode=verify-full", "")]) {
+    assert.throws(() => createSharedAdapter(sharedTarget, result, url), { code: "TENANT_POSTGRES_CREDENTIAL_TARGET" });
+  }
+  assert.equal(result.calls.length, 0);
+  assert.equal(result.configs.length, 0);
+});
+
+test("shared role catalog requires connection to the exact tenant and denies the control and other tenant databases", async () => {
+  const target = { ...sharedTarget, username: sharedNames.applicationRole };
+  const valid = sharedFixture(target);
+  assert.equal((await createSharedAdapter(target, valid).inspect()).username, sharedNames.applicationRole);
+  assert.equal(valid.configs.length, 1);
+  assert.equal(valid.configs[0].database, sharedNames.database);
+  assert.equal(valid.configs[0].ssl.servername, sharedTarget.host);
+  const isolation = valid.calls.find(call => Array.isArray(call) && call[0].includes('AS "otherTenantConnect"'));
+  assert.deepEqual(isolation[1], [[sharedNames.managementRole, sharedNames.applicationRole, sharedNames.inspectorRole], "techlong_control"]);
+  assert.match(isolation[0], /has_database_privilege\(r\.oid, c\.oid, 'CONNECT'\)/);
+  for (const drift of [{ controlConnect: true }, { otherTenantConnect: true }, { isolatedLogin: false }, { tenantConnect: false }]) {
+    const sharedIsolation = isolation[1][0].map(username => ({ username, isolatedLogin: true, tenantConnect: true,
+      controlConnect: false, otherTenantConnect: false, ...(username === sharedNames.applicationRole ? drift : {}) }));
+    const rejected = sharedFixture(target, { sharedIsolation });
+    await assert.rejects(createSharedAdapter(target, rejected).inspect(), { code: "TENANT_POSTGRES_SHARED_ISOLATION" });
+    assert.deepEqual(rejected.calls.slice(-2), ["ROLLBACK", "end"]);
+  }
+});
+
+test("shared first-open rejects occupied, wrong owner, public RDS, or mismatched marker before any restore", async () => {
+  const { BASELINE_CATALOG_PINS: pins } = await loadFirstOpenTenantPostgresPrograms(backendDirectory);
+  for (const [observed, code] of [[{}, "TENANT_POSTGRES_NOT_EMPTY"],
+    [{ owner: sharedNames.applicationRole }, "TENANT_POSTGRES_OWNERSHIP"],
+    [{ serverAddress: "198.51.100.1" }, "TENANT_POSTGRES_SHARED_OWNERSHIP"],
+    [{ databaseComment: sharedDatabaseComment().replace(stableIdentityHash, "99".repeat(32)) }, "TENANT_POSTGRES_SHARED_OWNERSHIP"],
+    [{ databaseComment: sharedDatabaseComment("techlong_tenant_database", "verified") }, "TENANT_POSTGRES_INITIALIZATION_SCOPE"]]) {
+    const result = sharedFixture(sharedTarget, { observed });
+    await assert.rejects(createSharedAdapter(sharedTarget, result).initialize({ backendDirectory,
+      archiveSha256: pins.archiveSha256, manifestSha256: pins.manifestSha256 }), { code });
+    assert.ok(result.calls.every(call => typeof call !== "string" || !/^CREATE|^DROP|^ALTER|^GRANT/.test(call)));
+    assert.deepEqual(result.calls.slice(-2), ["ROLLBACK", "end"]);
+  }
+});
+
+test("shared Inspector can observe the exact independently named application login with a narrow read-only query", async () => {
+  const { BASELINE_CATALOG_PINS: pins } = await loadFirstOpenTenantPostgresPrograms(backendDirectory);
+  const target = { ...sharedTarget, username: sharedNames.inspectorRole };
+  const verifiedDatabase = sharedDatabaseComment("techlong_tenant_database", "verified", pins.archiveSha256);
+  const valid = sharedFixture(target, { observed: { databaseComment: verifiedDatabase }, inspectionRows: [{
+    databaseComment: verifiedDatabase, roleComment: sharedDatabaseComment("techlong_tenant_role"),
+    address: "10.8.1.44", applicationRoleVerified: true, saasMigrated: true,
+  }] });
+  const inspect = { applicationRole: sharedNames.applicationRole, baselineDigest: pins.archiveSha256, backendDirectory };
+  assert.deepEqual(await createSharedAdapter(target, valid).inspectFirstOpen(inspect), {
+    name: sharedNames.database, roleName: sharedNames.applicationRole, ownershipMarker: sharedNames.ownershipMarker,
+    baselineDigest: pins.archiveSha256,
+  });
+  assert.equal(valid.calls[1], "BEGIN READ ONLY");
+  await assert.rejects(createSharedAdapter(target, valid).inspectFirstOpen({ ...inspect, applicationRole: "other_role" }),
+    { code: "TENANT_POSTGRES_INSPECTION_SCOPE" });
+  assert.equal(valid.configs.length, 1);
 });

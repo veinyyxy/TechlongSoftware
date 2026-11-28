@@ -12,7 +12,8 @@ import type { FirstOnboardingExpressComposition } from "./first-onboarding-expre
 import type { FirstOnboardingRuntimeReader } from "./first-onboarding-inspection.ts";
 import { assertEcsFirstOpenRdsApproval, ECS_FIRST_OPEN_RDS_ENVIRONMENT_ID,
   type DeploymentWorkerRuntimeConfig, type EcsFirstOpenRdsAuthority } from "./gates.ts";
-import { isFirstOpenRdsPrivateSubnetIds } from "./first-open-tenant-network.ts";
+import { isFirstOpenPublicSubnetIds, isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds, isFirstOpenSharedIngress,
+  type FirstOpenRdsIngress, type FirstOpenSharedIngress } from "./first-open-tenant-network.ts";
 import { createFirstOnboardingWorkloadStrategy, type FirstOpenRdsControlPublicKey, type FirstOpenRdsPersistence,
   type FirstOpenRdsSecretVersion, type FirstOpenRdsWorkload,
   type SupervisedCleanupReadinessPort } from "./single-tenant-workload-strategy.ts";
@@ -53,6 +54,7 @@ export interface EcsFirstOpenTaskEvent {
 }
 
 export interface EcsFirstOpenPorts extends ReviewPorts {
+  signal?: AbortSignal;
   readApproval(executionId: string): Promise<EcsFirstOpenApproval | null>;
   /** Compare the same active approval again while atomically claiming the job. */
   claimApproved(approval: Readonly<EcsFirstOpenApproval>, sql: typeof CLAIM_FIRST_ONBOARDING,
@@ -68,6 +70,8 @@ export interface EcsFirstOpenPorts extends ReviewPorts {
     rdsControlPublicKey?: FirstOpenRdsControlPublicKey;
     rdsPersistence?: FirstOpenRdsPersistence;
     rdsPrivateSubnetIds?: readonly string[];
+    rdsPublicSubnetIds?: readonly string[];
+    rdsIngress?: FirstOpenRdsIngress | FirstOpenSharedIngress;
   };
   reader: FirstOnboardingRuntimeReader;
   lifecycle?: {
@@ -108,6 +112,7 @@ function stepFailure(step: TaskStep, error: unknown): EcsFirstOpenTaskEvent {
 /** One task uses one approved execution and one claim. */
 export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPorts) {
   if (!isFirstOpenExecutionId(executionId)) throw Error("ECS_FIRST_OPEN_EXECUTION_ID");
+  ports.signal?.throwIfAborted();
   const now = ports.management.dependencies.now ?? Date.now;
   const databaseProfile = ports.management.databaseProfile ?? "express_iam";
 
@@ -124,6 +129,7 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
   // This task still belongs to the historical protected-window strategy.
   if (approval.jobId === FIRST_OPEN_BASELINE_BINDING.jobId) throw Error("ECS_FIRST_OPEN_LEGACY_SOURCE_BOUND");
   const checkWindow = () => {
+    ports.signal?.throwIfAborted();
     if (now() >= approval.writeBefore) throw Error("ECS_FIRST_OPEN_WINDOW_CLOSED");
   };
   const row = await ports.readOne(SELECT_FIRST_ONBOARDING, [approval.jobId]);
@@ -150,9 +156,9 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
   const workerId = executionId;
   const leaseToken = `lease_${randomUUID().replaceAll("-", "")}`;
   const { dependencies, cleanupReadiness, express, rdsAuthority, rdsApplicationSecret, rdsControlPublicKey, rdsPersistence,
-    rdsPrivateSubnetIds } = ports.management;
+    rdsPrivateSubnetIds, rdsPublicSubnetIds, rdsIngress } = ports.management;
   const config = { ...ports.management.config, firstOnboardingDeadline: approval.writeBefore, firstOnboardingHostname: approval.hostname,
-    firstOpenRdsAuthority: rdsAuthority };
+    firstOpenRdsAuthority: rdsAuthority, firstOnboardingSignal: ports.signal };
   if (config.workerEnabled || config.applyEnabled || !dependencies.tenantExternalOperationCoordinator ||
     (databaseProfile === "full_password" && (express || !dependencies.tenantDatabase))) {
     throw Error("ECS_FIRST_OPEN_MANAGEMENT_DEPENDENCIES");
@@ -167,9 +173,25 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
       throw Error("ECS_FIRST_OPEN_RDS_SECRET_VERSION_REQUIRED");
     }
     if (!rdsPersistence) throw Error("ECS_FIRST_OPEN_RDS_PERSISTENCE_REQUIRED");
-    if (!isFirstOpenRdsPrivateSubnetIds(rdsPrivateSubnetIds)) throw Error("ECS_FIRST_OPEN_RDS_PRIVATE_SUBNETS_REQUIRED");
-    rdsWorkload = Object.freeze({ application: Object.freeze({ ...rdsApplicationSecret }), control: Object.freeze({ ...rdsControlPublicKey }),
-      persistence: Object.freeze({ ...rdsPersistence }), privateSubnetIds: Object.freeze([...rdsPrivateSubnetIds]) });
+    const pins = { application: Object.freeze({ ...rdsApplicationSecret }), control: Object.freeze({ ...rdsControlPublicKey }),
+      persistence: Object.freeze({ ...rdsPersistence }) };
+    if (isFirstOpenSharedIngress(rdsIngress)) {
+      if (rdsPrivateSubnetIds !== undefined || !isFirstOpenPublicSubnetIds(rdsPublicSubnetIds) ||
+        ![rdsIngress.dnsName, "dualstack." + rdsIngress.dnsName].includes(approval.dnsTarget)) {
+        throw Error("ECS_FIRST_OPEN_RDS_INGRESS_SCOPE");
+      }
+      rdsWorkload = Object.freeze({ ...pins, publicSubnetIds: Object.freeze([...rdsPublicSubnetIds]), ingress: Object.freeze({ ...rdsIngress }) });
+    } else {
+      if (rdsPublicSubnetIds !== undefined || !isFirstOpenRdsPrivateSubnetIds(rdsPrivateSubnetIds)) {
+        throw Error("ECS_FIRST_OPEN_RDS_PRIVATE_SUBNETS_REQUIRED");
+      }
+      if (!isFirstOpenRdsIngress(rdsIngress) ||
+        ![rdsIngress.public.dnsName, "dualstack." + rdsIngress.public.dnsName].includes(approval.dnsTarget)) {
+        throw Error("ECS_FIRST_OPEN_RDS_INGRESS_SCOPE");
+      }
+      rdsWorkload = Object.freeze({ ...pins, privateSubnetIds: Object.freeze([...rdsPrivateSubnetIds]),
+        ingress: Object.freeze({ ...rdsIngress, public: Object.freeze({ ...rdsIngress.public }) }) });
+    }
     const identity = await deriveTenantResourceIdentityFromPlan({ appInstanceId: scope.appInstanceId, workspaceId: scope.workspaceId,
       productId: scope.productId, environmentId: scope.environmentId, cellKey: plan.cellKey }, database);
     const expectedSecretName = deriveTenantRuntimeSecretName({ schemaVersion: 1, identity, generation: 1,
@@ -178,12 +200,12 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
       assertAwsSandboxTenantRuntimeSecretRef({ runtimeSecretRef: rdsWorkload.application.arn, expectedSecretName,
         accountId: scope.accountId, region: config.expectedRegion });
     } catch { throw Error("ECS_FIRST_OPEN_RDS_SECRET_SCOPE_CHANGED"); }
-  } else if (rdsAuthority || rdsApplicationSecret || rdsControlPublicKey || rdsPersistence || rdsPrivateSubnetIds) {
+  } else if (rdsAuthority || rdsApplicationSecret || rdsControlPublicKey || rdsPersistence || rdsPrivateSubnetIds || rdsPublicSubnetIds || rdsIngress) {
     throw Error("ECS_FIRST_OPEN_RDS_AUTHORITY_SCOPE");
   }
   const strategy = createFirstOnboardingWorkloadStrategy({ cleanupReadiness, express, rdsAuthority,
     rdsApplicationSecret: rdsWorkload?.application, rdsControlPublicKey: rdsWorkload?.control, rdsPersistence: rdsWorkload?.persistence,
-    rdsPrivateSubnetIds: rdsWorkload?.privateSubnetIds, scope: {
+    rdsPrivateSubnetIds, rdsPublicSubnetIds, rdsIngress: rdsWorkload?.ingress, scope: {
     deploymentId: scope.deploymentId, appInstanceId: scope.appInstanceId, environmentId: scope.environmentId,
     planHash: scope.planHash, configurationHash: scope.configurationHash, artifactRef: scope.artifactRef,
   } });
@@ -191,6 +213,7 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
   const claim = await ports.claimApproved(approval, CLAIM_FIRST_ONBOARDING,
     firstOnboardingClaimBindings(review, row, workerId, leaseToken, approval.writeBefore));
   if (claim?.executionId !== executionId || claim.jobId !== approval.jobId) throw Error("ECS_FIRST_OPEN_CLAIM_UNCONFIRMED");
+  checkWindow();
 
   const job: ClaimedDeploymentJob = { id: approval.jobId, deploymentId: scope.deploymentId, jobType: "apply",
     attempt: 1, maxAttempts: 1, leaseToken, leaseExpiresAt: approval.writeBefore,
@@ -215,15 +238,18 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
       ...(express ? { tenantDatabase: express.database } : {}) }, config, workerId,
       loadContext: () => dependencies.repository.loadContext(job), assertScope, baselineDigest: approval.baselineDigest, checkWindow,
       onWorkloadStart: ports.lifecycle && (async () => {
+        checkWindow();
         await record({ step: managementStep, status: "completed" });
         managementStep = "api_deployment";
         await record({ step: managementStep, status: "started" });
       }),
     });
   } catch (error) {
+    ports.signal?.throwIfAborted();
     await record(stepFailure(managementStep, error));
     throw error;
   }
+  checkWindow();
   await record({ step: "api_deployment", status: "completed" });
 
   // Inspector: sample again through the read ports in this process.
@@ -233,7 +259,8 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
   try {
     const externalFence = managed.context.tenantExternalOperation;
     if (!externalFence) throw Error("ECS_FIRST_OPEN_INSPECTION_SCOPE");
-    const signal = AbortSignal.timeout(Math.max(1, approval.writeBefore - now()));
+    const timeout = AbortSignal.timeout(Math.max(1, approval.writeBefore - now()));
+    const signal = ports.signal ? AbortSignal.any([timeout, ports.signal]) : timeout;
     runtime = await inspectEcsFirstOpen({ ...managed, reader: ports.reader, now, signal,
       dnsTarget: approval.dnsTarget, databaseSchemaVersion: approval.databaseSchemaVersion,
       databaseProfile, rdsWorkload, baselineDigest: approval.baselineDigest, platformDigest: review.platformDigest,
@@ -243,10 +270,12 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
     });
     checkWindow();
   } catch (error) {
+    ports.signal?.throwIfAborted();
     await record(stepFailure("self_check", error));
     throw error;
   }
   await record({ step: "self_check", status: "completed" });
+  checkWindow();
   const completion = await ports.lifecycle?.complete({ approval, job, context: managed.context, review, release, databaseProfile,
     target: { configuration: row.configuration, desiredPlan: row.desiredPlan }, runtime });
   return { executionId, jobId: job.id, instanceId: scope.appInstanceId, outcome: "SELF_CHECK_PASSED" as const, runtime,

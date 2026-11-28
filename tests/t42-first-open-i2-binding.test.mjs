@@ -11,9 +11,13 @@ import { buildFirstOnboardingJob, CLAIM_FIRST_ONBOARDING, firstOnboardingClaimBi
 import { createFirstOpenAdminHandlers } from "../lib/deployments/first-open-admin-http.ts";
 import { createFirstOpenAdminStore } from "../lib/deployments/first-open-admin-store.ts";
 import { createFirstOpenLaunchHandler, firstOpenLauncherScope } from "../ops/platform-hosting-v1/first-open-launcher.ts";
+import { hostingTemplate } from "../ops/platform-ecs-v1/templates.mjs";
+import { renderFirstOpenPlatformTaskDefinitions } from "../ops/platform-hosting-v1/first-open-task-definitions.ts";
+import { FIRST_OPEN_TASK_CONTAINER, FIRST_OPEN_TASK_FAMILY, FIRST_OPEN_TASK_ROLE } from "../ops/platform-hosting-v1/first-open-task-identity.ts";
 import { FIRST_OPEN_RESOURCE_BINDING_ENV, FIRST_OPEN_RESOURCE_BINDING_SHA_ENV,
   readFirstOpenRdsResourceBinding } from "../ops/platform-hosting-v1/first-open-resources-binding.ts";
 import { createFirstOpenWebInvokeBinding } from "../ops/platform-hosting-v1/first-open-web-invoke.ts";
+import { firstOpenIngressFixture } from "./first-open-ingress-fixture.ts";
 
 const account = "402010193138", region = "ca-central-1", revision = 19, now = 1_800_000_000_000;
 const taskDefinitionArn = `arn:aws:ecs:${region}:${account}:task-definition/${firstOpenLauncherScope.taskFamily}:${revision}`;
@@ -54,8 +58,10 @@ test("reviewed I2 installation binds a later Web execution to the one attested t
   const approvedIds = new Map();
   const calls = [];
   let claims = 0;
-  const rawResources = JSON.stringify({ version: "techlong/ecs-first-open-resources/v2", selection: wanted.selection, settings: {}, scope: {},
-    management: { target: {}, fence: {} }, inspector: { tenant: {}, ingress: {}, sampling: {}, readSecret: {} },
+  const ingress = firstOpenIngressFixture();
+  const rawResources = JSON.stringify({ version: "techlong/ecs-first-open-resources/v2", selection: wanted.selection,
+    settings: { dnsTarget: ingress.public.dnsName }, scope: {},
+    management: { target: {}, fence: {} }, inspector: { tenant: {}, ingress, sampling: {}, readSecret: {} },
     ownershipTableArn: "fixture", cell: { cleanup: {}, privateSubnetIds: ["subnet-aaaaaaaa", "subnet-bbbbbbbb"] },
     applicationSecret: {}, controlPublicKey: {}, control: { credentials: {} } });
   const digest = raw => createHash("sha256").update(raw).digest("hex");
@@ -69,6 +75,36 @@ test("reviewed I2 installation binds a later Web execution to the one attested t
     controlSecretArn: `arn:aws:secretsmanager:${region}:${account}:secret:techlong/sandbox/platform/first-open-launcher-control-abc123`,
     controlSecretVersion: "5".repeat(32), selection: wanted.selection, resourceBindingSha256: digest(rawResources) };
   const launchRaw = JSON.stringify(launcherBinding);
+  const web = hostingTemplate().Resources.TaskDefinition;
+  web.Properties.ContainerDefinitions[0].Image = platformImage;
+  const webSnapshot = structuredClone(web);
+  const taskIdentity = JSON.stringify({ version: "techlong/ecs-first-open-task/v1", clusterArn: firstOpenLauncherScope.clusterArn,
+    family: FIRST_OPEN_TASK_FAMILY, containerName: FIRST_OPEN_TASK_CONTAINER, taskRoleArn: FIRST_OPEN_TASK_ROLE, image: platformImage,
+    controlHost: launcherBinding.controlDatabaseHost, controlDatabase: launcherBinding.controlDatabaseName,
+    writeDbRole: "techlong_first_open_writer", readDbRole: "techlong_first_open_reader" });
+  const login = name => ({ arn: `arn:aws:secretsmanager:${region}:${account}:secret:techlong/sandbox/platform/${name}-abc123`,
+    versionId: "5".repeat(32), jsonKey: "database_url" });
+  const renderInput = { web, identity: { json: taskIdentity, sha256: digest(taskIdentity) },
+    resources: { json: rawResources, sha256: digest(rawResources) }, writeLogin: login("write"), readLogin: login("read") };
+  const rendered = renderFirstOpenPlatformTaskDefinitions(renderInput);
+  assert.deepEqual(web, webSnapshot);
+  delete webSnapshot.Properties.ContainerDefinitions[0].LogConfiguration;
+  assert.deepEqual(rendered.TaskDefinition, webSnapshot);
+  const opening = rendered.FirstOpenTaskDefinition.Properties;
+  const [openingContainer] = opening.ContainerDefinitions;
+  for (const container of [rendered.TaskDefinition.Properties.ContainerDefinitions[0], openingContainer]) {
+    assert.equal(Object.hasOwn(container, "LogConfiguration"), false);
+    assert.equal(Object.hasOwn(container, "FirelensConfiguration"), false);
+  }
+  assert.equal(Object.hasOwn(openingContainer, "Command"), false);
+  assert.equal(Object.hasOwn(openingContainer, "EntryPoint"), false);
+  assert.deepEqual(openingContainer.Secrets.map(({ Name, ValueFrom }) => [Name, ValueFrom]), [
+    ["TECHLONG_SAAS_CONTROL_RDS_URL", `${renderInput.writeLogin.arn}:database_url::${renderInput.writeLogin.versionId}`],
+    ["TECHLONG_FIRST_OPEN_CONTROL_READ_RDS_URL", `${renderInput.readLogin.arn}:database_url::${renderInput.readLogin.versionId}`],
+  ]);
+  const unapprovedWeb = structuredClone(web);
+  unapprovedWeb.Properties.ContainerDefinitions[0].LogConfiguration = { LogDriver: "awsfirelens" };
+  assert.throws(() => renderFirstOpenPlatformTaskDefinitions({ ...renderInput, web: unapprovedWeb }), /WEB_TASK_DEFINITION_SCOPE/);
   const summary = instanceId => {
     const record = executions.get(approvedIds.get(instanceId));
     return { instanceId, eligible: !record, executionId: record?.executionId ?? null, approvedAt: record?.approvedAt ?? null,
@@ -153,7 +189,7 @@ test("reviewed I2 installation binds a later Web execution to the one attested t
     return [{ results: [], meta: {} }, { results: [await read.first()], meta: {} }];
   } };
 
-  const { functionName, invocationArn, taskFamily, cpu, memory, taskRoleArn, executionRoleArn, logGroup, databaseUser, clusterArn } = firstOpenLauncherScope;
+  const { functionName, invocationArn, databaseUser, clusterArn } = firstOpenLauncherScope;
   const session = { RoleArn: `arn:aws:iam::${account}:role/TechlongSandboxPlatformWebFirstOpenInvokeRole`, AccessKeyId: "ASIA" + "A".repeat(16),
     SecretAccessKey: "z".repeat(40), Token: "fixture-session-token-valid-shape", Expiration: new Date(now + 300_000).toISOString() };
   const launch = createFirstOpenLaunchHandler({
@@ -172,11 +208,13 @@ test("reviewed I2 installation binds a later Web execution to the one attested t
       if (command instanceof DescribeTaskDefinitionCommand) {
         calls.push(["describe", command.input.taskDefinition]);
         assert.deepEqual(command.input, { taskDefinition: taskDefinitionArn });
-        return { taskDefinition: { taskDefinitionArn, family: taskFamily, revision, status: "ACTIVE", requiresCompatibilities: ["FARGATE"],
-          networkMode: "awsvpc", cpu, memory, runtimePlatform: { cpuArchitecture: "X86_64", operatingSystemFamily: "LINUX" }, taskRoleArn, executionRoleArn,
-          containerDefinitions: [{ name: "first-open", image: platformImage, essential: true,
-            environment: Object.entries(resourcesEnv).map(([name, value]) => ({ name, value })),
-            logConfiguration: { logDriver: "awslogs", options: { "awslogs-group": logGroup, "awslogs-region": region, "awslogs-stream-prefix": "first-open" } } }] } };
+        return { taskDefinition: { taskDefinitionArn, family: opening.Family, revision, status: "ACTIVE", requiresCompatibilities: opening.RequiresCompatibilities,
+          networkMode: opening.NetworkMode, cpu: opening.Cpu, memory: opening.Memory, taskRoleArn: opening.TaskRoleArn,
+          executionRoleArn: opening.ExecutionRoleArn, runtimePlatform: { cpuArchitecture: opening.RuntimePlatform.CpuArchitecture,
+            operatingSystemFamily: opening.RuntimePlatform.OperatingSystemFamily }, containerDefinitions: [{ name: openingContainer.Name,
+            image: openingContainer.Image, essential: openingContainer.Essential,
+            environment: openingContainer.Environment.map(({ Name, Value }) => ({ name: Name, value: Value })),
+            secrets: openingContainer.Secrets.map(({ Name, ValueFrom }) => ({ name: Name, valueFrom: ValueFrom })) }] } };
       }
       assert.ok(command instanceof RunTaskCommand);
       const { clientToken, overrides } = command.input;
@@ -219,7 +257,7 @@ test("reviewed I2 installation binds a later Web execution to the one attested t
   assert.deepEqual(calls, [["committed", rejectedId], ["reserve", rejectedId], ["committed", id], ["reserve", id],
     ["describe", taskDefinitionArn], ["run", id], ["ack", id]]);
   assert.equal(executions.get(rejectedId).dispatchToken, undefined);
-  const settings = { writeBefore: now + 30_000, baselineDigest: "8".repeat(64), databaseSchemaVersion: "sample", dnsTarget: "fixture.internal" };
+  const settings = { writeBefore: now + 30_000, baselineDigest: "8".repeat(64), databaseSchemaVersion: "sample", dnsTarget: ingress.public.dnsName };
   const readDb = { prepare() { return assert.fail("this regression ends after the single claim"); } };
   const portsFor = taskDefinitionArn => createEcsFirstOpenTaskPorts({ ...settings, db, readDb, taskArn, taskDefinitionArn,
     management: {}, reader: {} });

@@ -28,7 +28,6 @@ export const firstOpenLauncherScope = Object.freeze({
   executionRoleArn: `${iamArn}/TechlongSandboxFirstOpenTaskExecutionRole`,
   taskRoleArn: `${iamArn}/TechlongSandboxFirstOpenTaskRole`,
   launcherRoleArn: `${iamArn}/TechlongSandboxFirstOpenLauncherRole`,
-  logGroup: "/ecs/techlong-sandbox/platform-first-open",
   databaseUser: "techlong_saas_first_open_launcher",
   cpu: "512",
   memory: "1024",
@@ -154,10 +153,8 @@ function matchesTaskDefinition(task: TaskDefinition | undefined, binding: Launch
     container.image === binding.platformImage && container.essential === true && !container.command?.length &&
     !container.entryPoint?.length && !container.environmentFiles?.length && !container.mountPoints?.length &&
     !container.portMappings?.length && !container.privileged && !container.interactive && !container.pseudoTerminal &&
-    container.logConfiguration?.logDriver === "awslogs" &&
-    container.logConfiguration.options?.["awslogs-group"] === firstOpenLauncherScope.logGroup &&
-    container.logConfiguration.options?.["awslogs-region"] === region &&
-    container.logConfiguration.options?.["awslogs-stream-prefix"] === containerName && matchesPinnedResources(container, binding);
+    container.logConfiguration === undefined && container.firelensConfiguration === undefined &&
+    matchesPinnedResources(container, binding);
 }
 
 /** Reserve through the existing SaaS record before the only possible ECS write. */

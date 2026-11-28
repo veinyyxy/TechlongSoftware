@@ -22,6 +22,9 @@ const ecsFirstOpenRegion = "ca-central-1";
 const ecsFirstOpenEnvironmentKey = "aws-sandbox-ca-central-1";
 export const ECS_FIRST_OPEN_RDS_ENVIRONMENT_ID = "env_aws_sandbox_ca_central_1";
 const ecsFirstOpenRdsRole = `arn:aws:iam::${ecsFirstOpenAccount}:role/TechlongSandboxFirstOpenTaskRole`;
+export const ECS_FIRST_OPEN_WEB_CHILD_ROLE = `arn:aws:iam::${ecsFirstOpenAccount}:role/TechlongSandboxPlatformWebFirstOpenRole`;
+export const ECS_FIRST_OPEN_WEB_CHILD_FAMILY = "techlong-sandbox-platform-web-v1";
+const ecsFirstOpenWebDefinition = new RegExp(`^arn:aws:ecs:${ecsFirstOpenRegion}:${ecsFirstOpenAccount}:task-definition/${ECS_FIRST_OPEN_WEB_CHILD_FAMILY}:[1-9][0-9]{0,8}$`);
 const ecsFirstOpenSharedRole = `arn:aws:iam::${ecsFirstOpenAccount}:role/${AWS_SANDBOX_PROVISIONER_ROLE_NAME}`;
 const ecsFirstOpenAuthorityBrand: unique symbol = Symbol("ecs-first-open-rds");
 const ecsFirstOpenAuthorities = new WeakSet<object>();
@@ -35,15 +38,27 @@ type EcsFirstOpenExecutionScope = Readonly<{
 }>;
 type EcsFirstOpenTaskScope = Readonly<{ taskArn: string; taskDefinitionArn: string; roleArn: string }>;
 export type EcsFirstOpenRdsAuthority = EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope &
-  { readonly [ecsFirstOpenAuthorityBrand]: true };
+  { readonly [ecsFirstOpenAuthorityBrand]: true; readonly transport?: "web_child" };
 
 /** Only the prepared ECS entry calls this after local task attestation, the
  * exact durable dispatch ACK and reviewed resource binding. */
 export function createEcsFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope): EcsFirstOpenRdsAuthority {
+  return bindFirstOpenRdsAuthority(input);
+}
+
+/** The Web host may be shared by many approved executions. */
+export function createWebChildFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope): EcsFirstOpenRdsAuthority {
+  return bindFirstOpenRdsAuthority(input, "web_child");
+}
+
+function bindFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope, transport?: "web_child"): EcsFirstOpenRdsAuthority {
   const { taskArn, taskDefinitionArn, roleArn, executionId, jobId, instanceId, workspaceId, writeBefore } = input;
-  if (roleArn !== ecsFirstOpenRdsRole ||
+  const transportMatches = transport === "web_child"
+    ? roleArn === ECS_FIRST_OPEN_WEB_CHILD_ROLE && ecsFirstOpenWebDefinition.test(taskDefinitionArn)
+    : roleArn === ecsFirstOpenRdsRole &&
+      /^arn:aws:ecs:ca-central-1:402010193138:task-definition\/techlong-sandbox-first-open-v1:[1-9][0-9]{0,8}$/.test(taskDefinitionArn);
+  if (!transportMatches ||
       !/^arn:aws:ecs:ca-central-1:402010193138:task\/techlong-sandbox-platform\/[a-f0-9]{32}$/.test(taskArn) ||
-      !/^arn:aws:ecs:ca-central-1:402010193138:task-definition\/techlong-sandbox-first-open-v1:[1-9][0-9]{0,8}$/.test(taskDefinitionArn) ||
       !/^exec_[a-f0-9]{32}$/.test(executionId) || !/^job_[a-f0-9]{24}$/.test(jobId) ||
       jobId === FIRST_OPEN_BASELINE_BINDING.jobId || jobId === FIRST_OPEN_SECOND_SLOT.jobId ||
       ![taskArn, taskDefinitionArn, executionId, jobId, instanceId, workspaceId].every(value => typeof value === "string" && value.trim() === value) ||
@@ -51,6 +66,7 @@ export function createEcsFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope
       !Number.isSafeInteger(writeBefore) || writeBefore <= 0) throw Error("ECS_FIRST_OPEN_RDS_AUTHORITY_SCOPE");
   const authority: EcsFirstOpenRdsAuthority = Object.freeze({
     taskArn, taskDefinitionArn, roleArn, executionId, jobId, instanceId, workspaceId, writeBefore,
+    ...(transport && { transport }),
     [ecsFirstOpenAuthorityBrand]: true as const,
   });
   ecsFirstOpenAuthorities.add(authority);

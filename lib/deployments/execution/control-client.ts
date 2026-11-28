@@ -4,6 +4,7 @@ import type {
   TenantExternalOperationFence,
 } from "./contracts.ts";
 import { clearFirstOwnerPassword } from "./control-secret-redaction.ts";
+import { firstOpenControlAudience } from "./control-jwt.ts";
 import { sha256Hex } from "./hash.ts";
 import {
   validateExpressControlReadinessPolicyV1, assertExpressControlFenceV1, expressReadinessMatchesV1,
@@ -20,8 +21,7 @@ export interface SaaSControlRequest {
 
 export interface SaaSControlTransport {
   /**
-   * Implementations must use the private ALB control listener with verified
-   * mTLS. A plain global fetch implementation is intentionally not provided.
+   * Implementations must use the reviewed ALB control listener with verified mTLS.
    */
   send(request: SaaSControlRequest, input: { signal: AbortSignal }): Promise<{
     status: number;
@@ -117,6 +117,7 @@ export interface SaaSControlEndpointPolicy {
   baseDomain: string;
   /** Explicit new Express path. Omitted: legacy Full behavior is unchanged. */
   expressReadiness?: ExpressControlReadinessPolicyV1;
+  firstOpenExecutionId?: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -295,6 +296,7 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
   private readonly tokenProvider: SaaSControlTokenProvider;
   private readonly baseDomain: string;
   private readonly expressReadiness?: ExpressControlReadinessPolicyV1;
+  private readonly firstOpenExecutionId?: string;
 
   constructor(
     transport: SaaSControlTransport,
@@ -306,6 +308,7 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
     this.baseDomain = assertSaaSControlBaseDomain(endpointPolicy.baseDomain);
     this.expressReadiness = endpointPolicy.expressReadiness
       ? validateExpressControlReadinessPolicyV1(endpointPolicy.expressReadiness) : undefined;
+    this.firstOpenExecutionId = endpointPolicy.firstOpenExecutionId;
   }
 
   private async request(input: {
@@ -325,7 +328,7 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
       hostname: input.hostname,
       baseDomain: this.baseDomain,
     });
-    const audience = `speedfeast-instance:${input.appInstanceId}`;
+    const audience = firstOpenControlAudience(input.appInstanceId, this.firstOpenExecutionId);
     const token = await this.tokenProvider.issue({
       instanceId: input.appInstanceId,
       audience,

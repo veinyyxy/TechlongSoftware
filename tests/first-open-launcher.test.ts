@@ -2,21 +2,24 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { rootCertificates } from "node:tls";
 import { test } from "node:test";
-import { DescribeTaskDefinitionCommand, ECSServiceException, RunTaskCommand, type TaskDefinition } from "@aws-sdk/client-ecs";
+import { DescribeTaskDefinitionCommand, ECSServiceException, RunTaskCommand, type ContainerDefinition, type TaskDefinition } from "@aws-sdk/client-ecs";
 import { GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 import {
   createFirstOpenLaunchHandler, firstOpenLauncherScope as scope, parseFirstOpenLauncherBinding,
 } from "../ops/platform-hosting-v1/first-open-launcher.ts";
 import { FIRST_OPEN_RESOURCE_BINDING_ENV, FIRST_OPEN_RESOURCE_BINDING_SHA_ENV } from "../ops/platform-hosting-v1/first-open-resources-binding.ts";
+import { firstOpenIngressFixture } from "./first-open-ingress-fixture.ts";
 
 const executionId = "exec_" + "a".repeat(32);
 const taskArn = scope.clusterArn.replace(":cluster/", ":task/") + "/" + "b".repeat(32);
 const selection = { jobId: "job_" + "e".repeat(24), instanceId: "app_launcher_fixture", workspaceId: "wsp_launcher_fixture",
   releaseId: "release_" + "f".repeat(32), reviewSha256: "1".repeat(64), hostname: "launcher-fixture.sandbox.techlong.cloud" };
+const ingress = firstOpenIngressFixture();
 // The launcher's task definition supplies the v2 document. Its deeper resource
 // validation occurs independently in the configured task before claim.
 const resources = { version: "techlong/ecs-first-open-resources/v2", selection,
-  settings: {}, scope: {}, management: { target: {}, fence: {} }, inspector: { tenant: {}, sampling: {}, ingress: {}, readSecret: {} },
+  settings: { dnsTarget: ingress.public.dnsName }, scope: {}, management: { target: {}, fence: {} },
+  inspector: { tenant: {}, sampling: {}, ingress, readSecret: {} },
   ownershipTableArn: "fixture-authority-table", cell: { cleanup: {}, privateSubnetIds: ["subnet-aaaaaaaa", "subnet-bbbbbbbb"] },
   control: { credentials: {} }, applicationSecret: {}, controlPublicKey: {} };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -62,9 +65,6 @@ const taskDefinition: TaskDefinition = {
   containerDefinitions: [{
     name: "first-open", image: binding.platformImage, essential: true,
     environment: resourcesEnvironment,
-    logConfiguration: { logDriver: "awslogs", options: {
-      "awslogs-group": scope.logGroup, "awslogs-region": env.AWS_REGION, "awslogs-stream-prefix": "first-open",
-    } },
   }],
 };
 
@@ -182,7 +182,7 @@ test("T4.2 launcher rejects foreign input and runtime before touching credential
   assert.deepEqual(f.trace, []);
 });
 
-test("T4.2 launcher pins one qualified invocation, RDS login, Fargate revision and exact RunTask", async () => {
+test("T4.2 launcher pins one qualified invocation, RDS login, Fargate revision without a log driver and exact RunTask", async () => {
   const f = fixture();
   assert.deepEqual(await f.handler({ executionId }, context), { executionId, status: "acknowledged", taskArn });
   assert.deepEqual(f.trace, ["secret", "pool", "reserve", "describe", "run", "finish", "close"]);
@@ -197,6 +197,22 @@ test("T4.2 launcher pins one qualified invocation, RDS login, Fargate revision a
   assert.deepEqual(await f.handler({ executionId }, context), { executionId, status: "acknowledged", taskArn });
   assert.equal(f.trace.filter(action => action === "describe").length, 1);
   assert.equal(f.trace.filter(action => action === "run").length, 1);
+});
+
+test("T4.2 launcher rejects task definitions configured to forward console output", async () => {
+  const container = taskDefinition.containerDefinitions![0];
+  const loggingVariants: Pick<ContainerDefinition, "logConfiguration" | "firelensConfiguration">[] = [
+    { logConfiguration: { logDriver: "awslogs", options: {
+      "awslogs-group": "/ecs/techlong-sandbox/platform-first-open", "awslogs-region": env.AWS_REGION, "awslogs-stream-prefix": "first-open",
+    } } },
+    { logConfiguration: { logDriver: "awsfirelens", options: { Name: "http", Host: "logs.example.invalid" } } },
+    { firelensConfiguration: { type: "fluentbit" } },
+  ];
+  for (const logging of loggingVariants) {
+    const f = fixture({ observedDefinition: { ...taskDefinition, containerDefinitions: [{ ...container, ...logging }] } });
+    assert.deepEqual(await f.handler({ executionId }, context), { executionId, status: "failed", taskArn: null });
+    assert.ok(f.trace.includes("describe") && !f.trace.includes("run"));
+  }
 });
 
 test("T4.2 launcher never retries an ambiguous RunTask and persists a proven provider denial", async () => {

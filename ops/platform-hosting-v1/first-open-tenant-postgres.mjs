@@ -1,6 +1,8 @@
 import { checkServerIdentity } from "node:tls";
 import { isIPv4 } from "node:net";
 import { Client } from "pg";
+import { FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE, FIRST_OPEN_SHARED_RDS_INSTANCE_ID, isFirstOpenSharedRdsEndpoint,
+  sharedRdsTenantNames, sharedRdsTenantNamesFromMarker } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
 import { loadFirstOpenTenantPostgresPrograms } from "./first-open-backend.mjs";
 
 const names = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
@@ -28,6 +30,15 @@ const firstOpenInspectionSql = `SELECT pg_catalog.shobj_description(
     AND pg_catalog.has_database_privilege(r.oid, current_database(), 'CONNECT')) AS "applicationRoleVerified",
   (EXISTS (SELECT 1 FROM public.saas_instances WHERE singleton_key)) AS "saasMigrated"
   FROM pg_catalog.pg_roles r WHERE r.rolname=$1`;
+const sharedTenantIsolationSql = `SELECT r.rolname::text AS username,
+  (r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid)) AS "isolatedLogin",
+  pg_catalog.has_database_privilege(r.oid, current_database(), 'CONNECT') AS "tenantConnect",
+  pg_catalog.has_database_privilege(r.oid, c.oid, 'CONNECT') AS "controlConnect",
+  EXISTS (SELECT 1 FROM pg_catalog.pg_database d WHERE d.datname <> current_database()
+    AND d.datname ~ '^tenant_[0-9a-f]{16}_db$' AND pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT')) AS "otherTenantConnect"
+  FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_database c WHERE c.datname=$2 AND c.datallowconn
+    AND r.rolname::text=ANY($1::text[])`;
 
 function fail(code) {
   throw Object.assign(Error(code), { code, retryable: false });
@@ -39,16 +50,25 @@ function bindTarget(target) {
       (target.databaseOid !== undefined && (typeof target.databaseOid !== "string" || !oid.test(target.databaseOid) ||
         Number(target.databaseOid) >= 2 ** 32)) ||
       (target.ownershipMarker !== undefined && !ownerMarker.test(target.ownershipMarker))) fail("TENANT_POSTGRES_TARGET");
+  let shared;
   if (target.kind === "local") {
     if (!localHosts.has(target.host)) fail("TENANT_POSTGRES_TARGET");
   } else if (target.kind === "rds") {
     if (target.engine !== "postgres" || target.port !== 5432 || !target.databaseOid || !target.ownershipMarker ||
         typeof target.host !== "string" || !rdsEndpoint.test(target.host) ||
         target.host.split(".")[0] !== target.dbInstanceIdentifier) fail("TENANT_POSTGRES_TARGET");
+    if (target.dbInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID) {
+      try { shared = sharedRdsTenantNamesFromMarker(target.ownershipMarker); }
+      catch { fail("TENANT_POSTGRES_SHARED_TARGET"); }
+      if (!isFirstOpenSharedRdsEndpoint(target.host) || target.database !== shared.database || target.owner !== shared.managementRole ||
+          ![shared.managementRole, shared.applicationRole, shared.inspectorRole].includes(target.username)) {
+        fail("TENANT_POSTGRES_SHARED_TARGET");
+      }
+    }
   } else {
     fail("TENANT_POSTGRES_TARGET");
   }
-  return Object.freeze({ ...target });
+  return Object.freeze({ ...target, shared });
 }
 
 function readRdsPassword(target, raw) {
@@ -58,7 +78,9 @@ function readRdsPassword(target, raw) {
         (url.port || "5432") !== String(target.port) || decodeURIComponent(url.pathname) !== `/${target.database}` ||
         decodeURIComponent(url.username) !== target.username || !url.password || url.hash ||
         ![...url.searchParams].every(([key, value]) => key === "sslmode" && value === "verify-full") ||
-        url.searchParams.getAll("sslmode").length > 1) fail("TENANT_POSTGRES_CREDENTIAL_TARGET");
+        url.searchParams.getAll("sslmode").length > 1 || (target.shared && url.searchParams.get("sslmode") !== "verify-full")) {
+      fail("TENANT_POSTGRES_CREDENTIAL_TARGET");
+    }
     return decodeURIComponent(url.password);
   } catch {
     return fail("TENANT_POSTGRES_CREDENTIAL_TARGET");
@@ -103,6 +125,11 @@ function assertSession(target, row, readOnly) {
         metadata.ownershipMarker !== target.ownershipMarker || metadata.marker?.ownershipMarker !== target.ownershipMarker) {
       fail("TENANT_POSTGRES_OWNERSHIP");
     }
+    if (target.shared && (!privateIpv4(row.serverAddress) || metadata.marker.resourceGeneration !== 1 ||
+        !/^[a-f0-9]{64}$/.test(metadata.marker.stableIdentityHash) ||
+        sharedRdsTenantNames(metadata.marker.stableIdentityHash).ownershipMarker !== target.ownershipMarker)) {
+      fail("TENANT_POSTGRES_SHARED_OWNERSHIP");
+    }
   }
   return {
     database: row.database, username: row.username, owner: row.owner, databaseOid: row.databaseOid,
@@ -128,6 +155,28 @@ function privateIpv4(address) {
   if (typeof address !== "string" || !isIPv4(address)) return false;
   const [first, second] = address.split(".").map(Number);
   return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+}
+
+async function assertSharedTenantIsolation(client, target) {
+  const { managementRole, applicationRole, inspectorRole } = target.shared;
+  const roles = [managementRole, applicationRole, inspectorRole];
+  const { rows } = await client.query(sharedTenantIsolationSql, [roles, FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE]);
+  if (rows.length !== roles.length || roles.some(role => !rows.some(row => row.username === role && row.isolatedLogin === true &&
+      row.tenantConnect === true && row.controlConnect === false && row.otherTenantConnect === false))) {
+    fail("TENANT_POSTGRES_SHARED_ISOLATION");
+  }
+}
+
+async function grantSharedTenantSchema(client, { applicationRole, inspectorRole }, tables) {
+  const quote = name => `"${name}"`;
+  if (!Array.isArray(tables) || !tables.length || tables.some(name => !names.test(name))) fail("TENANT_POSTGRES_SHARED_SCHEMA");
+  for (const sql of [
+    "REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC",
+    `GRANT USAGE ON SCHEMA public TO ${quote(applicationRole)}, ${quote(inspectorRole)}`,
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${tables.map(name => `public.${quote(name)}`).join(", ")} TO ${quote(applicationRole)}`,
+    `GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO ${quote(applicationRole)}`,
+    `GRANT SELECT (singleton_key) ON TABLE public.saas_instances TO ${quote(inspectorRole)}`,
+  ]) await client.query(sql);
 }
 
 async function isEmpty(client, emptySql) {
@@ -194,6 +243,7 @@ export function createTenantPostgresAdapter({ target: input, localPassword, loca
       const row = (await query(identitySql)).rows[0];
       const identity = assertSession(target, row, readOnly);
       if (identity.tls !== Boolean(ssl)) fail("TENANT_POSTGRES_SESSION_TLS");
+      if (target.shared) await assertSharedTenantIsolation({ query }, target);
       const result = await run({ query }, identity, row.databaseComment);
       if (readOnly) {
         await query("ROLLBACK");
@@ -218,7 +268,8 @@ export function createTenantPostgresAdapter({ target: input, localPassword, loca
     inspect(signal) { return withTarget(true, (_client, identity) => identity, signal); },
     async inspectFirstOpen({ applicationRole, baselineDigest, signal, backendDirectory = "/app/first-open-backend" }) {
       if (target.kind !== "rds" || ![applicationRole, target.username, target.owner].every(name => typeof name === "string" && names.test(name)) ||
-          new Set([applicationRole, target.username, target.owner]).size !== 3 || !/^[a-f0-9]{64}$/.test(baselineDigest)) {
+          new Set([applicationRole, target.username, target.owner]).size !== 3 || !/^[a-f0-9]{64}$/.test(baselineDigest) ||
+          (target.shared && (target.username !== target.shared.inspectorRole || applicationRole !== target.shared.applicationRole))) {
         fail("TENANT_POSTGRES_INSPECTION_SCOPE");
       }
       const { BASELINE_CATALOG_PINS } = await loadFirstOpenTenantPostgresPrograms(backendDirectory);
@@ -264,6 +315,7 @@ export function createTenantPostgresAdapter({ target: input, localPassword, loca
       if (archiveSha256 !== pins.archiveSha256 || manifestSha256 !== pins.manifestSha256) fail("TENANT_POSTGRES_BASELINE_UNAPPROVED");
       const result = await withTarget(false, async (client, identity, databaseComment) => {
         if (identity.serverVersionNum !== productionVersion) fail("TENANT_POSTGRES_INITIALIZATION_VERSION");
+        if (target.shared && JSON.parse(databaseComment).marker.lifecycleState !== "reserved") fail("TENANT_POSTGRES_INITIALIZATION_SCOPE");
         const key = `${target.ownershipMarker}:${identity.databaseOid}`;
         const locked = (await client.query("SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1::text,0)) AS locked",
           [key])).rows[0];
@@ -277,6 +329,7 @@ export function createTenantPostgresAdapter({ target: input, localPassword, loca
         await client.query("SET LOCAL search_path = pg_catalog, public");
         for (const migration of programs.loadSaasPrograms()) await client.query(migration.sql);
         await verifyMigrations(client);
+        if (target.shared) await grantSharedTenantSchema(client, target.shared, baseline.tables);
         if (target.kind === "rds") {
           const metadata = JSON.parse(databaseComment);
           const marker = { ...metadata.marker, resourceGeneration: 1, lifecycleState: "verified",

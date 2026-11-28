@@ -152,7 +152,8 @@ class DeploymentExecutionError extends Error {
 }
 
 type ReviewedLeaseConfig = DeploymentWorkerRuntimeConfig & { firstOnboardingDeadline?: number; firstOnboardingHostname?: string;
-  firstOnboardingSecondSlot?: FirstOpenSecondSlotApproval; firstOpenRdsAuthority?: EcsFirstOpenRdsAuthority };
+  firstOnboardingSecondSlot?: FirstOpenSecondSlotApproval; firstOpenRdsAuthority?: EcsFirstOpenRdsAuthority;
+  firstOnboardingSignal?: AbortSignal };
 
 function assertFirstOnboardingGate(config: ReviewedLeaseConfig, context: DeploymentExecutionContext) {
   const { firstOnboardingSecondSlot: secondSlot, firstOpenRdsAuthority: rds } = config;
@@ -904,6 +905,8 @@ async function withLeaseGuard<T>(input: {
   execute(signal: AbortSignal): Promise<T>;
 }): Promise<T> {
   const controller = new AbortController();
+  const interruption = input.config.firstOnboardingSignal;
+  interruption?.throwIfAborted();
   const intervalMs = Math.max(
     5,
     Math.min(
@@ -985,14 +988,19 @@ async function withLeaseGuard<T>(input: {
     }, intervalMs);
   };
 
-  await renew();
-  schedule();
+  const stopOnInterruption = () => lose(leaseLost());
+  interruption?.addEventListener("abort", stopOnInterruption, { once: true });
   try {
+    await renew();
+    if (controller.signal.aborted) throw leaseLost();
+    schedule();
     const output = await Promise.race([input.execute(controller.signal), lost]);
+    if (controller.signal.aborted) throw leaseLost();
     await renew();
     if (controller.signal.aborted) throw leaseLost();
     return output;
   } finally {
+    interruption?.removeEventListener("abort", stopOnInterruption);
     stop();
   }
 }
@@ -1000,14 +1008,17 @@ async function withLeaseGuard<T>(input: {
 async function checkpoint<T extends object>(input: {
   dependencies: DeploymentWorkerDependencies;
   context: DeploymentExecutionContext;
-  config: DeploymentWorkerRuntimeConfig;
+  config: ReviewedLeaseConfig;
   workerId: string;
   stepKey: string;
   stepInput: Record<string, unknown>;
   execute(signal: AbortSignal): Promise<T>;
 }): Promise<T> {
+  const interruption = input.config.firstOnboardingSignal;
+  interruption?.throwIfAborted();
   const now = (input.dependencies.now ?? Date.now)();
   const inputHash = await sha256Hex(input.stepInput);
+  interruption?.throwIfAborted();
   const handle = await input.dependencies.repository.beginStep({
     lease: deploymentLease(input.context, input.workerId),
     stepKey: input.stepKey,
@@ -1023,6 +1034,7 @@ async function checkpoint<T extends object>(input: {
       workerId: input.workerId,
       execute: input.execute,
     });
+    interruption?.throwIfAborted();
     assertSafeDeploymentOutput(output as unknown as Record<string, unknown>);
     const finished = await input.dependencies.repository.finishStep({
       lease: deploymentLease(input.context, input.workerId),
@@ -1040,6 +1052,7 @@ async function checkpoint<T extends object>(input: {
     }
     return output;
   } catch (error) {
+    interruption?.throwIfAborted();
     const normalized = executionError(error);
     await input.dependencies.repository.finishStep({
       lease: deploymentLease(input.context, input.workerId),

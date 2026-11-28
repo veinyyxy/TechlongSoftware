@@ -2,17 +2,22 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { rootCertificates } from "node:tls";
 import pg from "pg";
+import ts from "typescript";
 import { assertRuntimeEnvironment, buildEnvironment } from "../ops/platform-hosting-v1/contract.mjs";
+import { createSaasControlDatabaseBinding, createSandboxPurchaseWebhookDatabaseBinding } from "../ops/platform-hosting-v1/control-database.mjs";
 import { checkIngress, ingressPolicy, PUBLIC_ORIGIN } from "../ops/platform-hosting-v1/ingress.mjs";
-import { SANDBOX_PURCHASE_WEBHOOK_ROLE, readSandboxPurchaseConfiguration,
-  sandboxCheckoutSessionIdFromUrl } from "../lib/purchases/sandbox-first-purchase-config.ts";
-import { authenticateSharedStripeWebhook, finishSandboxFirstCheckout, finishVerifiedSandboxFirstCheckout,
-  sandboxPurchaseOrderId, SANDBOX_PURCHASE_SQL, startSandboxFirstCheckout } from "../lib/purchases/sandbox-first-purchase.ts";
+import * as purchaseConfig from "../lib/purchases/sandbox-first-purchase-config.ts";
+import * as purchaseLogic from "../lib/purchases/sandbox-first-purchase.ts";
 import { randomId } from "../lib/domain/ids.ts";
 import { sandboxFirstPurchaseAttachReplacement, sandboxFirstPurchaseDdl } from "../ops/platform-web-database-role-v1/sandbox-first-purchase-ddl.ts";
 import { buildDeploymentClaimStatement } from "../lib/deployments/lease.ts";
 import { buildFirstOnboardingJob, FIRST_ONBOARDING_HOLD_AT, SELECT_FIRST_ONBOARDING } from "../lib/deployments/first-onboarding.ts";
+
+const { SANDBOX_PURCHASE_WEBHOOK_ROLE, readSandboxPurchaseConfiguration, sandboxCheckoutSessionIdFromUrl } = purchaseConfig;
+const { authenticateSharedStripeWebhook, finishSandboxFirstCheckout, finishVerifiedSandboxFirstCheckout,
+  sandboxPurchaseOrderId, SANDBOX_PURCHASE_SQL, startSandboxFirstCheckout } = purchaseLogic;
 
 const scope = {
   workspaceId: "wsp_" + "a".repeat(24), planId: randomId("pln"),
@@ -52,6 +57,15 @@ const cfg = {
   TECHLONG_SANDBOX_STRIPE_TEST_WEBHOOK_SECRET: signingSecret,
   DATABASE_URL: "postgresql://web:synthetic@fixed.neon.tech/sandbox?sslmode=verify-full",
   TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: `postgresql://${webhook}:synthetic@fixed.neon.tech/sandbox?sslmode=verify-full`,
+};
+const rdsHost = "control-fixture.abcde12345.ca-central-1.rds.amazonaws.com";
+const rdsUrl = (role, password) => `postgresql://${role}:${password}@${rdsHost}:5432/sandbox?sslmode=verify-full`;
+const rdsCfg = {
+  ...cfg, DATABASE_URL: undefined, AWS_EXECUTION_ENV: "AWS_ECS_FARGATE", AWS_REGION: "ca-central-1",
+  ECS_CONTAINER_METADATA_URI_V4: "http://169.254.170.2/v4/stripe-fixture",
+  TECHLONG_SAAS_CONTROL_DATABASE_MODE: "rds-postgresql", TECHLONG_SAAS_CONTROL_RDS_HOST: rdsHost,
+  TECHLONG_SAAS_CONTROL_RDS_DATABASE: "sandbox", TECHLONG_SAAS_CONTROL_RDS_URL: rdsUrl(web, "web-fixture"),
+  TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: rdsUrl(webhook, "webhook-fixture"),
 };
 function event(object = {}, envelope = {}) {
   return { id: "evt_SandboxOne", type: "checkout.session.completed", livemode: false,
@@ -115,6 +129,121 @@ test("closed hosting rejects live credentials, unbound database and enabled work
   duplicate.rawHeaders.push("Stripe-Signature", signed(event()).signature);
   assert.equal(checkIngress(duplicate, trusted), 400);
   assert.throws(() => sandboxFirstPurchaseDdl({ ...scope, workspaceId: scope.workspaceId + "'" }));
+});
+
+test("native Stripe configuration requires the two fixed roles on the same verified RDS target", () => {
+  assert.doesNotThrow(() => assertRuntimeEnvironment(rdsCfg));
+  assert.throws(() => assertRuntimeEnvironment({ ...rdsCfg, TECHLONG_PLATFORM_CONTROL_HOSTED: "true" }), /CLOSED_RUNTIME_REQUIRED/);
+  assert.equal(readSandboxPurchaseConfiguration(rdsCfg)?.databaseMode, "rds-postgresql");
+  assert.equal(readSandboxPurchaseConfiguration(cfg)?.databaseMode, "neon");
+  const noPool = () => assert.fail("invalid config opened a pool");
+  for (const override of [
+    { DATABASE_URL: cfg.DATABASE_URL }, { AWS_EXECUTION_ENV: "local" }, { AWS_REGION: "us-east-1" },
+    { ECS_CONTAINER_METADATA_URI_V4: "https://fixture.invalid/v4/test" }, { NODE_TLS_REJECT_UNAUTHORIZED: "0" },
+    { NODE_USE_ENV_PROXY: "1" },
+    { TECHLONG_SAAS_CONTROL_RDS_URL: rdsUrl("wrong_role", "web-fixture") },
+    { TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: undefined },
+    { TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: cfg.TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB },
+    { TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: rdsUrl(web, "webhook-fixture") },
+    { TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: rdsUrl(webhook, "web-fixture") },
+    ...[[rdsHost, `other.${rdsHost}`], ["/sandbox?", "/other?"], [":5432", ":5433"], ["verify-full", "require"],
+      ["verify-full", "verify-full&sslmode=disable"]].map(([from, to]) => ({
+      TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB: rdsCfg.TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB.replace(from, to),
+    })),
+  ]) {
+    const env = { ...rdsCfg, ...override };
+    assert.throws(() => assertRuntimeEnvironment(env), /PLATFORM_HOSTING_/);
+    assert.equal(readSandboxPurchaseConfiguration(env), null);
+    assert.throws(() => createSandboxPurchaseWebhookDatabaseBinding(env, { openPool: noPool, readCa: noPool })(),
+      /SAAS_CONTROL_RDS_WEBHOOK_BINDING_INVALID/);
+  }
+  assert.equal(createSandboxPurchaseWebhookDatabaseBinding(cfg, { openPool: noPool, readCa: noPool })(), undefined);
+});
+
+test("native Stripe application uses the separate RDS roles for checkout and signed completion without falling back to Neon", async (t) => {
+  const stripe = mockStripe(t);
+  const trace = [];
+  const pools = [];
+  let checkoutUrl;
+  let paid = false;
+  const queryValues = new Map([
+    ["SELECT sandbox_first_purchase.reserve($1, $2, $3, $4, $5, $6, $7, $8, $9) AS value",
+      [web, () => checkoutUrl ? { orderId, created: false, checkoutUrl } : { orderId, created: true }]],
+    ["SELECT sandbox_first_purchase.attach($1, $2, $3, $4, $5) AS value", [web, (args) => { checkoutUrl = args[3]; return true; }]],
+    [SANDBOX_PURCHASE_SQL.webhookOrder, [webhook, () => ({ sessionId, templateId, status: paid ? "paid" : "checkout_pending" })]],
+    [SANDBOX_PURCHASE_SQL.complete, [webhook, () => { if (paid) return "duplicate"; paid = true; return "accepted"; }]],
+  ]);
+  const dependencies = { readCa: () => rootCertificates[0], openPool(options) {
+    assert.equal(options.host, rdsHost);
+    assert.equal(options.port, 5432);
+    assert.equal(options.ssl.rejectUnauthorized, true);
+    assert.equal(options.ssl.servername, rdsHost);
+    pools.push(options.user);
+    return { async query(sql, args) {
+      const [role, reply] = queryValues.get(sql) ?? assert.fail(`unexpected SQL ${sql}`);
+      assert.equal(options.user, role);
+      trace.push([role, sql]);
+      return { rows: [{ value: reply(args) }], fields: [], command: "SELECT", rowCount: 1 };
+    } };
+  } };
+  const webhookBinding = createSandboxPurchaseWebhookDatabaseBinding(rdsCfg, dependencies);
+  const env = { ...rdsCfg, get TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB() { return webhookBinding(); } };
+  const webBinding = createSaasControlDatabaseBinding(env, dependencies);
+  const runtime = ts.transpileModule(await readFile(new URL("../lib/purchases/sandbox-first-purchase-runtime.ts", import.meta.url), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const imports = {
+    "cloudflare:workers": { env }, "@neondatabase/serverless": { neon: () => assert.fail("native Stripe used Neon") },
+    "@/db": { getDatabase: webBinding },
+    "@/lib/admin/management": { getPlan: async () => ({ id: scope.planId, productId: purchaseConfig.SANDBOX_PURCHASE_PRODUCT,
+      deploymentProfileKey: "standard-v1", status: "active", productStatus: "active", templateStatus: "active",
+      templateVersionStatus: "published", priceAmount: 1500, currency: "CAD", templateVersionId: templateId,
+      productName: "Fixture", name: "Standard" }) },
+    "@/lib/templates/validation": { resolveTemplateConfiguration: () => ({ data: purchase.configuration }) },
+    "./sandbox-first-purchase-config": purchaseConfig, "./sandbox-first-purchase": purchaseLogic,
+  };
+  const loadApp = () => {
+    const app = {};
+    new Function("require", "exports", runtime)(name => imports[name] ?? assert.fail(`unexpected module ${name}`), app);
+    return app;
+  };
+  const app = loadApp();
+  const checkout = () => app.sandboxPurchaseCheckout({ ...purchase, purchase: { planId: scope.planId } });
+  assert.deepEqual(await checkout(), { purchaseOrderId: orderId, checkoutUrl: hostedUrl, reused: false });
+  assert.deepEqual(await checkout(), { purchaseOrderId: orderId, checkoutUrl: hostedUrl, reused: true });
+  assert.equal(stripe.mock.callCount(), 1);
+  const delivery = signed(event());
+  assert.deepEqual(await app.sandboxPurchaseWebhook(delivery.payload, "bad signature", null), { kind: "invalid" });
+  assert.deepEqual(pools, [web]);
+  assert.deepEqual(await app.sandboxPurchaseWebhook(delivery.payload, delivery.signature, null), {
+    kind: "first-purchase", outcome: "accepted",
+  });
+  assert.deepEqual(await app.sandboxPurchaseWebhook(delivery.payload, delivery.signature, null), {
+    kind: "first-purchase", outcome: "duplicate",
+  });
+  assert.deepEqual(pools, [web, webhook]);
+  assert.deepEqual(trace.map(([role]) => role), [web, web, web, webhook, webhook, webhook, webhook]);
+  imports["cloudflare:workers"].env = rdsCfg;
+  const missingBindingApp = loadApp();
+  await assert.rejects(missingBindingApp.sandboxPurchaseWebhook(delivery.payload, delivery.signature, null),
+    /SAAS_CONTROL_RDS_WEBHOOK_BINDING_UNAVAILABLE/);
+
+  imports["cloudflare:workers"].env = cfg;
+  const neonSql = [];
+  imports["@neondatabase/serverless"].neon = url => {
+    assert.equal(url, cfg.TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB);
+    return { async query(statement, args) {
+      const [role, reply] = queryValues.get(statement) ?? assert.fail(`unexpected Neon SQL ${statement}`);
+      assert.equal(role, webhook);
+      neonSql.push(statement);
+      return [{ value: reply(args) }];
+    } };
+  };
+  assert.deepEqual(await loadApp().sandboxPurchaseWebhook(delivery.payload, delivery.signature, null), {
+    kind: "first-purchase", outcome: "duplicate",
+  });
+  assert.deepEqual(neonSql, [SANDBOX_PURCHASE_SQL.webhookOrder, SANDBOX_PURCHASE_SQL.complete]);
+  assert.deepEqual(pools, [web, webhook]);
 });
 
 test("mis-scoped and live/unsigned callbacks never reach the completion database", async () => {

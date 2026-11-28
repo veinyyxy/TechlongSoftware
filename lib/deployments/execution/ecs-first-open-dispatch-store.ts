@@ -1,9 +1,13 @@
 import { FIRST_ONBOARDING_HOLD_AT, FIRST_ONBOARDING_PREFIX } from "../first-onboarding.ts";
 import { firstOpenTaskDefinitionArnPattern, isFirstOpenDispatchSelection,
-  type FirstOpenDispatchState, type FirstOpenDispatchStore } from "./ecs-first-open-dispatch.ts";
+  type FirstOpenDispatchSelection, type FirstOpenDispatchState, type FirstOpenDispatchStore } from "./ecs-first-open-dispatch.ts";
 import { FIRST_OPEN_BASELINE_BINDING } from "./first-onboarding-baseline-versions.ts";
+import { isFirstOpenExecutionId } from "./ecs-first-open.ts";
 
-const RESERVE = `WITH eligible AS MATERIALIZED (
+function reserveStatement(child: boolean) {
+  const mode = child ? "execution.dispatch_kind = 'web_child'" : "execution.dispatch_kind IS NULL";
+  const host = child ? ", dispatch_host_task_arn = $9, dispatch_host_task_definition_arn = $10" : "";
+  return `WITH eligible AS MATERIALIZED (
   SELECT execution.id, execution.approved_at
   FROM first_open_executions execution
   JOIN users actor ON actor.id = execution.approved_by AND actor.status = 'active' AND actor.is_platform_admin = 1
@@ -19,6 +23,7 @@ const RESERVE = `WITH eligible AS MATERIALIZED (
   JOIN first_open_execution_events approval ON approval.execution_id = execution.id AND approval.sequence = 1
     AND approval.step = 'approval' AND approval.status = 'completed' AND approval.at = execution.approved_at
   WHERE execution.id = $1 AND execution.dispatch_started_at IS NULL AND execution.job_id <> $2
+    AND ${mode}
     AND ($3::text IS NULL OR (
       job.id = $3 AND instance.id = $4 AND instance.workspace_id = $5
       AND execution.release_id = $6 AND execution.review_sha256 = $7
@@ -39,8 +44,8 @@ const RESERVE = `WITH eligible AS MATERIALIZED (
 ), timed AS MATERIALIZED (
   SELECT eligible.*, (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS at FROM eligible
 ), reserved AS (
-  UPDATE first_open_executions execution SET dispatch_token = execution.id, dispatch_started_at = timed.at
-  FROM timed WHERE execution.id = timed.id AND execution.dispatch_started_at IS NULL
+  UPDATE first_open_executions execution SET dispatch_token = execution.id, dispatch_started_at = timed.at${host}
+  FROM timed WHERE execution.id = timed.id AND execution.dispatch_started_at IS NULL AND ${mode}
     AND ($3::text IS NULL OR (
       execution.job_id = $3 AND execution.instance_id = $4
       AND execution.release_id = $6 AND execution.review_sha256 = $7
@@ -50,6 +55,10 @@ const RESERVE = `WITH eligible AS MATERIALIZED (
 )
 INSERT INTO first_open_execution_events (execution_id, sequence, step, status, at)
 SELECT id, 2, 'task_start', 'started', dispatch_started_at FROM reserved RETURNING execution_id`;
+}
+
+const RESERVE = reserveStatement(false);
+const RESERVE_CHILD = reserveStatement(true);
 
 const RECORD_RESULT = `WITH observed AS MATERIALIZED (
   SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS at
@@ -57,6 +66,7 @@ const RECORD_RESULT = `WITH observed AS MATERIALIZED (
   UPDATE first_open_executions execution SET dispatch_outcome = $2, dispatch_task_arn = $3, dispatch_task_definition_arn = $4
   FROM observed
   WHERE execution.id = $1 AND execution.dispatch_token = execution.id AND execution.dispatch_outcome IS NULL
+    AND execution.dispatch_kind IS NULL
     AND observed.at >= execution.dispatch_started_at
     AND EXISTS (SELECT 1 FROM first_open_execution_events event WHERE event.execution_id = execution.id
       AND event.sequence = 2 AND event.step = 'task_start' AND event.status = 'started' AND event.at = execution.dispatch_started_at)
@@ -68,7 +78,7 @@ SELECT id, 3, 'task_start', CASE WHEN dispatch_outcome = 'acknowledged' THEN 'co
 FROM completed RETURNING execution_id`;
 
 const READ = `SELECT coalesce(dispatch_outcome, 'waiting') AS status, dispatch_task_arn AS "taskArn"
-  FROM first_open_executions WHERE id = $1`;
+  FROM first_open_executions WHERE id = $1 AND dispatch_kind IS NULL`;
 
 export function createFirstOpenDispatchStore(db: ApplicationDatabase): FirstOpenDispatchStore {
   return {
@@ -88,6 +98,88 @@ export function createFirstOpenDispatchStore(db: ApplicationDatabase): FirstOpen
     },
     read(executionId) {
       return db.prepare(READ).bind(executionId).first<FirstOpenDispatchState>();
+    },
+  };
+}
+
+export type FirstOpenChildHost = Readonly<{ taskArn: string; taskDefinitionArn: string }>;
+export type FirstOpenChildDispatchOutcome = { status: "acknowledged"; pid: number; tokenSha256: string }
+  | { status: "failed" | "unknown" };
+export type FirstOpenChildExit = { pid: number; tokenSha256: string; code: number | null; signal: string | null };
+
+const CHILD_IDENTITY = `execution.id = $1 AND execution.dispatch_kind = 'web_child'
+  AND execution.dispatch_token = execution.id AND execution.dispatch_host_task_arn = $2
+  AND execution.dispatch_host_task_definition_arn = $3`;
+
+const RECORD_CHILD_RESULT = `WITH observed AS MATERIALIZED (
+  SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS at
+), completed AS (
+  UPDATE first_open_executions execution
+  SET dispatch_outcome = $4, dispatch_child_pid = $5, dispatch_child_token_sha256 = $6
+  FROM observed WHERE ${CHILD_IDENTITY} AND execution.dispatch_outcome IS NULL
+    AND observed.at >= execution.dispatch_started_at
+    AND EXISTS (SELECT 1 FROM deployment_jobs job WHERE job.id = execution.job_id
+      AND job.deployment_id = execution.deployment_id
+      AND ($4 <> 'acknowledged' OR (job.status = 'pending' AND job.attempts = 0 AND job.max_attempts = 1
+        AND job.available_at = ${FIRST_ONBOARDING_HOLD_AT} AND job.lease_owner IS NULL
+        AND job.lease_token IS NULL AND job.lease_expires_at IS NULL AND job.completed_at IS NULL
+        AND observed.at < execution.approved_at + 3600000)))
+    AND EXISTS (SELECT 1 FROM first_open_execution_events event WHERE event.execution_id = execution.id
+      AND event.sequence = 2 AND event.step = 'task_start' AND event.status = 'started' AND event.at = execution.dispatch_started_at)
+  RETURNING execution.id, execution.dispatch_outcome, observed.at
+)
+INSERT INTO first_open_execution_events (execution_id, sequence, step, status, at, error_code)
+SELECT id, 3, 'task_start', CASE WHEN dispatch_outcome = 'acknowledged' THEN 'completed' ELSE dispatch_outcome END, at,
+  CASE WHEN dispatch_outcome = 'unknown' THEN 'RESULT_UNCONFIRMED'
+    WHEN dispatch_outcome = 'failed' THEN 'CHILD_PROCESS_CREATION_FAILED' END
+FROM completed RETURNING execution_id`;
+
+const RECORD_CHILD_EXIT = `WITH observed AS MATERIALIZED (
+  SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS at
+)
+UPDATE first_open_executions execution
+SET dispatch_child_exit_at = observed.at, dispatch_child_exit_code = $6, dispatch_child_exit_signal = $7
+FROM observed WHERE ${CHILD_IDENTITY} AND execution.dispatch_outcome = 'acknowledged'
+  AND execution.dispatch_child_pid = $4 AND execution.dispatch_child_token_sha256 = $5
+  AND execution.dispatch_child_exit_at IS NULL
+  AND EXISTS (SELECT 1 FROM first_open_execution_events event WHERE event.execution_id = execution.id
+    AND event.sequence = 3 AND event.step = 'task_start' AND event.status = 'completed' AND event.at <= observed.at)
+RETURNING execution.id AS execution_id`;
+
+function validChildHost(host: FirstOpenChildHost) {
+  const taskDefinition = firstOpenTaskDefinitionArnPattern.exec(host.taskDefinitionArn);
+  const taskArn = /^(arn:aws:ecs:[a-z0-9-]+:[0-9]{12}):task\/[A-Za-z0-9_-]{1,255}\/[0-9a-f]{32}$/.exec(host.taskArn);
+  return taskDefinition !== null && taskArn !== null && taskDefinition[1] === taskArn[1];
+}
+
+function validProcessProof(pid: number, tokenSha256: string) {
+  return Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff && /^[a-f0-9]{64}$/.test(tokenSha256);
+}
+
+export function createFirstOpenChildDispatchStore(db: ApplicationDatabase) {
+  const matches = (executionId: string, host: FirstOpenChildHost) => isFirstOpenExecutionId(executionId) && validChildHost(host);
+  return {
+    async begin(executionId: string, host: FirstOpenChildHost, selection?: FirstOpenDispatchSelection) {
+      if (!matches(executionId, host) || (selection !== undefined && !isFirstOpenDispatchSelection(selection))) return false;
+      return Boolean(await db.prepare(RESERVE_CHILD).bind(executionId, FIRST_OPEN_BASELINE_BINDING.jobId,
+        selection?.jobId ?? null, selection?.instanceId ?? null, selection?.workspaceId ?? null,
+        selection?.releaseId ?? null, selection?.reviewSha256 ?? null, selection?.hostname ?? null, host.taskArn, host.taskDefinitionArn)
+        .first<{ execution_id: string }>());
+    },
+    async finish(executionId: string, host: FirstOpenChildHost, outcome: FirstOpenChildDispatchOutcome) {
+      if (!matches(executionId, host)) return false;
+      if (outcome.status === "acknowledged" ? !validProcessProof(outcome.pid, outcome.tokenSha256) :
+        outcome.status !== "failed" && outcome.status !== "unknown") return false;
+      return Boolean(await db.prepare(RECORD_CHILD_RESULT).bind(executionId, host.taskArn, host.taskDefinitionArn, outcome.status,
+        outcome.status === "acknowledged" ? outcome.pid : null, outcome.status === "acknowledged" ? outcome.tokenSha256 : null)
+        .first<{ execution_id: string }>());
+    },
+    async recordExit(executionId: string, host: FirstOpenChildHost, exit: FirstOpenChildExit) {
+      if (!matches(executionId, host) || !validProcessProof(exit.pid, exit.tokenSha256) ||
+        (exit.code !== null && (!Number.isInteger(exit.code) || exit.code < 0 || exit.code > 0x7fffffff || exit.signal !== null)) ||
+        (exit.signal !== null && !/^SIG[A-Z0-9]{1,20}$/.test(exit.signal))) return false;
+      return Boolean(await db.prepare(RECORD_CHILD_EXIT).bind(executionId, host.taskArn, host.taskDefinitionArn,
+        exit.pid, exit.tokenSha256, exit.code, exit.signal).first<{ execution_id: string }>());
     },
   };
 }

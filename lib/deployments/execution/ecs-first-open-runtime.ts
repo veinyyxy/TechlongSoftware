@@ -1,6 +1,6 @@
 import { CLAIM_FIRST_ONBOARDING, SELECT_FIRST_ONBOARDING, type FirstOnboardingReviewRow } from "../first-onboarding.ts";
 import type { SoftwareRelease } from "../releases/contract.ts";
-import { createEcsFirstOpenCompletion } from "./ecs-first-open-completion.ts";
+import { createEcsFirstOpenCompletion, type WebChildFirstOpenReceipt } from "./ecs-first-open-completion.ts";
 import type { EcsFirstOpenApproval, EcsFirstOpenPorts } from "./ecs-first-open.ts";
 
 const READ_APPROVAL = `SELECT opened.id AS "executionId", opened.approved_by AS "approvedBy",
@@ -53,6 +53,19 @@ WHERE timed.now_ms < $5::bigint AND timed.now_ms < timed.lease_expires_at
   AND previous.status = CASE WHEN $8 = 'started' THEN 'completed' ELSE 'started' END
 RETURNING execution_id`;
 
+const READ_WEB_CHILD_APPROVAL = READ_APPROVAL.replace(
+  "opened.dispatch_task_arn = $2 AND opened.dispatch_task_definition_arn = $3",
+  `opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $2 AND opened.dispatch_host_task_definition_arn = $3
+    AND opened.dispatch_child_pid = $4 AND opened.dispatch_child_token_sha256 = $5`);
+const CLAIM_WEB_CHILD_APPROVED = CLAIM_APPROVED.replace(
+  "opened.dispatch_task_arn = $19", "opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $19")
+  .replace("opened.dispatch_task_definition_arn = $24",
+    "opened.dispatch_host_task_definition_arn = $24 AND opened.dispatch_child_pid = $25 AND opened.dispatch_child_token_sha256 = $26");
+const WRITE_WEB_CHILD_EVENT = WRITE_EVENT.replace(
+  "opened.dispatch_task_arn = $3", "opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $3")
+  .replace("opened.dispatch_task_definition_arn = $10",
+    "opened.dispatch_host_task_definition_arn = $10 AND opened.dispatch_child_pid = $11 AND opened.dispatch_child_token_sha256 = $12");
+
 const stepSequence = { database_initialization: 4, api_deployment: 6, self_check: 8 } as const;
 
 type TaskSettings = Pick<EcsFirstOpenApproval, "writeBefore" | "baselineDigest" | "databaseSchemaVersion" | "dnsTarget">;
@@ -63,39 +76,52 @@ export function createEcsFirstOpenTaskPorts(input: TaskSettings & {
   readDb: ApplicationDatabase;
   taskArn: string;
   taskDefinitionArn: string;
+  webChild?: Omit<WebChildFirstOpenReceipt, "taskArn" | "taskDefinitionArn">;
+  signal?: AbortSignal;
   management: EcsFirstOpenPorts["management"];
   reader: EcsFirstOpenPorts["reader"];
 }): EcsFirstOpenPorts {
-  const { db, readDb, taskArn, taskDefinitionArn, management, reader, writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget } = input;
+  const { db, readDb, taskArn, taskDefinitionArn, management, reader, writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget,
+    webChild, signal } = input;
+  const child = webChild && { taskArn, taskDefinitionArn, ...webChild };
+  const childArgs = child ? [child.pid, child.tokenSha256] : [];
   return {
     management,
     reader,
+    ...(signal && { signal }),
     async readApproval(executionId) {
-      const row = await db.prepare(READ_APPROVAL).bind(executionId, taskArn, taskDefinitionArn)
+      signal?.throwIfAborted();
+      const row = await db.prepare(child ? READ_WEB_CHILD_APPROVAL : READ_APPROVAL).bind(executionId, taskArn, taskDefinitionArn, ...childArgs)
         .first<Omit<EcsFirstOpenApproval, keyof TaskSettings | "approvedAt"> & { approvedAt: number | string }>();
       if (!row) return null;
       const approvedAt = Number(row.approvedAt);
       return { ...row, approvedAt, writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget };
     },
     readOne(sql, args) {
+      signal?.throwIfAborted();
       if (sql !== SELECT_FIRST_ONBOARDING) throw Error("ECS_FIRST_OPEN_REVIEW_QUERY");
       return db.prepare(SELECT_FIRST_ONBOARDING).bind(...args).first<FirstOnboardingReviewRow>();
     },
-    readRelease: releaseId => readEcsFirstOpenRelease(db, releaseId),
+    readRelease: releaseId => {
+      signal?.throwIfAborted();
+      return readEcsFirstOpenRelease(db, releaseId);
+    },
     async claimApproved(approval, sql, bindings) {
+      signal?.throwIfAborted();
       if (sql !== CLAIM_FIRST_ONBOARDING) throw Error("ECS_FIRST_OPEN_CLAIM_QUERY");
-      const claim = await db.prepare(CLAIM_APPROVED).bind(...bindings, taskArn, approval.approvedBy,
-        approval.approvedAt, approval.reviewSha256, approval.releaseId, taskDefinitionArn).first<{ jobId: string }>();
+      const claim = await db.prepare(child ? CLAIM_WEB_CHILD_APPROVED : CLAIM_APPROVED).bind(...bindings, taskArn, approval.approvedBy,
+        approval.approvedAt, approval.reviewSha256, approval.releaseId, taskDefinitionArn, ...childArgs).first<{ jobId: string }>();
       return claim && { ...claim, executionId: approval.executionId };
     },
     lifecycle: {
       async record(approval, job, event) {
+        signal?.throwIfAborted();
         const sequence = stepSequence[event.step] + (event.status === "started" ? 0 : 1);
-        const updated = await db.prepare(WRITE_EVENT).bind(approval.executionId, job.id, taskArn, job.leaseToken,
-          approval.writeBefore, sequence, event.step, event.status, event.errorCode ?? null, taskDefinitionArn).first();
+        const updated = await db.prepare(child ? WRITE_WEB_CHILD_EVENT : WRITE_EVENT).bind(approval.executionId, job.id, taskArn, job.leaseToken,
+          approval.writeBefore, sequence, event.step, event.status, event.errorCode ?? null, taskDefinitionArn, ...childArgs).first();
         if (!updated) throw Error("ECS_FIRST_OPEN_PROGRESS_UNCONFIRMED");
       },
-      complete: createEcsFirstOpenCompletion({ db, readDb }),
+      complete: createEcsFirstOpenCompletion({ db, readDb, child, signal }),
     },
   };
 }

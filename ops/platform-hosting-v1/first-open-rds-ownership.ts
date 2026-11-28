@@ -14,12 +14,13 @@ import { COST_CONTROL_SCOPE_V1 } from "../../lib/deployments/execution/sandbox-c
 import type { SingleDeploymentClaimScope } from "../../lib/deployments/execution/single-deployment-scope.ts";
 import { assertTenantResourceFence } from "../../lib/deployments/execution/tenant-database.ts";
 import type { TenantExternalOwnershipCoordinatorPort } from "../../lib/deployments/execution/worker.ts";
-import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, FIRST_OPEN_TASK_ROLE as roleArn,
-  type attestFirstOpenTask } from "./first-open-task-identity.ts";
+import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, isFirstOpenRuntimeRole,
+  type FirstOpenRuntimeIdentity } from "./first-open-task-identity.ts";
+import { createFirstOpenHttpsHandler } from "./first-open-https-scope.ts";
 
 export const FIRST_OPEN_RDS_AUTHORITY_TABLE_ARN = COST_CONTROL_SCOPE_V1.tableArn;
 type Approval = Pick<EcsFirstOpenApproval, "executionId" | "jobId" | "instanceId" | "workspaceId">;
-type Identity = Pick<Awaited<ReturnType<typeof attestFirstOpenTask>>, "roleArn" | "credentials">;
+type Identity = Pick<FirstOpenRuntimeIdentity, "roleArn" | "credentials">;
 type RepositorySql = Exclude<ConstructorParameters<typeof NeonDeploymentExecutionRepository>[0], string>;
 type AuthorityRepository = Pick<DeploymentExecutionRepository, "prepareTenantExternalOperation" | "assertTenantExternalOperation" |
   "activateTenantExternalOperation">;
@@ -159,7 +160,7 @@ export function createFirstOpenRdsRepository(sql: RepositorySql, input: Binding)
 function productionDynamo(credentials: Identity["credentials"]): AwsSdkDynamoDbEpochAuthorityDependencies {
   const endpoint = `https://dynamodb.${region}.amazonaws.com`;
   const sdk = DynamoDBDocumentClient.from(new DynamoDBClient({ endpoint, region, credentials,
-    maxAttempts: 1, ignoreConfiguredEndpointUrls: true }));
+    maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint) }));
   return { client: { async send(command, options) {
     if (command instanceof GetCommand) return { ...await sdk.send(command, options) };
     if (command instanceof PutCommand) return { ...await sdk.send(command, options) };
@@ -178,7 +179,7 @@ export function createFirstOpenRdsOwnership(input: Binding & {
 }): { coordinator: TenantExternalOwnershipCoordinatorPort; assertActive(fence: TenantExternalOperationFence, signal: AbortSignal): Promise<void> } {
   const scope = bindScope(input), { fence, checkContext, checkWindow, checkLease, now } = scope;
   const { identity, tableArn, repository, describeTenantStack } = input;
-  requireScope(identity.roleArn === roleArn && typeof identity.credentials === "function" &&
+  requireScope(isFirstOpenRuntimeRole(identity.roleArn) && typeof identity.credentials === "function" &&
     tableArn === FIRST_OPEN_RDS_AUTHORITY_TABLE_ARN, "ECS_FIRST_OPEN_OWNERSHIP_AUTHORITY");
   const store = new AwsSdkDynamoDbEpochAuthority({ tableArn }, input.dynamo ?? productionDynamo(identity.credentials));
   const stableIdentityHash = fence.resourceFence.identity.stableIdentityHash;

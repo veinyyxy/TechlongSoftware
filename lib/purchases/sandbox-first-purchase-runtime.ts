@@ -74,12 +74,18 @@ export async function sandboxPurchaseWebhook(payload: string, signature: string 
     workspaceId: config.workspaceId, payload, signature, sandboxSecret: config.signingSecret, existingSecret,
   });
   if (delivery.kind !== "first-purchase") return delivery;
-  const sql = neon(config.webhookDatabase);
+  const sql = config.databaseMode === "neon" ? neon(config.webhookDatabase) : null;
   const outcome = await finishVerifiedSandboxFirstCheckout({
     scope: config, payload, event: delivery.event,
     webhook: async <T,>(statement: string, args: (string | number)[]) => {
-      const rows = await sql.query(statement, args);
-      return (rows[0]?.value as T | undefined) ?? null;
+      if (sql) {
+        const rows = await sql.query(statement, args);
+        return (rows[0]?.value as T | undefined) ?? null;
+      }
+      const db = bindings.TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB as Partial<ApplicationDatabase> | undefined;
+      if (typeof db?.prepare !== "function") throw new Error("SAAS_CONTROL_RDS_WEBHOOK_BINDING_UNAVAILABLE");
+      const row = await db.prepare(statement).bind(...args).first<{ value: T | null }>();
+      return row?.value ?? null;
     },
   });
   return { kind: "first-purchase", outcome } as const;

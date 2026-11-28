@@ -6,15 +6,16 @@ import {ROOT,makeBuildConfig} from './config.mjs';
 
 export async function buildFirstOpen(outDir=path.join(ROOT,'dist','first-open')){
   const {build}=await import('vite');
-  await build({
-    root:ROOT,configFile:false,envDir:false,publicDir:false,
-    build:{
-      ssr:path.join(ROOT,'ops/platform-hosting-v1/first-open.ts'),
-      target:'node22',
-      outDir,
-      rolldownOptions:{output:{entryFileNames:'first-open.mjs'}},
-    },
-  });
+  for (const name of ['first-open','first-open-child']) await build({
+      root:ROOT,configFile:false,envDir:false,publicDir:false,
+      build:{
+        ssr:path.join(ROOT,`ops/platform-hosting-v1/${name}.ts`),
+        target:'node22',
+        outDir,
+        emptyOutDir:name==='first-open',
+        rolldownOptions:{output:{entryFileNames:`${name}.mjs`}},
+      },
+    });
 }
 
 export async function main(args=process.argv.slice(2)){

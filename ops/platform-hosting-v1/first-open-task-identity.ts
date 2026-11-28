@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { get } from "node:http";
+import { ECS_FIRST_OPEN_WEB_CHILD_FAMILY, ECS_FIRST_OPEN_WEB_CHILD_ROLE } from "../../lib/deployments/execution/gates.ts";
 
 export const FIRST_OPEN_TASK_ACCOUNT = "402010193138";
 export const FIRST_OPEN_TASK_REGION = "ca-central-1";
@@ -7,6 +8,9 @@ export const FIRST_OPEN_TASK_CLUSTER = `arn:aws:ecs:${FIRST_OPEN_TASK_REGION}:${
 export const FIRST_OPEN_TASK_FAMILY = "techlong-sandbox-first-open-v1";
 export const FIRST_OPEN_TASK_CONTAINER = "first-open";
 export const FIRST_OPEN_TASK_ROLE = `arn:aws:iam::${FIRST_OPEN_TASK_ACCOUNT}:role/TechlongSandboxFirstOpenTaskRole`;
+export const FIRST_OPEN_WEB_CHILD_ROLE = ECS_FIRST_OPEN_WEB_CHILD_ROLE;
+export const FIRST_OPEN_WEB_CHILD_FAMILY = ECS_FIRST_OPEN_WEB_CHILD_FAMILY;
+export const FIRST_OPEN_WEB_CHILD_CONTAINER = "web";
 
 const metadataOrigin = "http://169.254.170.2";
 const platformRepository = `${FIRST_OPEN_TASK_ACCOUNT}.dkr.ecr.${FIRST_OPEN_TASK_REGION}.amazonaws.com/techlong-sandbox-platform-web`;
@@ -32,6 +36,24 @@ export interface FirstOpenTaskBinding {
   readDbRole: string;
 }
 
+export type FirstOpenWebChildBinding = Omit<FirstOpenTaskBinding, "version" | "family" | "containerName" | "taskRoleArn"> & {
+  version: "techlong/web-child-host/v1";
+  family: typeof FIRST_OPEN_WEB_CHILD_FAMILY;
+  containerName: typeof FIRST_OPEN_WEB_CHILD_CONTAINER;
+  taskRoleArn: typeof FIRST_OPEN_WEB_CHILD_ROLE;
+};
+
+export function isFirstOpenRuntimeRole(roleArn: string) {
+  return roleArn === FIRST_OPEN_TASK_ROLE || roleArn === FIRST_OPEN_WEB_CHILD_ROLE;
+}
+
+export function isFirstOpenRuntimeSession(arn: string | undefined, roleArn: string, maxLength = 64) {
+  if (!isFirstOpenRuntimeRole(roleArn) || !arn) return false;
+  const prefix = `arn:aws:sts::${FIRST_OPEN_TASK_ACCOUNT}:assumed-role/${roleArn.slice(roleArn.lastIndexOf("/") + 1)}/`;
+  const suffix = arn.slice(prefix.length);
+  return arn.startsWith(prefix) && suffix.length >= 2 && suffix.length <= maxLength && /^[A-Za-z0-9+=,.@_-]+$/.test(suffix);
+}
+
 const bindingFields = [
   "version", "clusterArn", "family", "containerName", "taskRoleArn", "image", "controlHost", "controlDatabase", "writeDbRole", "readDbRole",
 ] as const;
@@ -47,17 +69,32 @@ function record(value: unknown): value is Json {
 }
 
 export function readFirstOpenTaskBinding(env: Env): Readonly<FirstOpenTaskBinding> {
-  const payload = env.TECHLONG_FIRST_OPEN_TASK_BINDING_JSON;
+  return readHostBinding<FirstOpenTaskBinding>(env, "TECHLONG_FIRST_OPEN_TASK_BINDING", {
+    version: "techlong/ecs-first-open-task/v1", family: FIRST_OPEN_TASK_FAMILY,
+    containerName: FIRST_OPEN_TASK_CONTAINER, taskRoleArn: FIRST_OPEN_TASK_ROLE,
+  });
+}
+
+export function readFirstOpenWebChildBinding(env: Env): Readonly<FirstOpenWebChildBinding> {
+  return readHostBinding<FirstOpenWebChildBinding>(env, "TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING", {
+    version: "techlong/web-child-host/v1", family: FIRST_OPEN_WEB_CHILD_FAMILY,
+    containerName: FIRST_OPEN_WEB_CHILD_CONTAINER, taskRoleArn: FIRST_OPEN_WEB_CHILD_ROLE,
+  });
+}
+
+function readHostBinding<T extends FirstOpenTaskBinding | FirstOpenWebChildBinding>(env: Env, prefix: string,
+  expected: Pick<T, "version" | "family" | "containerName" | "taskRoleArn">): Readonly<T> {
+  const payload = env[prefix + "_JSON"];
   try {
     if (!payload || Buffer.byteLength(payload) > 4_096 ||
-      env.TECHLONG_FIRST_OPEN_TASK_BINDING_SHA256 !== createHash("sha256").update(payload).digest("hex")) throw Error();
+      env[prefix + "_SHA256"] !== createHash("sha256").update(payload).digest("hex")) throw Error();
     const value: unknown = JSON.parse(payload);
     if (!record(value) || Object.keys(value).length !== bindingFields.length ||
       !bindingFields.every(field => typeof value[field] === "string")) throw Error();
-    const binding = value as unknown as FirstOpenTaskBinding;
-    if (binding.version !== "techlong/ecs-first-open-task/v1" || binding.clusterArn !== FIRST_OPEN_TASK_CLUSTER ||
-      binding.family !== FIRST_OPEN_TASK_FAMILY || binding.containerName !== FIRST_OPEN_TASK_CONTAINER ||
-      binding.taskRoleArn !== FIRST_OPEN_TASK_ROLE || !imageDigest(binding.image) ||
+    const binding = value as unknown as T;
+    if (binding.version !== expected.version || binding.clusterArn !== FIRST_OPEN_TASK_CLUSTER ||
+      binding.family !== expected.family || binding.containerName !== expected.containerName ||
+      binding.taskRoleArn !== expected.taskRoleArn || !imageDigest(binding.image) ||
       !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9]+\.ca-central-1\.rds\.amazonaws\.com$/.test(binding.controlHost) ||
       !databaseName.test(binding.controlDatabase) || !roleName.test(binding.writeDbRole) || !roleName.test(binding.readDbRole) ||
       binding.writeDbRole === binding.readDbRole) throw Error();
@@ -138,9 +175,20 @@ export async function readEcsTaskCredentials({ env, expectedRoleArn, signal, now
   };
 }
 
-export async function attestFirstOpenTask({ env, binding, signal, now = Date.now, readLocal = readLocalJson }: {
-  env: Env; binding: Readonly<FirstOpenTaskBinding>; signal: AbortSignal; now?: () => number; readLocal?: ReadLocal;
-}) {
+type AttestHostInput<T> = { env: Env; binding: Readonly<T>; signal: AbortSignal; now?: () => number; readLocal?: ReadLocal };
+
+export function attestFirstOpenTask(input: AttestHostInput<FirstOpenTaskBinding>) {
+  return attestHost(input);
+}
+
+export function attestFirstOpenWebChildHost(input: AttestHostInput<FirstOpenWebChildBinding>) {
+  return attestHost(input);
+}
+
+export type FirstOpenRuntimeIdentity = Awaited<ReturnType<typeof attestFirstOpenTask | typeof attestFirstOpenWebChildHost>>;
+
+async function attestHost<T extends FirstOpenTaskBinding | FirstOpenWebChildBinding>({ env, binding, signal, now = Date.now,
+  readLocal = readLocalJson }: AttestHostInput<T>) {
   const metadata = await localReader(signal, readLocal)(localTaskEndpoints(env).task);
   if (!record(metadata) || metadata.Cluster !== binding.clusterArn || metadata.Family !== binding.family ||
     metadata.LaunchType !== "FARGATE" || typeof metadata.TaskARN !== "string" || !metadata.TaskARN.startsWith(taskPrefix) ||

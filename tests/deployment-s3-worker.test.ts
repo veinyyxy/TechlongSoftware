@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { firstOpenIngressFixture } from "./first-open-ingress-fixture.ts";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { zipSync } from "fflate";
 import { firstOpenBuyerSignerSecretName } from "../lib/buyer-forward/signer-binding.ts";
+import { createFirstOpenAdminHandlers } from "../lib/deployments/first-open-admin-http.ts";
+import { createFirstOpenAdminStore, type FirstOpenLogEvent } from "../lib/deployments/first-open-admin-store.ts";
+import { COMPLETE_ECS_FIRST_OPEN, READ_ECS_FIRST_OPEN_COMPLETION } from "../lib/deployments/execution/ecs-first-open-completion.ts";
+import { createEcsFirstOpenTaskPorts } from "../lib/deployments/execution/ecs-first-open-runtime.ts";
 import {
   AwsSdkDeploymentAdapter,
   createAwsSdkDeploymentAdapter,
@@ -334,6 +339,12 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
         persistentUploadsReady: false, artifact: { ...facts.artifact, repository: release.image.repository } });
       facts.resources = Object.fromEntries(stack.resourceInventory.map(({ logicalId, type }) => [logicalId,
         facts.resources[logicalId] ?? { type, physicalId: `synthetic-${logicalId}` }])) as typeof facts.resources;
+      if (facts.resources.TenantPrivateTargetGroup) {
+        const groupArn = facts.resources.TenantPrivateTargetGroup.physicalId;
+        facts.privateTargets = { groupArn, targets: structuredClone(facts.targets.targets) };
+        const [publicTarget] = facts.service.loadBalancers!;
+        facts.service.loadBalancers = [publicTarget, { ...publicTarget, targetGroupArn: groupArn }];
+      }
       facts.taskDefinition.containerDefinitions![0].image = scope.artifactRef;
       Object.assign(facts.tasks[0].containers![0], { image: scope.artifactRef, imageDigest: release.image.platformDigest });
       return { facts, dns: { hostname: approval.hostname, target: approval.dnsTarget },
@@ -355,7 +366,9 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
       awsFactory: async () => ({ ...readyAwsPort(),
         applyTenantStack: async () => assert.fail("legacy apply"),
         applySupervisedTenantStack: async (stack: SupervisedTenantStack, { createOnly }: { createOnly?: true }) => {
-          assert.equal(createOnly, true); assert.equal(stack.resourceInventory.length, 7); calls.push("create"); applied = stack;
+          assert.equal(createOnly, true);
+          assert.equal(stack.resourceInventory.length, stack.parameters.FirstOpenPrivateHttpsListenerArn ? 9 : 7);
+          calls.push("create"); applied = stack;
           stackId = `arn:aws:cloudformation:ca-central-1:402010193138:stack/${stack.stackName}/11111111-2222-3333-4444-555555555555`;
           return { operation: "create" as const, stackId };
         },
@@ -389,10 +402,9 @@ test("reviewed first-open runs one held job to independent technical proof, not 
   assert.equal(calls.filter(call => call === "create").length, 1);
 });
 
-async function ecsFirstOpenFixture() {
+export async function ecsFirstOpenFixture(executionId = `exec_${"9".repeat(32)}`) {
   const fixture = await firstOpenFixture();
   const { options, context, row, release, calls } = fixture;
-  const executionId = `exec_${"9".repeat(32)}`;
   const { jobId, reviewSha256, baselineDigest, databaseSchemaVersion, dnsTarget, hostname, writeBefore } = options.approval;
   const approval: EcsFirstOpenApproval = { executionId, approvedBy: "admin_fixture", approvedAt: options.dependencies.now!() - 1,
     jobId, reviewSha256, baselineDigest, databaseSchemaVersion, dnsTarget, hostname, writeBefore,
@@ -430,13 +442,17 @@ async function rdsFirstOpenFixture() {
   });
   assert.ok(review);
   approval.reviewSha256 = review.reviewSha256;
+  const parameters = context.binding!.tenantStackParameters;
+  const rdsIngress = firstOpenIngressFixture({ vpcId: parameters.VpcId, publicListenerArn: parameters.HttpsListenerArn });
+  approval.dnsTarget = rdsIngress.public.dnsName;
+  fixture.options.approval.dnsTarget = approval.dnsTarget;
   const scope = { ...identity, ...approval };
   const rdsApplicationSecret = { arn: tenantRuntimeSecretRef, versionId: "a".repeat(64) };
   const rdsControlPublicKey = { arn: context.binding!.tenantStackParameters.ControlPublicKeyValueFrom, versionId: "b".repeat(64) };
   const rdsPersistence = { bucket: "techlong-sandbox-synthetic-media", providerVariable: "IMAGE_STORAGE_PROVIDER" as const,
     bucketVariable: "IMAGE_S3_BUCKET" as const, verificationSha256: "c".repeat(64), mediaPublicBaseUrl: "https://synthetic.cloudfront.net" };
   const rdsPrivateSubnetIds = ["subnet-fedcba98765432101", "subnet-1234abcd"] as const;
-  ports.management = { ...ports.management, rdsApplicationSecret, rdsControlPublicKey, rdsPersistence, rdsPrivateSubnetIds };
+  ports.management = { ...ports.management, rdsApplicationSecret, rdsControlPublicKey, rdsPersistence, rdsPrivateSubnetIds, rdsIngress };
   const factory = ports.management.dependencies.awsFactory!;
   const awsRoles: string[] = [];
   ports.management.dependencies.awsFactory = async input => {
@@ -446,7 +462,7 @@ async function rdsFirstOpenFixture() {
     return { ...aws, getCallerIdentity: async () => ({ accountId: "402010193138",
       arn: "arn:aws:sts::402010193138:assumed-role/TechlongSandboxFirstOpenTaskRole/fixture-task" }) };
   };
-  return { ...fixture, scope, rdsApplicationSecret, rdsControlPublicKey, rdsPersistence, rdsPrivateSubnetIds, awsRoles };
+  return { ...fixture, scope, rdsApplicationSecret, rdsControlPublicKey, rdsPersistence, rdsPrivateSubnetIds, rdsIngress, awsRoles };
 }
 
 test("ECS first open runs a single claim, real management and a fresh self-check in one command", async () => {
@@ -535,6 +551,22 @@ test("T4.2 RDS first-open rejects missing and invalid private subnet IDs before 
   }
 });
 
+test("T4.2 RDS first-open rejects missing or conflated public and private ingress before claiming", async () => {
+  const { ports, scope, run, calls, approval, rdsIngress } = await rdsFirstOpenFixture();
+  ports.management.rdsAuthority = createEcsFirstOpenRdsAuthority(scope);
+  for (const ingress of [undefined, { ...rdsIngress, public: { ...rdsIngress.public, albArn: rdsIngress.albArn } }]) {
+    ports.management.rdsIngress = ingress;
+    calls.length = 0;
+    await assert.rejects(run(), /ECS_FIRST_OPEN_RDS_INGRESS_SCOPE/);
+    assert.deepEqual(calls, ["approval"]);
+  }
+  ports.management.rdsIngress = rdsIngress;
+  approval.dnsTarget = rdsIngress.dnsName;
+  calls.length = 0;
+  await assert.rejects(run(), /ECS_FIRST_OPEN_RDS_INGRESS_SCOPE/);
+  assert.deepEqual(calls, ["approval"]);
+});
+
 test("T4.2 RDS first-open rejects overlap with the legacy subnet binding before tenant management", async () => {
   const { ports, scope, run, context, calls, rdsPrivateSubnetIds } = await rdsFirstOpenFixture();
   ports.management.rdsAuthority = createEcsFirstOpenRdsAuthority(scope);
@@ -544,9 +576,9 @@ test("T4.2 RDS first-open rejects overlap with the legacy subnet binding before 
   assert.deepEqual(calls, ["approval", "claim"]);
 });
 
-test("T4.2 RDS first-open renders exact private subnet order, workload Secret versions, TLS and persistence", async () => {
+test("T4.2 RDS first-open renders exact private subnets, Secret versions and TLS without container log forwarding", async () => {
   const { ports, scope, run, stack, calls, context, rdsApplicationSecret, rdsControlPublicKey, rdsPersistence,
-    rdsPrivateSubnetIds } = await rdsFirstOpenFixture();
+    rdsPrivateSubnetIds, rdsIngress } = await rdsFirstOpenFixture();
   const legacySubnetIds = context.binding!.tenantStackParameters.SubnetIds;
   ports.management.rdsAuthority = createEcsFirstOpenRdsAuthority(scope);
   const originalReader = ports.reader;
@@ -561,6 +593,7 @@ test("T4.2 RDS first-open renders exact private subnet order, workload Secret ve
     }> } };
     const [app] = resource.Properties.ContainerDefinitions;
     assert.equal(app.Name, "speedfeast-backend");
+    assert.equal(Object.hasOwn(app, "LogConfiguration"), false);
     const parameters = applied.template.Parameters as Record<string, unknown>;
     assert.deepEqual(parameters.TenantRuntimeSecretArn, { Type: "String", Default: rdsApplicationSecret.arn,
       AllowedValues: [rdsApplicationSecret.arn] });
@@ -568,11 +601,30 @@ test("T4.2 RDS first-open renders exact private subnet order, workload Secret ve
     assert.deepEqual(parameters.SubnetIds, { Type: "String", Default: privateSubnetIds, AllowedValues: [privateSubnetIds] });
     assert.equal(applied.parameters.SubnetIds, privateSubnetIds);
     assert.equal(context.binding!.tenantStackParameters.SubnetIds, legacySubnetIds);
-    const tenantService = resources.TenantService as { Properties: { NetworkConfiguration: unknown } };
+    const tenantService = resources.TenantService as { Properties: { NetworkConfiguration: unknown; LoadBalancers: unknown } };
     assert.deepEqual(tenantService.Properties.NetworkConfiguration, {
       AwsvpcConfiguration: { AssignPublicIp: "DISABLED", SecurityGroups: [{ Ref: "TaskSecurityGroupId" }],
         Subnets: { "Fn::Split": [",", { Ref: "SubnetIds" }] } },
     });
+    assert.deepEqual(tenantService.Properties.LoadBalancers, ["TenantTargetGroup", "TenantPrivateTargetGroup"].map(logicalId => ({
+      ContainerName: "speedfeast-backend", ContainerPort: 3000, TargetGroupArn: { Ref: logicalId },
+    })));
+    const rule = (id: string) => (resources[id] as { Properties: { ListenerArn: unknown; Actions: unknown; Conditions: unknown } }).Properties;
+    assert.deepEqual(rule("TenantListenerRule").ListenerArn, { Ref: "HttpsListenerArn" });
+    assert.deepEqual(rule("TenantListenerRule").Actions, [{ Type: "forward", TargetGroupArn: { Ref: "TenantTargetGroup" } }]);
+    assert.deepEqual(rule("TenantBusinessControlDenyRule").ListenerArn, { Ref: "HttpsListenerArn" });
+    assert.deepEqual(rule("TenantPrivateHealthListenerRule").ListenerArn, { Ref: "FirstOpenPrivateHttpsListenerArn" });
+    assert.deepEqual(rule("TenantPrivateHealthListenerRule").Conditions, [
+      { Field: "host-header", HostHeaderConfig: { Values: [{ Ref: "TenantHostname" }] } },
+      { Field: "path-pattern", PathPatternConfig: { Values: ["/health", "/ready"] } },
+    ]);
+    assert.deepEqual(rule("TenantControlListenerRule").ListenerArn, { Ref: "FirstOpenPrivateControlListenerArn" });
+    for (const id of ["TenantPrivateHealthListenerRule", "TenantControlListenerRule"]) {
+      assert.deepEqual(rule(id).Actions, [{ Type: "forward", TargetGroupArn: { Ref: "TenantPrivateTargetGroup" } }]);
+    }
+    assert.equal(applied.parameters.HttpsListenerArn, rdsIngress.public.httpsListenerArn);
+    assert.equal(applied.parameters.FirstOpenPrivateHttpsListenerArn, rdsIngress.httpsListenerArn);
+    assert.equal(applied.parameters.FirstOpenPrivateControlListenerArn, rdsIngress.controlListenerArn);
     assert.equal(applied.parameters.JwtExpiresIn, "7d");
     assert.equal(applied.parameters.MerchantJwtExpiresIn, "12h");
     const secretSelectors = Object.fromEntries(app.Secrets.map(secret => [secret.Name,
@@ -592,7 +644,8 @@ test("T4.2 RDS first-open renders exact private subnet order, workload Secret ve
     assert.equal(renderedEnv.DATABASE_URL, undefined);
     facts.databaseProfile = "full_password";
     const describedApp = facts.taskDefinition.containerDefinitions![0];
-    describedApp.name = facts.tasks[0].containers![0].name = facts.service.loadBalancers![0].containerName = app.Name;
+    describedApp.name = facts.tasks[0].containers![0].name = app.Name;
+    for (const registration of facts.service.loadBalancers!) registration.containerName = app.Name;
     describedApp.environment = app.Environment.filter((entry): entry is { Name: string; Value: string } => typeof entry.Value === "string")
       .map(({ Name, Value }) => ({ name: Name, value: Value }));
     describedApp.secrets = Object.entries(secretSelectors).map(([name, valueFrom]) => ({ name, valueFrom }));
@@ -657,6 +710,115 @@ test("ECS first open stops after Management fails, or before activation when sel
   assert.equal(inspection.calls.at(-1), "inspect");
   assert.equal(inspection.context.appInstance.status, "pending");
   assert.equal(inspection.context.deployment.status, "verifying");
+});
+
+function simulatedFirstOpenDatabase(query: (sql: string, values: DatabaseValue[]) => unknown): ApplicationDatabase {
+  return {
+    prepare(sql) {
+      let values: DatabaseValue[] = [];
+      return {
+        bind(...args) { values = args; return this; },
+        async first<T>() { return query(sql, values) as T | null; },
+        async all() { return assert.fail("unexpected list query"); },
+        async run() { return assert.fail("unexpected statement execution"); },
+      };
+    },
+    async batch() { return assert.fail("unexpected transaction"); },
+  };
+}
+
+test("simulated ECS first-open persists success and failure logs for the original per-instance admin API", async t => {
+  for (const failure of [false, true]) {
+    await t.test(failure ? "migration failure" : "successful activation", async () => {
+      const { run, ports, approval, executionId } = await ecsFirstOpenFixture();
+      const { instanceId } = approval;
+      const actor = { id: "admin_fixture", status: "active" as const, isPlatformAdmin: true };
+      const taskArn = `arn:aws:ecs:ca-central-1:402010193138:task/techlong-sandbox-platform/${"a".repeat(32)}`;
+      const taskDefinitionArn = "arn:aws:ecs:ca-central-1:402010193138:task-definition/techlong-sandbox-first-open-v1:17";
+      const events: Omit<FirstOpenLogEvent, "reason">[] = [];
+      const record = (step: FirstOpenLogEvent["step"], status: FirstOpenLogEvent["status"], errorCode: string | null = null) => {
+        events.push({ step, status, errorCode, at: approval.approvedAt + events.length });
+      };
+      record("approval", "completed");
+      record("task_start", "started");
+      record("task_start", "completed");
+      let leaseToken: DatabaseValue, committed = false, readback = false;
+      const taskDb = simulatedFirstOpenDatabase((sql, args) => {
+        if (sql.includes("INSERT INTO first_open_execution_events")) {
+          const [id, jobId, task, lease, before, sequence, step, status, errorCode, definition] = args;
+          leaseToken ??= lease;
+          assert.deepEqual([id, jobId, task, lease, before, sequence, definition],
+            [executionId, approval.jobId, taskArn, leaseToken, approval.writeBefore, events.length + 1, taskDefinitionArn]);
+          record(step as FirstOpenLogEvent["step"], status as FirstOpenLogEvent["status"], errorCode as string | null);
+          return { execution_id: id };
+        }
+        assert.equal(JSON.parse(String(args[0])).approval.executionId, executionId);
+        if (sql === COMPLETE_ECS_FIRST_OPEN) {
+          assert.equal(args[1], leaseToken);
+          assert.deepEqual(events.at(-1)?.step, "activation");
+          committed = true;
+          return { instanceId, committed: 1 };
+        }
+        if (sql.includes("'activation','started'")) {
+          assert.equal(args[1], leaseToken);
+          record("activation", "started");
+        } else {
+          assert.match(sql, /'activation','completed'/);
+          assert.equal(readback, true);
+          record("activation", "completed");
+        }
+        return { executionId };
+      });
+      const readDb = simulatedFirstOpenDatabase((sql, args) => {
+        assert.equal(sql, READ_ECS_FIRST_OPEN_COMPLETION);
+        assert.equal(JSON.parse(String(args[0])).approval.instanceId, instanceId);
+        assert.equal(committed, true);
+        readback = true;
+        return { instanceId, revision: 0 };
+      });
+      ports.lifecycle = createEcsFirstOpenTaskPorts({ ...approval, db: taskDb, readDb, taskArn, taskDefinitionArn,
+        management: ports.management, reader: ports.reader }).lifecycle;
+      if (failure) {
+        ports.management.dependencies.tenantDatabase!.migrateTenantDatabase = async () => {
+          throw Object.assign(Error("private synthetic failure"), { code: "TENANT_MIGRATION_FAILED" });
+        };
+        await assert.rejects(run(), /private synthetic failure/);
+      } else {
+        assert.deepEqual((await run()).completion, { outcome: "activated", revision: 0 });
+      }
+
+      const saved = structuredClone(events);
+      const adminDb = simulatedFirstOpenDatabase((sql, args) => {
+        assert.match(sql, /^SELECT [\s\S]*FROM app_instances instance/);
+        assert.match(sql, /event\.execution_id = opened\.id/);
+        assert.match(sql, /WHERE instance\.id = \$2$/);
+        assert.equal(args[0], actor.id);
+        const matched = args[1] === instanceId;
+        return { instanceId: args[1], eligible: !matched, executionId: matched ? executionId : null,
+          approvedAt: matched ? approval.approvedAt : null, status: committed ? "succeeded" : "failed",
+          step: events.at(-1)?.step, events: matched ? saved : [] };
+      });
+      const handlers = createFirstOpenAdminHandlers({ authorize: async () => ({ account: { user: actor }, response: null }),
+        store: () => createFirstOpenAdminStore(adminDb) });
+      const logs = async (id: string) => {
+        const response = await handlers.GET(new Request(`https://fixture.invalid/api/admin/instances/${id}/first-open`),
+          { params: Promise.resolve({ instanceId: id }) });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        return (await response.json()).data;
+      };
+      const view = await logs(instanceId);
+      const stages = failure ? [["database_initialization", "started"], ["database_initialization", "failed"]]
+        : ["database_initialization", "api_deployment", "self_check", "activation"].flatMap(step => [[step, "started"], [step, "completed"]]);
+      assert.deepEqual(view.execution, { id: executionId, approvedAt: approval.approvedAt,
+        step: failure ? "database_initialization" : "activation", status: failure ? "failed" : "succeeded" });
+      assert.deepEqual(view.events.slice(3).map(({ step, status }: FirstOpenLogEvent) => [step, status]), stages);
+      assert.equal(view.events.at(-1).reason, failure ? "数据库初始化失败。" : null);
+      assert.doesNotMatch(JSON.stringify(view), /private synthetic failure/);
+      assert.deepEqual(await logs("app_other"), { instanceId: "app_other", eligible: true, execution: null, events: [] });
+      assert.deepEqual(events, saved);
+    });
+  }
 });
 
 async function authorizeFirstOpenCompletion(options: Parameters<typeof runReviewedFirstOnboarding>[0],

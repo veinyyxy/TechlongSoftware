@@ -64,6 +64,7 @@ COPY --from=build --chown=node:node /app/lib/deployments/controller-v6/configura
 COPY --from=build --chown=node:node /app/lib/deployments/execution/hash.ts ./lib/deployments/execution/
 COPY --from=build --chown=node:node /app/lib/buyer-forward/wire.mjs ./lib/buyer-forward/
 COPY --from=build --chown=node:node /app/lib/purchases/sandbox-first-purchase-config.ts ./lib/purchases/
+COPY --from=build --chown=node:node /app/db/postgres-rds-target.ts ./db/
 COPY --from=build --chown=node:node /app/ops/platform-recovery-control-v1/binding.mjs ./ops/platform-recovery-control-v1/
 COPY --from=build --chown=node:node /app/ops/platform-cloud-v6/contract.mjs ./ops/platform-cloud-v6/
 USER node

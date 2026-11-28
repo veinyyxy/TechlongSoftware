@@ -19,6 +19,15 @@ export type EcsFirstOpenCompletionResult =
   | { outcome: "activated"; revision: 0 }
   | { outcome: "failed" | "unknown" };
 
+/** The ARN describes a reusable Web host. Only the execution-specific
+ * receipt binds that host's child to an approved order. */
+export type WebChildFirstOpenReceipt = Readonly<{
+  taskArn: string;
+  taskDefinitionArn: string;
+  pid: number;
+  tokenSha256: string;
+}>;
+
 const clockMs = "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
 const request = "input AS MATERIALIZED (SELECT $1::jsonb AS req)";
 const executionScope = `FROM input i
@@ -188,7 +197,17 @@ SELECT x.id,11,'activation',$2,${clockMs},$3 FROM public.first_open_executions x
 ${runningActivation}
 WHERE x.id=$1 ON CONFLICT DO NOTHING RETURNING execution_id AS "executionId"`;
 
-async function completionRequest(input: EcsFirstOpenCompletionInput) {
+const webChildCompletion = (sql: string) => sql.replace("x.dispatch_task_arn IS NOT NULL",
+  `x.dispatch_kind='web_child' AND x.dispatch_host_task_arn=i.req#>>'{child,taskArn}'
+    AND x.dispatch_host_task_definition_arn=i.req#>>'{child,taskDefinitionArn}'
+    AND x.dispatch_child_token_sha256=i.req#>>'{child,tokenSha256}'
+    AND x.dispatch_child_pid=(i.req#>>'{child,pid}')::integer`);
+const MARK_WEB_CHILD_ACTIVATION_FAILURE = MARK_ACTIVATION_FAILURE.replace("WHERE x.id=$1", `WHERE x.id=$1
+  AND x.dispatch_token=x.id AND x.dispatch_outcome='acknowledged' AND x.dispatch_kind='web_child'
+  AND x.dispatch_host_task_arn=$4 AND x.dispatch_host_task_definition_arn=$5
+  AND x.dispatch_child_pid=$6 AND x.dispatch_child_token_sha256=$7`);
+
+async function completionRequest(input: EcsFirstOpenCompletionInput, child?: WebChildFirstOpenReceipt) {
   const { approval, context, job, review, release, runtime, target } = input;
   const databaseProfile = input.databaseProfile ?? "express_iam";
   const scope = review.payload.scope;
@@ -236,22 +255,31 @@ async function completionRequest(input: EcsFirstOpenCompletionInput) {
   ]);
   const evidence = { kind: "ecs_first_open_v1", executionId: approval.executionId, jobId: job.id,
     releaseId: release.id, reviewSha256: review.reviewSha256, bindingSha256, selfCheckSha256, observedAt: runtime.observedAt };
-  return canonicalJson({ approval, jobPayload: review.payload, ...target, catalog: release, binding, evidence, controlInputHash,
+  return canonicalJson({ approval, jobPayload: review.payload, ...target, catalog: release, binding, evidence, controlInputHash, ...(child && { child }),
     fence: { stableIdentityHash: resource.identity.stableIdentityHash, ownershipMarker: resource.ownershipMarker,
       epoch: fence.epoch, marker: fence.marker, operationHash: fence.operationHash } });
 }
 
 /** Each write is autocommitted. If the activation write or fresh readback is
  * uncertain, retain the exact execution and record an unconfirmed result. */
-export function createEcsFirstOpenCompletion({ db, readDb }: { db: ApplicationDatabase; readDb: ApplicationDatabase }) {
+export function createEcsFirstOpenCompletion({ db, readDb, child, signal }: {
+  db: ApplicationDatabase; readDb: ApplicationDatabase; child?: WebChildFirstOpenReceipt; signal?: AbortSignal;
+}) {
   if (db === readDb) throw Error("ECS_FIRST_OPEN_FRESH_READ_CONNECTION_REQUIRED");
+  const startSql = child ? webChildCompletion(START_ACTIVATION) : START_ACTIVATION;
+  const commitSql = child ? webChildCompletion(COMPLETE_ECS_FIRST_OPEN) : COMPLETE_ECS_FIRST_OPEN;
+  const readSql = child ? webChildCompletion(READ_ECS_FIRST_OPEN_COMPLETION) : READ_ECS_FIRST_OPEN_COMPLETION;
+  const confirmSql = child ? webChildCompletion(CONFIRM_ACTIVATION) : CONFIRM_ACTIVATION;
   return async function complete(input: EcsFirstOpenCompletionInput): Promise<EcsFirstOpenCompletionResult> {
     const { approval, job, review } = input;
     const executionId = approval.executionId;
     const mark = async (status: "failed" | "unknown") => {
+      if (signal?.aborted) return "unknown";
       const error = status === "failed" ? "ACTIVATION_FAILED" : "RESULT_UNCONFIRMED";
       try {
-        const marked = await db.prepare(MARK_ACTIVATION_FAILURE).bind(executionId, status, error).first<{ executionId: string }>();
+        const args = child ? [child.taskArn, child.taskDefinitionArn, child.pid, child.tokenSha256] : [];
+        const marked = await db.prepare(child ? MARK_WEB_CHILD_ACTIVATION_FAILURE : MARK_ACTIVATION_FAILURE)
+          .bind(executionId, status, error, ...args).first<{ executionId: string }>();
         return marked?.executionId === executionId ? status : "unknown";
       } catch {
         return "unknown";
@@ -259,27 +287,31 @@ export function createEcsFirstOpenCompletion({ db, readDb }: { db: ApplicationDa
     };
 
     try {
-      const scoped = canonicalJson({ approval, jobPayload: review.payload });
-      const started = await db.prepare(START_ACTIVATION).bind(scoped, job.leaseToken).first<{ executionId: string }>();
+      signal?.throwIfAborted();
+      const scoped = canonicalJson({ approval, jobPayload: review.payload, ...(child && { child }) });
+      const started = await db.prepare(startSql).bind(scoped, job.leaseToken).first<{ executionId: string }>();
       if (started?.executionId !== executionId) return { outcome: "unknown" };
     } catch {
       return { outcome: await mark("unknown") };
     }
 
     try {
-      const payload = await completionRequest(input);
+      const payload = await completionRequest(input, child);
       if (!payload) return { outcome: await mark("failed") };
-      const committed = await db.prepare(COMPLETE_ECS_FIRST_OPEN).bind(payload, job.leaseToken)
+      signal?.throwIfAborted();
+      const committed = await db.prepare(commitSql).bind(payload, job.leaseToken)
         .first<{ instanceId: string; committed: number }>();
       if (!committed) return { outcome: await mark("failed") };
       if (committed.instanceId !== approval.instanceId || committed.committed !== 1) return { outcome: await mark("unknown") };
 
-      const readback = await readDb.prepare(READ_ECS_FIRST_OPEN_COMPLETION).bind(payload)
+      signal?.throwIfAborted();
+      const readback = await readDb.prepare(readSql).bind(payload)
         .first<{ instanceId: string; revision: number | string }>();
       if (readback?.instanceId !== approval.instanceId || (readback.revision !== 0 && readback.revision !== "0")) {
         return { outcome: await mark("unknown") };
       }
-      const confirmed = await db.prepare(CONFIRM_ACTIVATION).bind(payload).first<{ executionId: string }>();
+      signal?.throwIfAborted();
+      const confirmed = await db.prepare(confirmSql).bind(payload).first<{ executionId: string }>();
       if (confirmed?.executionId !== executionId) return { outcome: await mark("unknown") };
       return { outcome: "activated", revision: 0 };
     } catch {
