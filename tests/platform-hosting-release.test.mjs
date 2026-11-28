@@ -91,14 +91,20 @@ test('proposed read tables actually exist in tracked schema/migrations; catalog 
   assert.doesNotMatch(WEB_DATABASE_CATALOG_SQL,/\b(?:INSERT|UPDATE|DELETE|GRANT|REVOKE|ALTER|CREATE|DROP|CALL|DO)\b|rolpassword|prosrc|FROM public\./i);
   assert.match(WEB_DATABASE_CATALOG_SQL,/pg_roles/);assert.match(WEB_DATABASE_CATALOG_SQL,/pg_auth_members/);
 });
-test('only successful first main push can export/upload three fixed files, never AWS credentials or registry publication',async()=>{
+test('first main push uploads the legacy archive only with explicit private visibility and always retains scan evidence',async()=>{
   const w=load(await readFile(new URL('../.github/workflows/platform-hosting-candidate.yml',import.meta.url),'utf8'));
   assert.deepEqual(w.permissions,{contents:'read'});assert.equal(w.jobs.candidate.environment,undefined);
   const exportStep=w.jobs.candidate.steps.find(s=>s.name?.startsWith('Export the checked'));
   assert.match(exportStep.if,/github.run_attempt == 1/);assert.match(exportStep.if,/github.event_name == 'push'/);
-  const upload=w.jobs.candidate.steps.find(s=>s.uses?.startsWith('actions/upload-artifact@'));
+  const [upload,scanEvidence,...extraUploads]=w.jobs.candidate.steps.filter(s=>s.uses?.startsWith('actions/upload-artifact@'));
+  assert.deepEqual(extraUploads,[]);
+  assert.equal(upload.if,"github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && "
+    + "github.event.repository.visibility == 'private' && toJSON(github.event.repository.private) == 'true'");
+  assert.match(upload.with.name,/^platform-web-image-/);
   assert.equal(upload.with['retention-days'],3);assert.equal(upload.with.overwrite,false);
   assert.deepEqual(upload.with.path.trim().split('\n').map(x=>x.split('/').at(-1)),['image.tar.gz','image-receipt.json','SHA256SUMS']);
+  assert.equal(scanEvidence.if,"always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1");
+  assert.equal(scanEvidence.with.path,'${{ runner.temp }}/platform-web-image/os-scan-summary.json');
   assert.doesNotMatch(w.jobs.candidate.steps.map(s=>s.run??'').join('\n'),/docker push|configure-aws|aws ecr|id-token|secrets\./);
 });
 

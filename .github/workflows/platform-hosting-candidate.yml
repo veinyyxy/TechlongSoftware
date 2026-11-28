@@ -134,8 +134,11 @@ jobs:
           set -e
           node ops/platform-hosting-v1/security-scan.mjs "$artifact_dir" "$scanner/cache"
           test "$scan_exit" -eq 0
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+      - name: Retain the legacy image archive only for a confirmed private repository
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+          github.event.repository.visibility == 'private' && toJSON(github.event.repository.private) == 'true'
         with:
           name: platform-web-image-${{ github.sha }}-${{ github.run_id }}
           path: |
