@@ -1,0 +1,153 @@
+name: Platform branch release to ECR
+on:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+jobs:
+  publish:
+    if: >-
+      github.repository_id == '1323312747' && github.run_attempt == '1' && github.event.deleted == false &&
+      github.ref_name == (vars.ECR_RELEASE_BRANCH || 'main')
+    environment: techlong-sandbox-ecr-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ECR_ACCOUNT: '402010193138'
+      ECR_REGION: ca-central-1
+      ECR_REPOSITORY: techlong-sandbox-platform-web
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.19.0'
+      - name: Verify the protected platform branch, push, and publisher role
+        shell: bash
+        env:
+          ECR_RELEASE_BRANCH: ${{ vars.ECR_RELEASE_BRANCH }}
+          ECR_RELEASE_ROLE_ARN: ${{ vars.ECR_RELEASE_ROLE_ARN }}
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/ecr-branch-release.mjs guard platform
+      - name: Select first-main proof or publish path
+        id: release_mode
+        shell: bash
+        env:
+          ECR_PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$ECR_PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_REF" == refs/heads/main && "$ECR_PUSH_BEFORE" == '241c4baa2cd72bfd6b7ef93ca9c03bdf2e73e7bd' ]]; then
+            printf "mode=oidc-proof\n" >> "$GITHUB_OUTPUT"
+          else
+            printf "mode=publish\n" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify signed GitHub OIDC source
+        if: steps.release_mode.outputs.mode == 'oidc-proof'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=$(node .github/scripts/ecr-branch-oidc-proof.mjs platform)
+          printf '::notice file=.github/workflows/platform-ecr-release.yml,line=1,title=T42 ECR OIDC proof::%s\n' "$evidence"
+
+      - name: Build the exact tracked platform image
+        if: steps.release_mode.outputs.mode == 'publish'
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          context=$(mktemp -d "$RUNNER_TEMP/platform-ecr-source.XXXXXX")
+          source_archive=$(mktemp "$RUNNER_TEMP/platform-ecr-source-archive.XXXXXX")
+          trap 'rm -f "$source_archive"' EXIT
+          git archive HEAD > "$source_archive"
+          test "$(git get-tar-commit-id < "$source_archive")" = "$GITHUB_SHA"
+          tar -xf "$source_archive" -C "$context"
+          image="techlong-platform-ecr:${GITHUB_SHA}"
+          docker build --platform linux/amd64 --file "$context/ops/platform-hosting-v1/Dockerfile" --tag "$image" "$context"
+          image_id=$(docker image inspect --format '{{.Id}}' "$image")
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_id")" = 'linux/amd64'
+          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+      - name: Check the exact image for HIGH and CRITICAL OS findings
+        if: steps.release_mode.outputs.mode == 'publish'
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          scanner=$(mktemp -d "$RUNNER_TEMP/platform-ecr-trivy.XXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.75.0/trivy_0.75.0_Linux-64bit.tar.gz \
+            --output "$scanner/trivy.tar.gz"
+          echo "c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f  $scanner/trivy.tar.gz" | sha256sum --check --strict
+          tar --extract --gzip --file "$scanner/trivy.tar.gz" --directory "$scanner" trivy
+          touch "$scanner/empty.ignore"
+          set +e
+          (cd "$scanner" && env -i PATH="$PATH" HOME="$HOME" DOCKER_CONFIG="$scanner/docker-config" \
+            "$scanner/trivy" image --image-src docker --scanners vuln --pkg-types os --severity HIGH,CRITICAL \
+            --exit-code 1 --format json --list-all-pkgs --ignorefile "$scanner/empty.ignore" --cache-dir "$scanner/cache" \
+            --timeout 8m --output "$scanner/os-scan.json" "$IMAGE_ID")
+          scan_exit=$?
+          set -e
+          env -i PATH="$PATH" HOME="$HOME" node --experimental-strip-types --input-type=module - \
+            "$scanner/os-scan.json" "$scanner/cache/db/metadata.json" "$IMAGE_ID" <<'NODE'
+          import {readFile} from 'node:fs/promises';
+          import {checkCandidateScan} from './ops/platform-hosting-v1/security-scan.mjs';
+
+          const [, , reportPath, databasePath, imageId] = process.argv;
+          const report = JSON.parse(await readFile(reportPath, 'utf8'));
+          const database = JSON.parse(await readFile(databasePath, 'utf8'));
+          const result = checkCandidateScan(report, database, imageId);
+          process.stdout.write(JSON.stringify(result) + '\n');
+          if (result.outcome !== 'OS_HIGH_CRITICAL_ZERO') process.exitCode = 1;
+          NODE
+          test "$scan_exit" -eq 0
+      - name: Open the approved short ECR writer session
+        if: steps.release_mode.outputs.mode == 'publish'
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          aws-region: ca-central-1
+          role-to-assume: ${{ vars.ECR_RELEASE_ROLE_ARN }}
+          role-session-name: t42-platform-${{ github.run_id }}
+          role-duration-seconds: 900
+          allowed-account-ids: '402010193138'
+          disable-retry: true
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[
+              {"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*",
+                "Condition":{"StringEquals":{"aws:RequestedRegion":"ca-central-1"}}},
+              {"Effect":"Allow","Action":["ecr:BatchCheckLayerAvailability","ecr:InitiateLayerUpload",
+                "ecr:UploadLayerPart","ecr:CompleteLayerUpload","ecr:PutImage","ecr:BatchGetImage"],
+                "Resource":"arn:aws:ecr:ca-central-1:402010193138:repository/techlong-sandbox-platform-web",
+                "Condition":{"StringEquals":{"aws:RequestedRegion":"ca-central-1"}}}
+            ]}
+      - name: Push the scanned platform image and confirm the ECR manifest
+        if: steps.release_mode.outputs.mode == 'publish'
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.image_id }}
+          AWS_PAGER: ''
+          AWS_MAX_ATTEMPTS: '1'
+        run: |
+          set -euo pipefail
+          registry="${ECR_ACCOUNT}.dkr.ecr.${ECR_REGION}.amazonaws.com"
+          tag="sha-${GITHUB_SHA}-${GITHUB_RUN_ID}"
+          destination="$registry/$ECR_REPOSITORY:$tag"
+          manifest=$(mktemp "$RUNNER_TEMP/platform-ecr-manifest.XXXXXX")
+          aws ecr get-login-password --region "$ECR_REGION" | docker login --username AWS --password-stdin "$registry"
+          docker image tag "$IMAGE_ID" "$destination"
+          test "$(docker image inspect --format '{{.Id}}' "$destination")" = "$IMAGE_ID"
+          docker push "$destination"
+          aws ecr batch-get-image --region "$ECR_REGION" --registry-id "$ECR_ACCOUNT" \
+            --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$tag" \
+            --accepted-media-types application/vnd.docker.distribution.manifest.v2+json application/vnd.oci.image.manifest.v1+json \
+            --output json > "$manifest"
+          node .github/scripts/ecr-branch-release.mjs confirm platform "$IMAGE_ID" "$tag" "$manifest"
