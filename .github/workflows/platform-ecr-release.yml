@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ECR_PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$GITHUB_REF" == refs/heads/main && "$ECR_PUSH_BEFORE" == '241c4baa2cd72bfd6b7ef93ca9c03bdf2e73e7bd' ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/main && "$ECR_PUSH_BEFORE" == '813bde87fb1c3f9887bd83cce19339d77ed0fb2c' ]]; then
             printf "mode=oidc-proof\n" >> "$GITHUB_OUTPUT"
           else
             printf "mode=publish\n" >> "$GITHUB_OUTPUT"
