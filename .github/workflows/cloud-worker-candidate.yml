@@ -1,20 +1,6 @@
 name: Cloud worker portable candidate - No AWS
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/cloud-worker-candidate.yml'
-      - 'ops/cloud-worker/**'
-      - 'tests/cloud-worker*.test.*'
-      - 'tests/fixtures/cloud-worker*'
-      - 'tests/fixtures/cloud-control*'
-      - 'scripts/ci/check-cloud-worker-closure-v5.mjs'
-      - 'scripts/ci/verify-cloud-neon-v5.mjs'
-      - 'scripts/ci/verify-cloud-neon-recovery-v5.mjs'
-      - 'lib/deployments/execution/**'
-      - 'lib/deployments/initialized-platform-request-v1.ts'
-      - 'package*.json'
 permissions:
   contents: read
 concurrency:
