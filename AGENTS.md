@@ -1,5 +1,7 @@
 # 工程执行准则
 
+**项目编程语言规则**　全项目新增或修改的代码、脚本和测试均可使用 JavaScript（JS）或 TypeScript（TS）。确需使用其他编程语言（如 Python）时，必须事先向用户说明具体理由，取得用户明确同意后方可使用。
+
 执行本工程的 AWS 自动部署/整套上线工作前，先完整阅读 [执行手册](docs/aws-auto-deployment-execution-runbook.md)，再查看 [主线当前状态](docs/aws-auto-deployment-mainline.md)。执行手册是后续工作的主线准则；历史阶段文档仅供追溯，不是当前执行指令或授权。
 
 - 默认只推进手册列出的当前唯一继续点；不自行扩展 F3c9、UI、探针、通用恢复框架或新的固定任务分支。

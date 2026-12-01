@@ -1,6 +1,8 @@
 # SaaS 数据库迁移与 ECS 开通私网改造
 
-**变更草案 · 2026-11-24（温尼伯）**
+**原始变更草案，2026-11-24（温尼伯）已并入 ECS 开通总方案。下文保留原提案。**
+
+2026-11-27 定稿采用同一 VPC、共享公网 ALB、独立 Fargate 服务和一个私有 RDS 实例内两个业务库。下方双实例、全私网、专用私网入口及其验收步骤只用于历史追溯。继续执行逐库迁移和本地环境规则。T4 只验获批的环境依赖；正式开通、配置生效和退出归 T5。[现行网络与 RDS 定稿](saas-first-open-shared-alb-rds-change.md) · [本地数据库规则](saas-first-open-ecs-migration-plan.md#rds-migration) · [阶段标准](saas-first-open-ecs-migration-plan.md#t4-sequence) · [当前继续点](saas-first-open-ecs-migration-plan.md#first-open-current)
 
 将现有 Aurora PostgreSQL 租户库与 SaaS 的 Neon 控制库分别迁移到 **Amazon RDS for PostgreSQL**。两套数据库通过私网访问。下一轮 T4 按私网方案准备安装差异。待数据切换和开通任务的全部连接验证通过后，退役开通专用的公网出口及相关配置。迁移、切换及资源退役按各自的准确范围审批。 [现有首开方案](saas-first-open-ecs-migration-plan.md) · [执行手册](aws-auto-deployment-execution-runbook.md)
 
