@@ -156,6 +156,49 @@ test("shared native Web uses its own service and public IP, maintains Web defaul
   assert.deepEqual(result.tenantListenerSlots, { 443: [100, 101], 8443: [100] });
 });
 
+test("closed opening accepts only Web and Stripe pins and keeps the four-pin template and policy unchanged", () => {
+  const { inputs } = sharedInstallFixture();
+  const legacy = renderFirstOpenSharedInstallCandidate(inputs);
+  const { web, stripe, reader, writer } = inputs.native.control.logins;
+  inputs.native.control.logins = { web, stripe };
+  inputs.native.evidence.secretBindingsSha256 = hash(inputs.native.control.logins);
+  const candidate = renderFirstOpenSharedInstallCandidate(inputs);
+  assert.deepEqual(candidate.stages[2].template, legacy.stages[2].template);
+  assert.deepEqual(candidate.iam.webExecution, legacy.iam.webExecution);
+  const task = candidate.stages[2].template.Resources.TaskDefinition.Properties.ContainerDefinitions[0];
+  const secretReads = candidate.iam.webExecution.policyDocument.Statement
+    .filter(statement => statement.Action === "secretsmanager:GetSecretValue")
+    .map(statement => statement.Resource);
+  for (const pin of [web, stripe]) {
+    assert.ok(task.Secrets.some(secret => secret.ValueFrom === `${pin.arn}:${pin.jsonKey}::${pin.versionId}`));
+    assert.ok(secretReads.includes(pin.arn));
+  }
+  for (const pin of [reader, writer]) {
+    assert.ok(!task.Secrets.some(secret => secret.ValueFrom.startsWith(pin.arn)));
+    assert.ok(!secretReads.includes(pin.arn));
+  }
+});
+
+test("native Web rejects partial, aliased and unknown login maps and requires four pins when opening is enabled", () => {
+  const { inputs } = sharedInstallFixture({ native: "active" });
+  const { web, stripe, reader, writer } = inputs.native.control.logins;
+  for (const [enableOpening, logins] of [
+    [false, { web }],
+    [false, { web, stripe, reader }],
+    [false, { web, stripe, writer }],
+    [false, { web, stripe, reader, unknown: writer }],
+    [false, { web, stripe: { ...stripe, role: reader.role } }],
+    [false, { web, stripe: { ...stripe, arn: web.arn } }],
+    [false, { web, stripe, reader: { ...reader, arn: writer.arn }, writer }],
+    [true, { web, stripe }],
+  ]) {
+    inputs.native.enableOpening = enableOpening;
+    inputs.native.control.logins = logins;
+    inputs.native.evidence.secretBindingsSha256 = hash(logins);
+    assert.throws(() => renderFirstOpenSharedInstallCandidate(inputs), /DISTINCT_DATABASE_ROLES/);
+  }
+});
+
 test("Web child activation requires exact shared endpoint, selected tenant scope and reserve listener proof", () => {
   const { inputs } = sharedInstallFixture({ native: "active" });
   const rendered = renderFirstOpenSharedInstallCandidate(inputs);
@@ -324,6 +367,30 @@ test("production tenant workload renderer pins public ALB rules, exact group, fi
   assert.equal(deny.Priority < business.Priority, true);
   assert.deepEqual(business.Actions, controlRule.Actions);
   assert.deepEqual(controlRule.Conditions[1].PathPatternConfig.Values, ["/api/saas", "/api/saas/*"]);
+  const { FIRST_OPEN_SHARED_TENANT_BUCKET, sharedTenantObjectPrefix } = await import("../lib/deployments/execution/first-open-shared-media.mjs");
+  const { SHARED_TENANT_MEDIA_POLICY_NAME, sharedTenantMediaTaskPolicy, sharedTenantMediaTaskRoleArn, sharedTenantMediaTaskTrustPolicy,
+    verifySharedTenantMediaRoleObservation } = await import("../lib/deployments/execution/first-open-shared-media-access.ts");
+  const appInstanceId = "app_" + "b".repeat(32);
+  const scopedSeed = { ...seed, appInstanceId };
+  const scopedPlan = new AwsEcsCellPlanOnlyDriver({ mode: "aws_sandbox", region: fixtureRegion, cellKey }).buildPlan(scopedSeed);
+  Object.assign(scopedPlan.resources.tenant.database, await firstOnboardingExpressNames({ ...scopedSeed, environmentId: envId }));
+  const roleArn = sharedTenantMediaTaskRoleArn(appInstanceId), keyPrefix = sharedTenantObjectPrefix(appInstanceId);
+  const observed = { roleArn, roleId: "AROA" + "B".repeat(17), trustPolicy: sharedTenantMediaTaskTrustPolicy(),
+    inlinePolicy: sharedTenantMediaTaskPolicy(appInstanceId), inlinePolicyNames: [SHARED_TENANT_MEDIA_POLICY_NAME], attachedPolicyArns: [] };
+  const mediaAccess = await verifySharedTenantMediaRoleObservation(appInstanceId, observed);
+  const scopedPersistence = { ...pins.persistence, bucket: FIRST_OPEN_SHARED_TENANT_BUCKET, keyPrefix, mediaAccess };
+  const renderScoped = persistence => renderFirstOnboardingExpectation({ ...stackInput, plan: scopedPlan },
+    { ...context, appInstance: { id: appInstanceId } }, fixtureImage, undefined, undefined, { ...pins, persistence }, execution);
+  const scoped = await renderScoped(scopedPersistence);
+  assert.equal(scoped.parameters.TaskRoleArn, roleArn);
+  assert.deepEqual(scoped.template.Parameters.TaskRoleArn.AllowedValues, [roleArn]);
+  assert.equal(scoped.template.Resources.TenantTaskDefinition.Properties.ContainerDefinitions[0].Environment
+    .find(row => row.Name === "IMAGE_S3_KEY_PREFIX").Value, keyPrefix);
+  await assert.rejects(() => renderScoped({ ...scopedPersistence, mediaAccess: undefined }), /FIRST_OPEN_MEDIA_ROLE_EVIDENCE/);
+  await assert.rejects(() => renderScoped({ ...scopedPersistence, mediaAccess: { ...mediaAccess, policyDocumentSha256: "0".repeat(64) } }),
+    /FIRST_OPEN_MEDIA_POLICY_SCOPE/);
+  await assert.rejects(() => verifySharedTenantMediaRoleObservation(appInstanceId, { ...observed,
+    attachedPolicyArns: ["arn:aws:iam::aws:policy/AmazonS3FullAccess"] }), /FIRST_OPEN_MEDIA_ROLE_READBACK_SCOPE/);
   await assert.rejects(() => propose(undefined), /ECS_FIRST_OPEN_SHARED_CONTROL_AUDIENCE/);
   context.binding.tenantStackParameters.TaskSecurityGroupId = ingress.albSecurityGroupId;
   await assert.rejects(() => propose(execution), /ECS_FIRST_OPEN_SHARED_STACK_BINDING/);

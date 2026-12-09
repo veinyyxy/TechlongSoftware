@@ -4,6 +4,9 @@ import { canonicalJson } from "../../lib/deployments/execution/hash.ts";
 import { FIRST_OPEN_BASELINE_BUCKET, FIRST_OPEN_BASELINE_OBJECTS } from "../../lib/deployments/execution/first-onboarding-baseline-versions.ts";
 import { COST_CONTROL_SCOPE_V1 } from "../../lib/deployments/execution/sandbox-cost-controls-v1.ts";
 import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, isFirstOpenSharedRdsEndpoint } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
+import {
+  FIRST_OPEN_SHARED_TENANT_BUCKET, renderFirstOpenSharedTenantMedia, sharedTenantObjectPrefix,
+} from "../../lib/deployments/execution/first-open-shared-media.mjs";
 import { awsSandboxTenantStackName } from "../../lib/deployments/cloudformation/tenant-stack.ts";
 import {
   FIRST_OPEN_SHARED_ALB_ARN_OUTPUT, FIRST_OPEN_SHARED_ALB_DNS_OUTPUT, FIRST_OPEN_SHARED_ALB_SECURITY_GROUP_OUTPUT,
@@ -20,6 +23,8 @@ import { WEB_INSTALL_STACKS } from "./first-open-web-install-candidate.mjs";
 import { assertWebCandidateSecretPin, renderFirstOpenWebIamCandidate } from "./first-open-web-iam-candidate.mjs";
 import { renderFirstOpenSharedRdsCandidate } from "./first-open-rds-candidate.mjs";
 import { renderFirstOpenDedicatedNetwork } from "./first-open-shared-dedicated-network.mjs";
+import { resolveFirstOpenSharedTrialTiming } from "./first-open-shared-trial-timing.mjs";
+import { readFirstOpenSharedPlatformTrialReview } from "./first-open-shared-platform-trial-review.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -56,6 +61,14 @@ const webDbLogins = {
   reader: ["techlong_saas_first_open_reader", "TECHLONG_FIRST_OPEN_CONTROL_READ_RDS_URL"],
   stripe: ["techlong_sandbox_first_purchase_webhook", "TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB"],
 };
+
+export function hasSharedWebDatabaseLogins(logins, enableOpening = false) {
+  const entries = Object.entries(logins ?? {});
+  return (entries.length === Object.keys(webDbLogins).length || (!enableOpening && entries.length === 2)) &&
+    Object.hasOwn(logins, "web") && Object.hasOwn(logins, "stripe") &&
+    entries.every(([name, pin]) => Object.hasOwn(webDbLogins, name) && pin?.role === webDbLogins[name][0]) &&
+    new Set(entries.map(([, pin]) => pin.arn)).size === entries.length;
+}
 
 function requireScope(valid, code) {
   if (!valid) throw Error("FIRST_OPEN_SHARED_INSTALL_" + code);
@@ -96,31 +109,49 @@ function checkedEdge(edge) {
     /^[A-Z0-9]{4,32}$/.test(edge.hostedZoneId), "EDGE_IDENTITIES");
 }
 
-function gatewayPolicy(service, media) {
+function gatewayPolicy(service, media, sharedTenantStorage, deploymentTarget) {
   const allow = (Action, Resource) => ({ Effect: "Allow", Principal: "*", Action, Resource });
-  if (service === "dynamodb") return [allow(["dynamodb:GetItem", "dynamodb:PutItem"], COST_CONTROL_SCOPE_V1.tableArn)];
-  const objects = Object.values(FIRST_OPEN_BASELINE_OBJECTS).map(object => `arn:aws:s3:::${FIRST_OPEN_BASELINE_BUCKET}/${object.key}`);
+  if (service === "dynamodb") {
+    const scope = deploymentTarget?.scope;
+    return [allow(["dynamodb:GetItem", "dynamodb:PutItem"], scope ?
+      `arn:aws:dynamodb:${scope.region}:${scope.account}:table/${scope.coordinationTable}` : COST_CONTROL_SCOPE_V1.tableArn)];
+  }
+  const mediaArn = media && `arn:aws:s3:::${media}`;
+  const mediaStatements = sharedTenantStorage ? [
+    { ...allow("s3:ListBucket", mediaArn), Condition: { StringLike: { "s3:prefix": "tenants/*" } } },
+    allow(["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], mediaArn + "/tenants/*"),
+  ] : media === undefined ? [] : [
+    allow("s3:ListBucket", mediaArn),
+    allow(["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], mediaArn + "/*"),
+  ];
   return [
-    allow("s3:GetObject", `arn:aws:s3:::prod-${region}-starport-layer-bucket/*`),
-    allow("s3:GetObjectVersion", objects),
-    allow("s3:ListBucket", `arn:aws:s3:::${media}`),
-    allow(["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], `arn:aws:s3:::${media}/*`),
+    allow("s3:GetObject", `arn:aws:s3:::prod-${deploymentTarget?.scope.region ?? region}-starport-layer-bucket/*`),
+    ...(!deploymentTarget ? [allow("s3:GetObjectVersion", Object.values(FIRST_OPEN_BASELINE_OBJECTS)
+      .map(object => `arn:aws:s3:::${FIRST_OPEN_BASELINE_BUCKET}/${object.key}`))] : []),
+    ...mediaStatements,
   ];
 }
 
-function addGateways(platform, network, applicationRouteTable) {
+function addGateways(platform, network, applicationRouteTable, environmentTrial, sharedTenantStorage, deploymentTarget) {
   const { gatewayEndpoints, tenantMediaBucket } = network;
   requireScope(gatewayEndpoints && Object.keys(gatewayEndpoints).sort().join(",") === "dynamodb,s3" &&
-    typeof tenantMediaBucket === "string" && /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(tenantMediaBucket), "GATEWAY_SCOPE");
+    (environmentTrial || sharedTenantStorage ? tenantMediaBucket === undefined :
+      typeof tenantMediaBucket === "string" && /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(tenantMediaBucket)), "GATEWAY_SCOPE");
   for (const [service, logicalId] of [["s3", "FirstOpenSharedS3Gateway"], ["dynamodb", "FirstOpenSharedDynamoDbGateway"]]) {
     const record = gatewayEndpoints[service];
-    const serviceName = `com.amazonaws.${region}.${service}`;
+    const serviceName = `com.amazonaws.${deploymentTarget?.scope.region ?? region}.${service}`;
+    if (deploymentTarget && record?.mode === "reuse") {
+      platform.Outputs[logicalId + "Id"] = { Value: record.id };
+      continue;
+    }
     requireScope(record && Object.keys(record).sort().join(",") === "exactEndpointAbsent,mode,readbackSha256,serviceName,vpcId" &&
       record.serviceName === serviceName && isDigest(record.readbackSha256) && record.vpcId === network.vpcId &&
       record.mode === "add" && record.exactEndpointAbsent === true, "GATEWAY_BINDING");
     platform.Resources[logicalId] = { Type: "AWS::EC2::VPCEndpoint", Properties: {
       VpcEndpointType: "Gateway", VpcId: network.vpcId, ServiceName: serviceName, RouteTableIds: [applicationRouteTable],
-      PolicyDocument: { Version: "2012-10-17", Statement: gatewayPolicy(service, tenantMediaBucket) },
+      PolicyDocument: { Version: "2012-10-17", Statement: gatewayPolicy(service,
+        sharedTenantStorage ? deploymentTarget?.names.mediaBucket ?? FIRST_OPEN_SHARED_TENANT_BUCKET : tenantMediaBucket,
+        sharedTenantStorage, deploymentTarget) },
     } };
     platform.Outputs[logicalId + "Id"] = { Value: ref(logicalId) };
   }
@@ -141,15 +172,18 @@ const sharedOutputValues = (vpcId, publicSubnets) => ({
 });
 const sharedDbOutputs = ["FirstOpenPostgresHost", "FirstOpenPostgresResourceId", "FirstOpenPostgresPort",
   "FirstOpenPostgresInstanceIdentifier", "FirstOpenPostgresControlDatabase", "FirstOpenPostgresTenantDatabase"];
+const platformDbOutputs = sharedTenantStorage => sharedTenantStorage ? sharedDbOutputs.slice(0, -1) : sharedDbOutputs;
 const exportName = output => "TechlongSandboxPlatformFirstOpenSharedV1-" + output;
 
-function preparePlatform(original, network, dedicated, edge, databases) {
+function preparePlatform(original, network, dedicated, edge, databases, environmentTrial, sharedTenantStorage, deploymentTarget) {
   const platform = structuredClone(original);
   const { vpcId } = network;
   const { publicSubnets, databaseSubnets, applicationRouteTable, publicRouteDependencies, privateRouteDependencies } = dedicated;
   Object.assign(platform.Resources, dedicated.resources);
   const { certificateArn, trustStoreArn } = edge;
-  const tags = [{ Key: "Environment", Value: "aws-sandbox" }, { Key: "DeliveryTrack", Value: "first-open-shared-v1" }];
+  const tags = [{ Key: "Environment", Value: deploymentTarget?.scope.environment ?? "aws-sandbox" },
+    { Key: "DeliveryTrack", Value: "first-open-shared-v1" }];
+  const sharedExport = name => deploymentTarget ? deploymentTarget.names.exports + name : exportName(name);
   const retained = resource => Object.assign(resource, { DeletionPolicy: "Retain", UpdateReplacePolicy: "Retain" });
   const securityGroup = (description, ingress, egress) => ({ Type: "AWS::EC2::SecurityGroup", Properties: {
     GroupDescription: description, VpcId: vpcId, SecurityGroupIngress: ingress, SecurityGroupEgress: egress, Tags: tags,
@@ -166,7 +200,7 @@ function preparePlatform(original, network, dedicated, edge, databases) {
     } };
   }
   platform.Resources[alb] = { Type: "AWS::ElasticLoadBalancingV2::LoadBalancer", DependsOn: publicRouteDependencies, Properties: {
-    Name: sharedAlbName, Type: "application", Scheme: "internet-facing", IpAddressType: "ipv4",
+    Name: deploymentTarget?.names.alb ?? sharedAlbName, Type: "application", Scheme: "internet-facing", IpAddressType: "ipv4",
     Subnets: publicSubnets, SecurityGroups: [get(albGroup, "GroupId")], Tags: tags,
     LoadBalancerAttributes: [
       { Key: "routing.http.preserve_host_header.enabled", Value: "true" },
@@ -187,30 +221,107 @@ function preparePlatform(original, network, dedicated, edge, databases) {
     HealthCheckPath: "/api/health", Matcher: { HttpCode: "200" }, Tags: tags,
   } };
   platform.Resources[webRule] = { Type: "AWS::ElasticLoadBalancingV2::ListenerRule", Properties: {
-    ListenerArn: ref(businessListener), Priority: 10, Conditions: [{ Field: "host-header", HostHeaderConfig: { Values: [platformDomain] } }],
+    ListenerArn: ref(businessListener), Priority: 10, Conditions: [{ Field: "host-header",
+      HostHeaderConfig: { Values: [deploymentTarget?.edge.domain ?? platformDomain] } }],
     Actions: [{ Type: "forward", TargetGroupArn: ref(webTarget) }],
   } };
-  addGateways(platform, network, applicationRouteTable);
+  if (sharedTenantStorage) {
+    const media = renderFirstOpenSharedTenantMedia(deploymentTarget?.names);
+    Object.assign(platform.Resources, media.resources);
+    Object.assign(platform.Outputs, media.outputs);
+  }
+  addGateways(platform, network, applicationRouteTable, environmentTrial, sharedTenantStorage, deploymentTarget);
   const rds = renderFirstOpenSharedRdsCandidate({
     vpcId, subnets: databaseSubnets, kmsKeyArn: databases?.kmsKeyArn, tenantIdentity: databases?.tenantIdentity,
-    webGroupId: get(webGroup, "GroupId"), tenantApiGroupId: get(tenantGroup, "GroupId"),
+    webGroupId: get(webGroup, "GroupId"), tenantApiGroupId: get(tenantGroup, "GroupId"), deferTenant: sharedTenantStorage, deploymentTarget,
   });
   rds.platform.Resources.FirstOpenPostgresSubnetGroup.DependsOn = privateRouteDependencies;
   Object.assign(platform.Resources, rds.platform.Resources);
   Object.assign(platform.Outputs, rds.platform.Outputs);
   for (const [name, Value] of Object.entries(sharedOutputValues(vpcId, publicSubnets))) {
-    platform.Outputs[name] = { Value, Export: { Name: exportName(name) } };
+    platform.Outputs[name] = { Value, Export: { Name: sharedExport(name) } };
   }
-  for (const name of sharedDbOutputs) platform.Outputs[name].Export = { Name: exportName(name) };
+  for (const name of platformDbOutputs(sharedTenantStorage)) platform.Outputs[name].Export = { Name: sharedExport(name) };
   return { platform, rds };
 }
 
-function prepareCell(original, network, dedicated, handoff) {
+// Versioned permanent foundation. Exact Original templates and physical IDs
+// are read by the deployment adapter on every update and bound to its plan.
+export function renderPermanentSharedEnvironment(target, network) {
+  const baseline = (logicalId, name) => ({ AWSTemplateFormatVersion: "2010-09-09", Parameters: {},
+    Resources: { [logicalId]: { Type: "AWS::ECS::Cluster", Properties: { ClusterName: name } } },
+    Outputs: { ClusterName: { Value: ref(logicalId) } } });
+  const dedicated = renderFirstOpenDedicatedNetwork(network, target);
+  const { platform } = preparePlatform(baseline("Cluster", target.names.cluster), network, dedicated, target.edge,
+    target.rds, false, true, target);
+  platform.Outputs.Url = { Value: `https://${target.edge.domain}` };
+  platform.Outputs.TenantDomainSuffix = { Value: target.edge.tenantDomain };
+  const cell = baseline("CellCluster", target.names.cellCluster);
+  const imported = source => ({ Value: { "Fn::ImportValue": target.names.exports + source } });
+  for (const source of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets)), ...platformDbOutputs(true)]) {
+    cell.Outputs[source] = imported(source);
+  }
+  Object.assign(cell.Outputs, {
+    VpcId: imported(sharedVpcOutput), SubnetIds: imported(FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT),
+    TaskSecurityGroupId: imported(FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT),
+    HttpsListenerArn: imported(FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT), ControlListenerArn: imported(FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT),
+    TenantDomainSuffix: { Value: target.edge.tenantDomain },
+  });
+  return { platform, cell, publicSubnets: dedicated.publicSubnets };
+}
+
+export function renderPermanentSharedWeb(target, environment, { platform, publicSubnets }, release, control) {
+  const web = structuredClone(platform);
+  const env = { NODE_ENV: "production", PORT: "3000", AWS_REGION: target.scope.region,
+    TECHLONG_PLATFORM_INGRESS: "alb-https-v1", TECHLONG_PLATFORM_PUBLIC_ORIGIN: `https://${target.edge.domain}`,
+    TECHLONG_PLATFORM_HOSTED_SOURCE_COMMIT: release.sourceCommit, TECHLONG_SAAS_CONTROL_DATABASE_MODE: "rds-postgresql",
+    TECHLONG_SAAS_CONTROL_RDS_HOST: environment.rds.host, TECHLONG_SAAS_CONTROL_RDS_DATABASE: control.database,
+    TECHLONG_PLATFORM_RDS_CA_SHA256: target.rds.ca.sha256, TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED: "false" };
+  const pins = { [webDbLogins.web[1]]: control.logins.web,
+    TECHLONG_PLATFORM_RDS_CA_PEM: target.rds.ca.pin };
+  web.Resources.TaskDefinition = { Type: "AWS::ECS::TaskDefinition", DeletionPolicy: "Retain", Properties: {
+    Family: target.names.taskFamily, Cpu: "512", Memory: "1024", NetworkMode: "awsvpc", RequiresCompatibilities: ["FARGATE"],
+    RuntimePlatform: { CpuArchitecture: "X86_64", OperatingSystemFamily: "LINUX" }, ExecutionRoleArn: target.roles.webExecution,
+    ContainerDefinitions: [{ Name: "web", Image: release.image, Command: ["node", "ops/platform-hosting-v1/start.mjs"],
+      Essential: true, PortMappings: [{ ContainerPort: 3000, Protocol: "tcp" }],
+      Environment: Object.entries(env).map(([Name, Value]) => ({ Name, Value })),
+      Secrets: Object.entries(pins).map(([Name, pin]) => ({ Name, ValueFrom: `${pin.arn}:${pin.jsonKey}::${pin.versionId}` })),
+    }],
+  } };
+  web.Resources.Service = { Type: "AWS::ECS::Service", DependsOn: [webRule, "FirstOpenSharedAlbToWeb", "FirstOpenSharedWebToRds"],
+    Properties: { Cluster: ref("Cluster"), ServiceName: target.names.service, TaskDefinition: ref("TaskDefinition"),
+      LaunchType: "FARGATE", PlatformVersion: "1.4.0", DesiredCount: 1, EnableExecuteCommand: false,
+      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100, DeploymentCircuitBreaker: { Enable: true, Rollback: true } },
+      NetworkConfiguration: { AwsvpcConfiguration: { AssignPublicIp: "ENABLED", SecurityGroups: [get(webGroup, "GroupId")], Subnets: publicSubnets } },
+      LoadBalancers: [{ ContainerName: "web", ContainerPort: 3000, TargetGroupArn: ref(webTarget) }],
+    },
+  };
+  web.Resources[webDns] = { Type: "AWS::Route53::RecordSet", DependsOn: [webRule], Properties: {
+    HostedZoneId: target.edge.hostedZoneId, Name: target.edge.domain + ".", Type: "A",
+    AliasTarget: { DNSName: get(alb, "DNSName"), HostedZoneId: get(alb, "CanonicalHostedZoneID"), EvaluateTargetHealth: true },
+  } };
+  return web;
+}
+
+function prepareCell(original, network, dedicated, handoff, sharedTenantStorage) {
   requireScope(handoff && handoff.ownersAndDependentsReviewed === true && isDigest(handoff.evidenceSha256),
     "CELL_OUTPUT_HANDOFF_SCOPE");
+  requireScope(!sharedTenantStorage || isDigest(handoff.previousGenerationRetirementSha256),
+    "PREVIOUS_GENERATION_RETIREMENT_REQUIRED");
   const cell = structuredClone(original);
+  if (sharedTenantStorage) {
+    // Old network resources are retired separately. The normal deploy path
+    // rejects live removals, so it cannot delete or recreate them by accident.
+    const cluster = cell.Resources.CellCluster;
+    cell.Resources = { CellCluster: cluster };
+    cluster.Properties.Tags = cluster.Properties.Tags.filter(tag => !["ExpiresAt", "DeliveryTrack", "CleanupMode"].includes(tag.Key));
+    cluster.Properties.Tags.push({ Key: "DeliveryTrack", Value: "platform-permanent-hosting" });
+    cell.Parameters = {};
+    delete cell.Rules;
+    delete cell.Outputs.CellExpiresAt;
+  }
   const imported = source => ({ Value: { "Fn::ImportValue": exportName(source) } });
-  for (const name of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets)), ...sharedDbOutputs]) {
+  for (const name of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets)), ...platformDbOutputs(sharedTenantStorage)]) {
     cell.Outputs[name] = imported(name);
   }
   Object.assign(cell.Outputs, {
@@ -234,7 +345,7 @@ function secretVersion(value) {
   return pin;
 }
 
-function prepareNativeWeb(prerequisite, cell, network, publicSubnets, edge, native, databases, databasePlan) {
+function prepareNativeWeb(prerequisite, cell, network, publicSubnets, edge, native, databases, databasePlan, sharedTenantStorage) {
   const { control, evidence, release, reviewed, enableOpening: active = false, resourceBinding, window } = native;
   const published = /^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-platform-web@sha256:[a-f0-9]{64}$/;
   requireScope(typeof active === "boolean" && published.test(release?.image) && /^[a-f0-9]{40}$/.test(release.sourceCommit) &&
@@ -257,10 +368,7 @@ function prepareNativeWeb(prerequisite, cell, network, publicSubnets, edge, nati
     }) && new Set(subnetReadback.map(row => row.id)).size === publicSubnets.length, "APPLICATION_SUBNET_READBACK");
   const publicIds = subnetReadback.map(row => row.id);
   const logins = control.logins;
-  requireScope(logins && Object.keys(logins).length === Object.keys(webDbLogins).length &&
-    Object.entries(webDbLogins).every(([name, [role]]) => logins[name]?.role === role) &&
-    new Set(Object.values(logins).map(credential => credential.arn)).size === Object.keys(webDbLogins).length,
-    "DISTINCT_DATABASE_ROLES");
+  requireScope(hasSharedWebDatabaseLogins(logins, active), "DISTINCT_DATABASE_ROLES");
   const platform = structuredClone(prerequisite.template);
   const task = platform.Resources.TaskDefinition.Properties;
   const web = task.ContainerDefinitions[0];
@@ -285,14 +393,19 @@ function prepareNativeWeb(prerequisite, cell, network, publicSubnets, edge, nati
   if (active) {
     const ingress = resourceBinding?.inspector?.ingress;
     const alias = reviewed.tenantAlias;
+    const persistence = resourceBinding?.inspector?.sampling?.persistence;
+    requireScope(!sharedTenantStorage || (persistence?.bucket === FIRST_OPEN_SHARED_TENANT_BUCKET &&
+      persistence.keyPrefix === sharedTenantObjectPrefix(resourceBinding?.selection?.instanceId) &&
+      reviewed.sharedTenantMediaImage === resourceBinding?.scope?.artifactRef &&
+      isDigest(evidence.sharedTenantMediaImageReadbackSha256)), "SHARED_TENANT_MEDIA_SCOPE");
     requireScope(isFirstOpenSharedIngress(ingress) && hash(ingress) === hash(reviewed.ingress) &&
       ingress.vpcId === network.vpcId && ingress.clusterArn.endsWith(":cluster/cell-sandbox-1") &&
       resourceBinding.version === "techlong/ecs-first-open-resources/v3" &&
       resourceBinding.inspector.sampling.platformStackId === WEB_INSTALL_STACKS.platform &&
       resourceBinding.inspector.sampling.cellStackId === WEB_INSTALL_STACKS.cell &&
       resourceBinding.inspector.route53Endpoint === "https://route53.amazonaws.com" &&
-      resourceBinding.inspector.sampling.persistence.bucket === network.tenantMediaBucket &&
-      resourceBinding.selection.instanceId === databases.tenantIdentity.appInstanceId &&
+      persistence?.bucket === (sharedTenantStorage ? FIRST_OPEN_SHARED_TENANT_BUCKET : network.tenantMediaBucket) &&
+      resourceBinding.selection.instanceId === databases.tenantIdentity?.appInstanceId && databasePlan.tenant !== null &&
       resourceBinding.selection.hostname !== platformDomain &&
       alias?.name === resourceBinding.selection.hostname + "." && alias.type === "A" &&
       alias.hostedZoneId === resourceBinding.inspector.sampling.hostedZoneId &&
@@ -343,29 +456,69 @@ function prepareNativeWeb(prerequisite, cell, network, publicSubnets, edge, nati
   return { platform, iam };
 }
 
-/** Render candidate shape only. Original bytes and checked projections are
- * prerequisites, while real resource availability and permissions are separate evidence. */
-export function renderFirstOpenSharedInstallCandidate({ basis, network, networkEvidenceSha256, edge, databases, handoff, native } = {}) {
-  const originals = { platform: loadOriginal(basis, "platform"), cell: loadOriginal(basis, "cell") };
+function renderPlatformStage(original, { network, networkEvidenceSha256, edge, databases, sharedTenantStorage = false }, environmentTrial) {
   requireScope(network && isDigest(networkEvidenceSha256) && hash(network) === networkEvidenceSha256, "NETWORK_BINDING");
   const dedicated = renderFirstOpenDedicatedNetwork(network);
   checkedEdge(edge);
-  const { platform, rds } = preparePlatform(originals.platform, network, dedicated, edge, databases);
-  const prerequisite = stage("platform", "shared-platform-environment", platform, originals.platform);
-  const cellTemplate = prepareCell(originals.cell, network, dedicated, handoff);
-  const cell = stage("cell", "shared-cell-output-binding", cellTemplate, originals.cell);
-  const stages = [prerequisite, cell];
-  let iam = null;
-  if (native) {
-    const web = prepareNativeWeb(prerequisite, cell, network, dedicated.publicSubnets, edge, native, databases, rds.databasePlan);
-    stages.push(stage("platform", "shared-native-web", web.platform, prerequisite.template));
-    iam = web.iam;
+  const { platform, rds } = preparePlatform(original, network, dedicated, edge, databases, environmentTrial, sharedTenantStorage);
+  return { dedicated, databasePlan: rds.databasePlan, prerequisite: stage("platform", "shared-platform-environment", platform, original) };
+}
+
+function checkedPlatformOnlyReview(platformOnlyReviewSha256, parentTrialScopeSha256, handoff, native) {
+  if (handoff !== undefined || native !== undefined) return null;
+  const review = readFirstOpenSharedPlatformTrialReview(platformOnlyReviewSha256);
+  return review?.parentTrialReviewSha256 === parentTrialScopeSha256 ? review : null;
+}
+
+/** Review the Platform template and its static retirement deltas while the Cell handoff is pending. */
+export function renderFirstOpenSharedTrialPlatformPreview(inputs = {}) {
+  requireScope(resolveFirstOpenSharedTrialTiming(inputs.trialScopeSha256, inputs.trialTiming)?.directEcr === true && !inputs.native, "TRIAL_SCOPE");
+  const original = loadOriginal(inputs.basis, "platform");
+  const { prerequisite, databasePlan } = renderPlatformStage(original, inputs, true);
+  const { detach, withdraw } = trialPlatformExitStages(prerequisite, original, true);
+  return { installationAuthorized: false, platform: prerequisite, retirementPreview: [detach, withdraw], databasePlan };
+}
+
+/** Render candidate shape only. Original bytes and checked projections are
+ * prerequisites, while real resource availability and permissions are separate evidence. */
+export function renderFirstOpenSharedInstallCandidate({ basis, network, networkEvidenceSha256, edge, databases, handoff, native,
+  trialScopeSha256, platformOnlyReviewSha256, trialTiming, sharedTenantStorage = false } = {}) {
+  const environmentTrial = trialScopeSha256 !== undefined;
+  requireScope(typeof sharedTenantStorage === "boolean" && (!sharedTenantStorage || !environmentTrial), "SHARED_TENANT_STORAGE_MODE");
+  const trialWindow = environmentTrial ? resolveFirstOpenSharedTrialTiming(trialScopeSha256, trialTiming) : null;
+  const parentTrialScopeSha256 = trialWindow?.parentTrialScopeSha256 ?? trialScopeSha256;
+  const platformOnly = platformOnlyReviewSha256 === undefined ? null :
+    checkedPlatformOnlyReview(platformOnlyReviewSha256, parentTrialScopeSha256, handoff, native);
+  requireScope(platformOnlyReviewSha256 === undefined || platformOnly, "PLATFORM_ONLY_TRIAL_SCOPE");
+  if (environmentTrial || trialTiming !== undefined) {
+    requireScope(trialWindow?.directEcr === true && !native &&
+      (trialWindow.platformOnly !== true || (platformOnly && platformOnlyReviewSha256 === trialWindow.platformOnlyReviewSha256)), "TRIAL_SCOPE");
   }
-  return { topology, installationAuthorized: false, stages, databasePlan: rds.databasePlan, iam,
+  const originals = { platform: loadOriginal(basis, "platform"), cell: loadOriginal(basis, "cell") };
+  const { dedicated, databasePlan, prerequisite } = renderPlatformStage(originals.platform,
+    { network, networkEvidenceSha256, edge, databases, sharedTenantStorage }, environmentTrial);
+  const stages = [prerequisite];
+  let iam = null;
+  if (platformOnly) {
+    requireScope(platformOnly.platform.stackId === prerequisite.stackId && platformOnly.cell.stackId === WEB_INSTALL_STACKS.cell &&
+      platformOnly.platform.originalSha256 === originalDigests.platform && platformOnly.cell.originalSha256 === originalDigests.cell &&
+      platformOnly.platform.plannedEnvironmentTemplateSha256 === prerequisite.templateSha256, "PLATFORM_ONLY_TRIAL_BINDING");
+  } else {
+    const cellTemplate = prepareCell(originals.cell, network, dedicated, handoff, sharedTenantStorage);
+    const cell = stage("cell", "shared-cell-output-binding", cellTemplate, originals.cell);
+    stages.push(cell);
+    if (native) {
+      const web = prepareNativeWeb(prerequisite, cell, network, dedicated.publicSubnets, edge, native, databases, databasePlan, sharedTenantStorage);
+      stages.push(stage("platform", "shared-native-web", web.platform, prerequisite.template));
+      iam = web.iam;
+    }
+  }
+  return { topology, installationAuthorized: false, stages, databasePlan, iam,
+    ...(platformOnly ? { platformOnlyReviewSha256, originalSha256: { ...originalDigests }, cellDisposition: platformOnly.cell.mode } : {}),
     tenantListenerSlots: { 443: [100, 101], 8443: [100] },
     tenantDnsHandoff: native?.enableOpening === true ? structuredClone(native.reviewed.tenantAlias) : null,
     networkEvidenceSha256, gatewayModes: Object.fromEntries(Object.entries(network.gatewayEndpoints).map(([key, row]) => [key, row.mode])),
-    counts: { vpcsInUse: 1, publicAlbs: 1, databaseInstances: 1, logicalDatabases: 2,
+    counts: { vpcsInUse: 1, publicAlbs: 1, databaseInstances: 1, logicalDatabases: databasePlan.tenant ? 2 : 1,
       natGateways: 0, dedicatedEips: 0, interfaceEndpoints: 0, internalAlbs: 0, crossVpcPeerings: 0 } };
 }
 
@@ -392,6 +545,7 @@ export function renderFirstOpenSharedWithdrawal({ inputs, actual, drained, tenan
   }
   if (tenant) {
     const target = candidate.databasePlan.tenant;
+    if (!target) return response("STOP_TENANT_BINDING");
     const tenantStackName = typeof inputs.databases?.tenantIdentity?.appInstanceId === "string"
       ? awsSandboxTenantStackName(inputs.databases.tenantIdentity.appInstanceId) : null;
     const stackPrefix = `arn:aws:cloudformation:${region}:${account}:stack/${tenantStackName}/`;
@@ -412,4 +566,393 @@ export function renderFirstOpenSharedWithdrawal({ inputs, actual, drained, tenan
   const stopWeb = stage("platform", "withdraw-web-only-shared-retained", next, platform.template);
   return response("REVIEW_WEB_ONLY_WITHDRAWAL", { stages: [stopWeb],
     retain: ["cell-bindings", "tenant-workloads", "shared-alb", "shared-rds-instance", "shared-routes", "first-open-role-until-task-exit-readback"] });
+}
+
+const trialDatabase = "FirstOpenPostgresDatabase";
+const trialDbArn = `arn:aws:rds:${region}:${account}:db:${FIRST_OPEN_SHARED_RDS_INSTANCE_ID}`;
+const retainedPrivateResources = [trialDatabase, "FirstOpenPostgresParameters", rdsGroup,
+  "FirstOpenPostgresSubnetGroup", "FirstOpenSharedRdsRouteTable", "FirstOpenSharedRdsSubnetA", "FirstOpenSharedRdsSubnetB",
+  "FirstOpenSharedRdsSubnetRouteA", "FirstOpenSharedRdsSubnetRouteB"];
+const trialDatabaseRules = ["FirstOpenPostgresIngressTenantApi", "FirstOpenPostgresIngressWeb",
+  "FirstOpenSharedTenantApiToRds", "FirstOpenSharedWebToRds"];
+const trialEdgeResources = [alb, albGroup, businessListener, controlListener, webTarget, webRule,
+  "FirstOpenSharedAlbToTenantApi", "FirstOpenSharedAlbToWeb", "FirstOpenSharedApplicationInternetRoute",
+  "FirstOpenSharedApplicationRouteTable", "FirstOpenSharedApplicationSubnetA", "FirstOpenSharedApplicationSubnetB",
+  "FirstOpenSharedApplicationSubnetRouteA", "FirstOpenSharedApplicationSubnetRouteB", "FirstOpenSharedDynamoDbGateway",
+  "FirstOpenSharedS3Gateway"];
+const empty = object => Object.keys(object).length === 0;
+const removed = keys => Object.fromEntries(keys.map(name => [name, "Remove"]));
+
+function trialPlatformExitStages(platform, original, direct) {
+  const protectedResources = [...Object.keys(original.Resources), ...retainedPrivateResources.filter(name => !direct || name !== trialDatabase)];
+  const knownTrialResources = [...retainedPrivateResources, ...trialDatabaseRules, ...trialEdgeResources, webGroup, tenantGroup];
+  requireScope(hash(platform.differences.resources) === hash(Object.fromEntries(knownTrialResources.map(name => [name, "Add"]))) &&
+    empty(platform.differences.parameters), "TRIAL_ENVIRONMENT_DELTA");
+  const detachedTemplate = structuredClone(platform.template);
+  for (const group of [webGroup, tenantGroup]) {
+    detachedTemplate.Resources[group].Properties.SecurityGroupIngress = [];
+    detachedTemplate.Resources[group].Properties.SecurityGroupEgress = structuredClone(absentEgress);
+  }
+  for (const name of trialDatabaseRules) delete detachedTemplate.Resources[name];
+  const expectedDetach = { ...removed(trialDatabaseRules), [webGroup]: "Modify", [tenantGroup]: "Modify" };
+  if (direct) {
+    const database = detachedTemplate.Resources[trialDatabase];
+    requireScope(database.Type === "AWS::RDS::DBInstance" && database.DeletionPolicy === "Retain" &&
+      database.UpdateReplacePolicy === "Retain" && database.Properties.DBInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID &&
+      database.Properties.DeletionProtection === true, "TRIAL_DISPOSABLE_DATABASE_DELTA");
+    database.DeletionPolicy = "Delete";
+    database.Properties.DeletionProtection = false;
+    database.Properties.DeleteAutomatedBackups = true;
+    expectedDetach[trialDatabase] = "Modify";
+  }
+  const detach = stage("platform", direct ? "trial-detach-and-disarm-disposable-rds" : "trial-detach-application-connections",
+    detachedTemplate, platform.template);
+  requireScope(hash(detach.differences.resources) === hash(expectedDetach) &&
+    empty(detach.differences.parameters) && empty(detach.differences.outputs), "TRIAL_DETACH_DELTA");
+
+  // The previous update removes inline incoming references to the ALB group.
+  // Both application groups remain closed and stack-owned under their Retain policies.
+  const exitTemplate = structuredClone(detachedTemplate);
+  const retireResources = direct ? [...trialEdgeResources, trialDatabase] : trialEdgeResources;
+  for (const name of retireResources) {
+    requireScope(exitTemplate.Resources[name].DeletionPolicy !== "Retain", "TRIAL_EDGE_RETAIN");
+    delete exitTemplate.Resources[name];
+  }
+  for (const name of Object.keys(exitTemplate.Outputs)) {
+    if (!Object.hasOwn(original.Outputs, name) && (direct || !sharedDbOutputs.includes(name))) delete exitTemplate.Outputs[name];
+  }
+  const withdraw = stage("platform", direct ? "trial-retire-edge-and-disposable-rds" : "trial-withdraw-edge-and-application-network",
+    exitTemplate, detachedTemplate);
+  requireScope(hash(withdraw.differences.resources) === hash(removed(retireResources)) && empty(withdraw.differences.parameters) &&
+    protectedResources.every(name => hash(exitTemplate.Resources[name]) === hash(platform.template.Resources[name])) &&
+    (direct || exitTemplate.Resources[trialDatabase].Properties.DeletionProtection === true), "TRIAL_WITHDRAWAL_DELTA");
+  return { detach, withdraw, protectedResources };
+}
+
+const hasTrialChangeSet = (stage, receipt, earlier) => observedStage(stage, receipt) &&
+  earlier.every(previous => receipt.changeSetArn !== previous.changeSetArn);
+const utcTime = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value) ? Date.parse(value) : NaN;
+
+function observedUnchangedTrialCell(stackId, receipt, exitStarted, time) {
+  const observed = utcTime(receipt.observedAt);
+  return receipt.stackId === stackId && receipt.stackStatus === "UPDATE_COMPLETE" &&
+    receipt.originalSha256 === originalDigests.cell && receipt.pendingChangeSets === 0 &&
+    receipt.applyOutcome === "not-attempted" && receipt.changeSetArn === undefined &&
+    isDigest(receipt.applyAttemptReadbackSha256) && isDigest(receipt.readbackSha256) &&
+    Number.isFinite(observed) && observed >= exitStarted && observed <= time;
+}
+
+function observedUnusedTrialExports(platform, unchangedCell, receipt, time, requireRowReadbacks) {
+  const observed = utcTime(receipt?.observedAt);
+  if (!Number.isFinite(observed) || observed < utcTime(unchangedCell.observedAt) || observed > time ||
+    receipt.platformTemplateSha256 !== platform.templateSha256 || receipt.complete !== true ||
+    !Array.isArray(receipt.checkedExportNames)) return false;
+  const names = Object.keys(platform.differences.outputs)
+    .flatMap(name => platform.template.Outputs[name]?.Export?.Name ?? []);
+  const namesSha256 = hash(names.sort());
+  if (hash([...receipt.checkedExportNames].sort()) !== namesSha256) return false;
+  if (!requireRowReadbacks) return true;
+  const exhausted = nextToken => nextToken === undefined || nextToken === null || nextToken === "";
+  return exhausted(receipt.nextToken) && Array.isArray(receipt.checkedExports) && receipt.checkedExports.length === 17 &&
+    receipt.checkedExports.every(row => row?.activeImports === 0 && row.complete === true &&
+      typeof row.exportName === "string" && isDigest(row.readbackSha256) && exhausted(row.nextToken)) &&
+    hash(receipt.checkedExports.map(row => row.exportName).sort()) === namesSha256;
+}
+
+function observedTimelyTrialDetach(receipt, exportsUnused, time, exitBy) {
+  const started = utcTime(receipt.startedAt);
+  const observed = utcTime(receipt.observedAt);
+  return receipt.exportsUnusedReadbackSha256 === exportsUnused.readbackSha256 &&
+    Number.isFinite(started) && started >= utcTime(exportsUnused.observedAt) && started <= utcTime(exitBy) &&
+    Number.isFinite(observed) && observed >= started && observed <= time;
+}
+
+function observedTrialResource(receipt, dbiResourceId) {
+  return receipt?.dbInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID &&
+    receipt.dbInstanceArn === trialDbArn && receipt.dbiResourceId === dbiResourceId;
+}
+
+function ownedTrialResource(actual) {
+  const database = actual.resources.rdsOwnership;
+  return observedTrialResource(database, actual.resources.dbiResourceId) &&
+    database.logicalId === trialDatabase && database.ownerStackId === actual.platform.stackId &&
+    database.installChangeSetArn === actual.platform.changeSetArn &&
+    database.installReadbackSha256 === actual.platform.readbackSha256 &&
+    database.createdByTrial === true && database.nameAbsentBeforeTrial === true && isDigest(database.readbackSha256);
+}
+
+function observedBetween(value, earliest, latest) {
+  const observed = utcTime(value);
+  return Number.isFinite(observed) && observed >= earliest && observed <= latest;
+}
+
+function availableDisposableTrialResource(receipt, resource, previous, protection, time) {
+  return observedTrialResource(receipt, resource.dbiResourceId) && receipt.status === "available" &&
+    receipt.deletionProtection === protection && receipt.syntheticOnly === true &&
+    receipt.activeConsumers === 0 && receipt.openDbConnections === 0 &&
+    receipt.ownershipReadbackSha256 === resource.rdsOwnership.readbackSha256 &&
+    receipt.afterReadbackSha256 === previous.readbackSha256 && isDigest(receipt.readbackSha256) &&
+    observedBetween(receipt.observedAt, utcTime(previous.observedAt), time);
+}
+
+function timelyTrialRetirementMutation(receipt, previous, time, submitBy) {
+  return receipt.afterReadbackSha256 === previous.readbackSha256 &&
+    observedBetween(receipt.startedAt, utcTime(previous.observedAt), utcTime(submitBy)) &&
+    observedBetween(receipt.observedAt, utcTime(receipt.startedAt), time);
+}
+
+const trialPrivateDependencies = retainedPrivateResources.filter(name => name !== trialDatabase);
+const trialClosedApplicationGroups = [webGroup, tenantGroup];
+
+function trialDependencyPhysicalId(type, value) {
+  if (typeof value !== "string") return false;
+  if (type === "AWS::RDS::DBSubnetGroup" || type === "AWS::RDS::DBParameterGroup") {
+    return /^[a-zA-Z][a-zA-Z0-9-]{0,254}$/.test(value);
+  }
+  const prefix = { "AWS::EC2::SecurityGroup": "sg", "AWS::EC2::Subnet": "subnet", "AWS::EC2::RouteTable": "rtb",
+    "AWS::EC2::SubnetRouteTableAssociation": "rtbassoc" }[type];
+  return Boolean(prefix && id(prefix).test(value));
+}
+
+function armProvedTrialPrivateDependencies(withdraw, detached, evidence, resource, rdsDisarmed, time) {
+  if (!observedTrialResource(evidence, resource.dbiResourceId) || evidence.stackId !== detached.stackId ||
+    evidence.installChangeSetArn !== resource.rdsOwnership.installChangeSetArn ||
+    evidence.installReadbackSha256 !== resource.rdsOwnership.installReadbackSha256 ||
+    evidence.platformTemplateSha256 !== detached.templateSha256 || evidence.afterReadbackSha256 !== rdsDisarmed.readbackSha256 ||
+    !isDigest(evidence.readbackSha256) || !observedBetween(evidence.observedAt, utcTime(rdsDisarmed.observedAt), time) ||
+    !Array.isArray(evidence.rows) || evidence.rows.length < trialPrivateDependencies.length ||
+    evidence.rows.length > trialPrivateDependencies.length + trialClosedApplicationGroups.length) return null;
+  const names = new Set(), ids = new Set();
+  const template = structuredClone(withdraw.template);
+  for (const row of evidence.rows) {
+    const name = row?.logicalId;
+    const closedGroup = trialClosedApplicationGroups.includes(name);
+    if ((!trialPrivateDependencies.includes(name) && !closedGroup) || names.has(name) ||
+      !trialDependencyPhysicalId(row.type, row.physicalId) || ids.has(row.physicalId) ||
+      row.type !== template.Resources[name].Type || row.ownerStackId !== detached.stackId ||
+      row.createdByTrial !== true || row.otherConsumers !== 0) return null;
+    const asset = template.Resources[name];
+    requireScope(asset.DeletionPolicy === "Retain" && asset.UpdateReplacePolicy === "Retain", "TRIAL_PRIVATE_DEPENDENCY_POLICY");
+    if (closedGroup && (asset.Properties.SecurityGroupIngress.length !== 0 ||
+      hash(asset.Properties.SecurityGroupEgress) !== hash(absentEgress))) return null;
+    names.add(name);
+    ids.add(row.physicalId);
+    asset.DeletionPolicy = "Delete";
+  }
+  if (!trialPrivateDependencies.every(name => names.has(name))) return null;
+  const armed = stage("platform", "trial-retire-edge-and-disposable-rds-arm-private-expiry", template, detached.template);
+  const policyOnly = Object.fromEntries([...names].map(name => [name, "Modify"]));
+  requireScope(hash(armed.differences.resources) === hash({ ...withdraw.differences.resources, ...policyOnly }) &&
+    hash(armed.differences.parameters) === hash(withdraw.differences.parameters) &&
+    hash(armed.differences.outputs) === hash(withdraw.differences.outputs), "TRIAL_PRIVATE_EXPIRY_DELTA");
+  return { stage: armed, policyOnlyResources: [...names] };
+}
+
+/** Project one review step for the two-hour environment trial from supplied readbacks.
+ * The reviewer supplies the independent receipts and the current attempt state. */
+function renderTrialExit({ inputs, actual, drained, cellRestored, exportsUnused,
+  platformDetached, platformWithdrawn, rdsReadback, nextAttempt, observedAt,
+  cloudShellWithdrawn, rdsAvailable, rdsDisarmed, residualOwnership, manualRdsHandoff, retainedSource,
+  trialScopeSha256 = inputs?.trialScopeSha256,
+  trialTiming = inputs?.trialTiming } = {}, direct) {
+  const trialWindow = resolveFirstOpenSharedTrialTiming(trialScopeSha256, trialTiming);
+  const platformOnlyReviewSha256 = inputs?.platformOnlyReviewSha256;
+  const platformOnly = platformOnlyReviewSha256 !== undefined;
+  const manual = manualRdsHandoff === true;
+  if (!trialWindow || (trialWindow.directEcr && !direct) || (manual && (!direct || !trialWindow.platformOnly || !platformOnly)) ||
+    (inputs?.trialScopeSha256 !== undefined && inputs.trialScopeSha256 !== trialScopeSha256) ||
+    (inputs?.trialTiming !== undefined && inputs.trialTiming !== trialTiming) ||
+    (trialWindow.platformOnly === true && platformOnlyReviewSha256 !== trialWindow.platformOnlyReviewSha256)) return response("STOP_TRIAL_SCOPE");
+  const parentTrialScopeSha256 = trialWindow.parentTrialScopeSha256 ?? trialScopeSha256;
+  if (platformOnly && (!trialWindow.directEcr ||
+    !checkedPlatformOnlyReview(platformOnlyReviewSha256, parentTrialScopeSha256, inputs.handoff, inputs.native))) {
+    return response("STOP_TRIAL_SCOPE");
+  }
+  const time = utcTime(observedAt);
+  const openedAt = utcTime(trialWindow.opensAt);
+  if (!Number.isFinite(time) || time < openedAt || time >= utcTime(trialWindow.closesAt)) {
+    return response("STOP_TRIAL_WINDOW_CLOSED");
+  }
+  if (inputs?.native !== undefined) return response("STOP_TRIAL_SCOPE");
+  const cellAtOriginal = actual?.cell?.state === "confirmed-original";
+  if (platformOnly && !cellAtOriginal) return response("STOP_UNCONFIRMED_STACK");
+  if ((cellAtOriginal && cellRestored) ||
+    (!cellAtOriginal && !cellRestored && (exportsUnused || platformDetached || platformWithdrawn || rdsReadback)) ||
+    (!exportsUnused && (platformDetached || platformWithdrawn || rdsReadback)) ||
+    (!platformDetached && (platformWithdrawn || rdsReadback || (direct && rdsDisarmed))) ||
+    (!platformWithdrawn && rdsReadback) || (direct && !rdsAvailable && platformDetached)) {
+    return response("STOP_TRIAL_RECEIPT_CHAIN");
+  }
+  const installInputs = trialWindow.directEcr ? { ...inputs, trialScopeSha256, trialTiming } : inputs;
+  const [platform, cell] = renderFirstOpenSharedInstallCandidate(installInputs).stages;
+  const resource = actual?.resources;
+  const trialAlbArn = new RegExp(`^arn:aws:elasticloadbalancing:${region}:${account}:loadbalancer/app/${sharedAlbName}/[a-f0-9]{16}$`);
+  const exitStarted = utcTime(drained?.exitStartedAt);
+  const cellConfirmed = cellAtOriginal
+    ? observedUnchangedTrialCell(WEB_INSTALL_STACKS.cell, actual.cell, exitStarted, time)
+    : observedStage(cell, actual?.cell);
+  if (!observedStage(platform, actual?.platform) || !cellConfirmed ||
+    !trialAlbArn.test(resource?.albArn) || !/^db-[A-Z0-9]{16,32}$/.test(resource?.dbiResourceId) || !isDigest(resource?.readbackSha256)) {
+    return response("STOP_UNCONFIRMED_STACK");
+  }
+  if (trialWindow.directEcr && ![actual.platform, actual.cell, resource, resource.rdsOwnership].every(receipt =>
+    receipt?.trialScopeSha256 === trialScopeSha256 && observedBetween(receipt.observedAt, openedAt, time))) {
+    return response("STOP_TRIAL_SCOPE_READBACK");
+  }
+  if (direct && !ownedTrialResource(actual)) return response("STOP_TRIAL_RDS_OWNERSHIP_UNCONFIRMED");
+  const originalCell = loadOriginal(inputs.basis, "cell");
+  const restore = platformOnly ? null : stage("cell", "trial-restore-original-cell-outputs", originalCell, cell.template);
+  requireScope(platformOnly || (empty(restore.differences.resources) && empty(restore.differences.parameters)), "TRIAL_CELL_RESTORE_DELTA");
+  const originalCellTemplateSha256 = platformOnly ? hash(originalCell) : restore.templateSha256;
+  const heldCellSha256 = cellAtOriginal ? originalCellTemplateSha256 : cell.templateSha256;
+  const freezeDeadline = direct ? trialWindow.freezeBy : trialWindow.exitBy;
+  if (!Number.isFinite(exitStarted) || exitStarted < openedAt || exitStarted > utcTime(freezeDeadline) ||
+    exitStarted > time || drained.platformTemplateSha256 !== platform.templateSha256 || drained.cellTemplateSha256 !== heldCellSha256 ||
+    drained.newApprovalsBlocked !== true || !isDigest(drained.readbackSha256) ||
+    (manual ? !observedBetween(drained.observedAt, exitStarted, time) : drained.temporaryIngressAbsent !== true) ||
+    [drained.childrenRemaining, drained.ambiguitiesRemaining, drained.inFlightOperations, drained.activeConsumers,
+      drained.openDbConnections].some(count => count !== 0)) {
+    return response("WAIT_HOLD_AND_DRAIN");
+  }
+  const confirmedCloudShellWithdrawal = earliest => drained.temporaryIngressAbsent === true &&
+    cloudShellWithdrawn?.environmentAbsent === true && cloudShellWithdrawn.eniAbsent === true &&
+    cloudShellWithdrawn.targetIngressAbsent === true && cloudShellWithdrawn.sourceGroupAbsent === true &&
+    cloudShellWithdrawn.dbArn === trialDbArn && cloudShellWithdrawn.dbiResourceId === resource.dbiResourceId &&
+    isDigest(cloudShellWithdrawn.withdrawalSha256) && drained.cloudShellWithdrawalSha256 === cloudShellWithdrawn.withdrawalSha256 &&
+    (!trialWindow.directEcr || cloudShellWithdrawn.trialScopeSha256 === trialScopeSha256) &&
+    observedBetween(cloudShellWithdrawn.observedAt, earliest, time) &&
+    observedBetween(drained.observedAt, manual ? exitStarted : Math.max(exitStarted, utcTime(cloudShellWithdrawn.observedAt)), time);
+  if (direct && !manual && !confirmedCloudShellWithdrawal(openedAt)) {
+    return response("WAIT_TRIAL_CLOUDSHELL_WITHDRAWAL");
+  }
+
+  const review = (step, status, payload, after) => nextAttempt?.step === step && nextAttempt.outcome === "not-attempted" &&
+    isDigest(nextAttempt.readbackSha256) && (!direct || (nextAttempt.afterReadbackSha256 === after.readbackSha256 &&
+      observedBetween(nextAttempt.observedAt, utcTime(after.observedAt), time))) ? response(status,
+      platformOnly ? { ...payload, platformOnlyReviewSha256 } : payload) :
+    response("WAIT_TRIAL_MUTATION_READBACK", { step });
+  const submitBy = utcTime(trialWindow.submitBy);
+  if (direct ? (!platformWithdrawn && (manual ? time >= submitBy : time > submitBy)) :
+    (!cellRestored && !platformDetached && time > utcTime(trialWindow.exitBy))) {
+    return response("STOP_TRIAL_EXIT_RESERVE_EXHAUSTED");
+  }
+  if (!cellAtOriginal && !cellRestored) {
+    return review("cellRestore", "REVIEW_TRIAL_CELL_RESTORE", { stages: [restore], originalCellSha256: originalDigests.cell }, drained);
+  }
+  const installed = [actual.platform, actual.cell];
+  if (!cellAtOriginal && (!hasTrialChangeSet(restore, cellRestored, installed) ||
+    (direct && !timelyTrialRetirementMutation(cellRestored, drained, time, trialWindow.submitBy)))) {
+    return response("STOP_TRIAL_CELL_RESTORE_UNCONFIRMED");
+  }
+  const linkedReadback = cellAtOriginal
+    ? exportsUnused?.cellOriginalReadbackSha256 === actual.cell.readbackSha256
+    : exportsUnused?.cellRestoreReadbackSha256 === cellRestored.readbackSha256;
+  if (exportsUnused?.cellTemplateSha256 !== originalCellTemplateSha256 || !linkedReadback ||
+    exportsUnused.activeImports !== 0 || !isDigest(exportsUnused.readbackSha256) ||
+    ((cellAtOriginal || direct) &&
+      !observedUnusedTrialExports(platform, cellAtOriginal ? actual.cell : cellRestored, exportsUnused, time, platformOnly))) {
+    return response(platformDetached ? "STOP_TRIAL_RECEIPT_CHAIN" : "WAIT_TRIAL_EXPORT_RELEASE");
+  }
+
+  const { detach, withdraw, protectedResources } = trialPlatformExitStages(platform, loadOriginal(inputs.basis, "platform"), direct);
+  const providerReview = { protectedResources, requiresExactChangeSet: true, requireNoReplacements: true };
+  const earlier = cellAtOriginal ? [actual.platform] : [...installed, cellRestored];
+  if (direct && !availableDisposableTrialResource(rdsAvailable, resource, exportsUnused, true, time)) {
+    return response("WAIT_TRIAL_AVAILABLE_DISPOSABLE_RDS");
+  }
+  if (manual && (retainedSource?.trialScopeSha256 !== trialScopeSha256 || retainedSource.dbiResourceId !== resource.dbiResourceId ||
+    !isDigest(retainedSource.readbackSha256) || rdsAvailable.sourceBindingSha256 !== retainedSource.readbackSha256 ||
+    !observedBetween(retainedSource.observedAt, utcTime(actual.platform.observedAt), utcTime(rdsAvailable.observedAt)) ||
+    (!platformDetached && (drained.temporaryIngressAbsent !== false || cloudShellWithdrawn !== undefined)))) {
+    return response("WAIT_TRIAL_RETAINED_CLOUDSHELL");
+  }
+  if (!platformDetached) return review(direct ? "platformDetachDisarm" : "platformDetach",
+    direct ? "REVIEW_TRIAL_PLATFORM_DETACH_DISARM" : "REVIEW_TRIAL_PLATFORM_DETACH", { stages: [detach], providerReview }, rdsAvailable);
+  if (!hasTrialChangeSet(detach, platformDetached, earlier) ||
+    (manual && utcTime(platformDetached.startedAt) >= submitBy) ||
+    (direct ? !timelyTrialRetirementMutation(platformDetached, rdsAvailable, time, trialWindow.submitBy) :
+      (cellAtOriginal && !observedTimelyTrialDetach(platformDetached, exportsUnused, time, trialWindow.exitBy)))) {
+    return response("STOP_TRIAL_PLATFORM_DETACH_UNCONFIRMED");
+  }
+  if (direct && (!availableDisposableTrialResource(rdsDisarmed, resource, platformDetached, false, time) ||
+    (manual && rdsDisarmed.sourceBindingSha256 !== retainedSource.readbackSha256))) {
+    return response("WAIT_TRIAL_RDS_DISARM_READBACK");
+  }
+  if (manual && (!confirmedCloudShellWithdrawal(utcTime(rdsDisarmed.observedAt)) ||
+    cloudShellWithdrawn.sourceBindingSha256 !== retainedSource.readbackSha256)) {
+    return response("WAIT_TRIAL_CLOUDSHELL_WITHDRAWAL");
+  }
+  let withdrawal = withdraw;
+  let after = rdsDisarmed;
+  if (direct && residualOwnership !== undefined) {
+    const armed = armProvedTrialPrivateDependencies(withdraw, detach, residualOwnership, resource, rdsDisarmed, time);
+    if (!armed) return response("STOP_TRIAL_PRIVATE_OWNERSHIP_UNCONFIRMED");
+    withdrawal = armed.stage;
+    providerReview.permittedDeletionPolicyUpdates = armed.policyOnlyResources;
+    after = residualOwnership;
+  }
+  if (!platformWithdrawn) {
+    if (manual && !observedBetween(nextAttempt?.observedAt, utcTime(cloudShellWithdrawn.observedAt), time)) {
+      return response("WAIT_TRIAL_MUTATION_READBACK", { step: "platformRetirement" });
+    }
+    return review(direct ? "platformRetirement" : "platformWithdrawal",
+      direct ? "REVIEW_TRIAL_DIRECT_RETIREMENT" : "REVIEW_TRIAL_PLATFORM_WITHDRAWAL", { stages: [withdrawal], providerReview }, after);
+  }
+  if (!hasTrialChangeSet(withdrawal, platformWithdrawn, [...earlier, platformDetached]) ||
+    platformWithdrawn.albArn !== resource.albArn || platformWithdrawn.albAbsent !== true || platformWithdrawn.remainingPublicIpv4 !== 0 ||
+    (manual && !(utcTime(platformWithdrawn.startedAt) >= utcTime(cloudShellWithdrawn.observedAt) &&
+      utcTime(platformWithdrawn.startedAt) < submitBy)) ||
+    (direct && (!timelyTrialRetirementMutation(platformWithdrawn, after, time, trialWindow.submitBy) ||
+      platformWithdrawn.cloudShellWithdrawalSha256 !== cloudShellWithdrawn.withdrawalSha256 ||
+      platformWithdrawn.cloudShellAbsent !== true))) {
+    return response("STOP_TRIAL_EDGE_RELEASE_UNCONFIRMED");
+  }
+
+  const dbInstanceIdentifier = FIRST_OPEN_SHARED_RDS_INSTANCE_ID;
+  const rds = { dbInstanceIdentifier, dbiResourceId: resource.dbiResourceId };
+  const rdsObservedAt = utcTime(rdsReadback?.observedAt);
+  if (direct) {
+    if (!(observedTrialResource(rdsReadback, rds.dbiResourceId) && rdsReadback.status === "absent" &&
+      rdsReadback.operation === "DescribeDBInstances" &&
+      ["DBInstanceNotFound", "DBInstanceNotFoundFault"].includes(rdsReadback.errorCode) &&
+      rdsReadback.platformWithdrawalReadbackSha256 === platformWithdrawn.readbackSha256 &&
+      rdsReadback.ownershipReadbackSha256 === resource.rdsOwnership.readbackSha256 && isDigest(rdsReadback.readbackSha256) &&
+      observedBetween(rdsReadback.observedAt, utcTime(platformWithdrawn.observedAt), time))) {
+      return response("WAIT_TRIAL_RDS_ABSENCE_READBACK");
+    }
+    return response("TRIAL_DIRECT_RETIREMENT_READBACK_COMPLETE", {
+      ...(trialWindow.directEcr ? { trialScopeSha256 } : {}),
+      ...(platformOnly ? { platformOnlyReviewSha256 } : {}),
+      rds: { ...rds, dbInstanceArn: trialDbArn, status: "absent", readbackSha256: rdsReadback.readbackSha256,
+        ownershipReadbackSha256: resource.rdsOwnership.readbackSha256 },
+      platform: { stackId: platformWithdrawn.stackId, templateSha256: platformWithdrawn.templateSha256,
+        readbackSha256: platformWithdrawn.readbackSha256 },
+      exitedAt: new Date(rdsObservedAt).toISOString(),
+      durableRetentionDeadline: new Date(rdsObservedAt + trialWindow.retentionHours * 3_600_000).toISOString(),
+    });
+  }
+  if (!Number.isFinite(rdsObservedAt) || rdsObservedAt < exitStarted || rdsObservedAt > time ||
+    rdsReadback.dbInstanceIdentifier !== dbInstanceIdentifier || rdsReadback.dbiResourceId !== rds.dbiResourceId ||
+    rdsReadback.platformWithdrawalReadbackSha256 !== platformWithdrawn.readbackSha256 || !isDigest(rdsReadback.readbackSha256)) {
+    return response("WAIT_TRIAL_RDS_READBACK");
+  }
+  if (rdsReadback.status === "available") {
+    return review("rdsStop", "REVIEW_TRIAL_RDS_STOP", { rds: { ...rds, action: "rds:StopDBInstance",
+      dbInstanceArn: `arn:aws:rds:${region}:${account}:db:${dbInstanceIdentifier}` } });
+  }
+  if (rdsReadback.status !== "stopped") return response("WAIT_TRIAL_RDS_READBACK");
+  const automaticRestartTime = rdsReadback.automaticRestartTime ?? null;
+  if (automaticRestartTime !== null && (!Number.isFinite(utcTime(automaticRestartTime)) || utcTime(automaticRestartTime) <= time)) {
+    return response("WAIT_TRIAL_RDS_READBACK");
+  }
+  return response("TRIAL_STOP_READBACK_COMPLETE", { rds: { ...rds, status: "stopped", automaticRestartTime },
+    durableRetentionDeadline: new Date(rdsObservedAt + trialWindow.retentionHours * 3_600_000).toISOString() });
+}
+
+export function renderFirstOpenSharedTrialExit(request) {
+  return renderTrialExit(request, false);
+}
+
+export function renderFirstOpenSharedTrialRetirement(request) {
+  return renderTrialExit(request, true);
 }

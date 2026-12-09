@@ -51,7 +51,7 @@ test('HTTPS ingress is an exact opt-in, never arbitrary proxy trust or a build-t
     {TECHLONG_PLATFORM_INGRESS:'alb-https-v1'},
     {TECHLONG_PLATFORM_PUBLIC_ORIGIN:PUBLIC_ORIGIN},
     {TECHLONG_PLATFORM_INGRESS:'anything',TECHLONG_PLATFORM_PUBLIC_ORIGIN:PUBLIC_ORIGIN},
-    {TECHLONG_PLATFORM_INGRESS:'alb-https-v1',TECHLONG_PLATFORM_PUBLIC_ORIGIN:'https://attacker.invalid'},
+    {TECHLONG_PLATFORM_INGRESS:'alb-https-v1',TECHLONG_PLATFORM_PUBLIC_ORIGIN:'https://user@attacker.invalid'},
     {TECHLONG_PLATFORM_INGRESS:'alb-https-v1',TECHLONG_PLATFORM_PUBLIC_ORIGIN:PUBLIC_ORIGIN+'/'},
   ])assert.throws(()=>ingressPolicy(env,{port:3000,host:'0.0.0.0'}),/INGRESS_CONFIG/);
   assert.throws(()=>ingressPolicy({TECHLONG_PLATFORM_INGRESS:'alb-https-v1',TECHLONG_PLATFORM_PUBLIC_ORIGIN:PUBLIC_ORIGIN},{port:3000,host:'127.0.0.1'}));

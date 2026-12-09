@@ -33,7 +33,7 @@ function render(scope, target, sourceAllowed = value => typeof value === "string
       !scope.database.test(target.databaseName) ||
       !Number.isSafeInteger(target.storageGiB) || target.storageGiB < 20 || target.storageGiB > 65_536 ||
       !Number.isSafeInteger(target.backupRetentionDays) || target.backupRetentionDays < 1 || target.backupRetentionDays > 35 ||
-      typeof target.multiAz !== "boolean" || !kmsKey.test(target.kmsKeyArn)) throw Error("FIRST_OPEN_RDS_INSTANCE_SCOPE");
+      typeof target.multiAz !== "boolean" || !(scope.kmsKey ?? kmsKey).test(target.kmsKeyArn)) throw Error("FIRST_OPEN_RDS_INSTANCE_SCOPE");
   const SubnetIds = resolveSubnets(target.subnets, scope.vpcId);
   const sources = target.applicationSecurityGroups;
   if (!sources || Object.keys(sources).length !== scope.sources.length ||
@@ -132,12 +132,20 @@ function checkedSharedSubnets(items, expectedVpc) {
 
 /** Platform is the only stack with database resources. The Cell and tenant
  * consume pointers; a PostgreSQL operator handles the second logical database. */
-export function renderFirstOpenSharedRdsCandidate({ vpcId, subnets, kmsKeyArn, tenantIdentity, webGroupId, tenantApiGroupId } = {}) {
+export function renderFirstOpenSharedRdsCandidate({ vpcId, subnets, kmsKeyArn, tenantIdentity, webGroupId, tenantApiGroupId,
+  deferTenant = false, deploymentTarget } = {}) {
   if (typeof vpcId !== "string" || !id("vpc").test(vpcId) || !Array.isArray(subnets) || subnets.length !== 2) {
     throw Error("FIRST_OPEN_SHARED_RDS_VPC_SCOPE");
   }
-  const databasePlan = renderFirstOpenSharedDatabasePlan(tenantIdentity);
-  const platform = render({ ...scopes.control, vpcId, instanceId: FIRST_OPEN_SHARED_RDS_INSTANCE_ID,
+  const instanceId = deploymentTarget?.rds.identifier ?? FIRST_OPEN_SHARED_RDS_INSTANCE_ID;
+  const databasePlan = deferTenant && tenantIdentity === undefined
+    ? Object.freeze({ installationAuthorized: false, dbInstanceIdentifier: instanceId,
+      control: Object.freeze({ database: FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE }), tenant: null })
+    : renderFirstOpenSharedDatabasePlan(tenantIdentity);
+  const key = deploymentTarget?.rds.kmsKeyArn;
+  const platform = render({ ...scopes.control, vpcId, instanceId, ...(deploymentTarget && {
+    ownerStack: deploymentTarget.names.platform, kmsKey: new RegExp('^' + key + '$'),
+  }),
     sources: ["Web", "TenantApi"] }, {
     subnets, kmsKeyArn, instanceClass: "db.t4g.micro", databaseName: FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE,
     storageGiB: 20, backupRetentionDays: 1, multiAz: false,
@@ -148,7 +156,7 @@ export function renderFirstOpenSharedRdsCandidate({ vpcId, subnets, kmsKeyArn, t
     FirstOpenPostgresPort: { Value: { "Fn::GetAtt": ["FirstOpenPostgresDatabase", "Endpoint.Port"] } },
     FirstOpenPostgresInstanceIdentifier: { Value: { Ref: "FirstOpenPostgresDatabase" } },
     FirstOpenPostgresControlDatabase: { Value: databasePlan.control.database },
-    FirstOpenPostgresTenantDatabase: { Value: databasePlan.tenant.database },
+    ...(!deferTenant && { FirstOpenPostgresTenantDatabase: { Value: databasePlan.tenant.database } }),
   });
   return { installationAuthorized: false, platform, databasePlan };
 }

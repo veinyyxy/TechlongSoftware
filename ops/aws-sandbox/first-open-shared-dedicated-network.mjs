@@ -26,7 +26,7 @@ function ipv4Range(value, maximumPrefix = 28) {
 const overlaps = (left, right) => left.start <= right.end && right.start <= left.end;
 const inside = (inner, outer) => inner.start >= outer.start && inner.end <= outer.end;
 
-function candidates(pair, vpcRange, maximumPrefix) {
+function candidates(pair, vpcRange, maximumPrefix, zones) {
   requireScope(Array.isArray(pair) && pair.length === zones.length && pair.every(subnet =>
     subnet && Object.keys(subnet).sort().join(",") === "availabilityZone,cidrBlock"), "SUBNET_BINDING");
   return zones.map(zone => {
@@ -38,25 +38,27 @@ function candidates(pair, vpcRange, maximumPrefix) {
   });
 }
 
-export function renderFirstOpenDedicatedNetwork(network) {
+export function renderFirstOpenDedicatedNetwork(network, target) {
+  const selectedZones = target?.network.zones ?? zones;
   requireScope(network && id("vpc", network.vpcId) && id("igw", network.internetGatewayId) &&
-    id("rtb", network.mainRouteTableId) && network.dnsSupport === true && network.dnsHostnames === true, "NETWORK_BINDING");
+    (target || id("rtb", network.mainRouteTableId)) && network.dnsSupport === true && network.dnsHostnames === true, "NETWORK_BINDING");
   const { vpcId, internetGatewayId, mainRouteTableId, existingSubnets } = network;
   const vpcRange = ipv4Range(network.vpcCidr);
   requireScope(Array.isArray(existingSubnets) && existingSubnets.every(subnet => subnet && id("subnet", subnet.id) &&
-    id("rtb", subnet.routeTableId) && /^ca-central-1[a-z]$/.test(subnet.availabilityZone)) &&
+    (target || id("rtb", subnet.routeTableId) && /^ca-central-1[a-z]$/.test(subnet.availabilityZone))) &&
     new Set(existingSubnets.map(subnet => subnet.id)).size === existingSubnets.length &&
-    zones.every(zone => existingSubnets.some(subnet => subnet.availabilityZone === zone && subnet.routeTableId === mainRouteTableId)),
+    (target || zones.every(zone => existingSubnets.some(subnet => subnet.availabilityZone === zone && subnet.routeTableId === mainRouteTableId))),
   "EXISTING_SUBNET_BINDING");
   const occupiedRanges = existingSubnets.map(subnet => ipv4Range(subnet.cidrBlock));
   requireScope(occupiedRanges.every(range => inside(range, vpcRange)), "SUBNET_CIDR");
-  const application = candidates(network.publicSubnets, vpcRange, 27);
-  const database = candidates(network.databaseSubnets, vpcRange, 28);
+  const application = candidates(network.publicSubnets, vpcRange, 27, selectedZones);
+  const database = candidates(network.databaseSubnets, vpcRange, 28, selectedZones);
   for (const { range } of [...application, ...database]) {
     requireScope(occupiedRanges.every(occupied => !overlaps(range, occupied)), "SUBNET_CIDR_OVERLAP");
     occupiedRanges.push(range);
   }
 
+  const externalRouteTable = target?.network.applicationRouteTableId;
   const resources = {
     [applicationRouteTable]: { Type: "AWS::EC2::RouteTable", Properties: { VpcId: vpcId } },
     [rdsRouteTable]: retain({ Type: "AWS::EC2::RouteTable", Properties: { VpcId: vpcId } }),
@@ -64,16 +66,20 @@ export function renderFirstOpenDedicatedNetwork(network) {
       RouteTableId: ref(applicationRouteTable), DestinationCidrBlock: "0.0.0.0/0", GatewayId: internetGatewayId,
     } },
   };
+  if (externalRouteTable) {
+    delete resources[applicationRouteTable];
+    delete resources[internetRoute];
+  }
 
-  function addSubnet({ availabilityZone, cidrBlock }, name, routeTable, isPublic) {
-    const suffix = availabilityZone.endsWith("a") ? "A" : "B";
+  function addSubnet({ availabilityZone, cidrBlock }, name, routeTableId, isPublic, index) {
+    const suffix = index === 0 ? "A" : "B";
     const subnet = `FirstOpenShared${name}Subnet${suffix}`;
     const association = `FirstOpenShared${name}SubnetRoute${suffix}`;
     const subnetResource = { Type: "AWS::EC2::Subnet", Properties: {
       VpcId: vpcId, AvailabilityZone: availabilityZone, CidrBlock: cidrBlock, MapPublicIpOnLaunch: isPublic,
     } };
     const routeAssociation = { Type: "AWS::EC2::SubnetRouteTableAssociation", Properties: {
-      SubnetId: ref(subnet), RouteTableId: ref(routeTable),
+      SubnetId: ref(subnet), RouteTableId: routeTableId,
     } };
     // A retained RDS subnet must stay associated with its private route table.
     resources[subnet] = isPublic ? subnetResource : retain(subnetResource);
@@ -81,14 +87,15 @@ export function renderFirstOpenDedicatedNetwork(network) {
     return { subnet: ref(subnet), association };
   }
 
-  const publicBindings = application.map(subnet => addSubnet(subnet, "Application", applicationRouteTable, true));
-  const privateBindings = database.map(subnet => addSubnet(subnet, "Rds", rdsRouteTable, false));
+  const appRoute = externalRouteTable ?? ref(applicationRouteTable);
+  const publicBindings = application.map((subnet, index) => addSubnet(subnet, "Application", appRoute, true, index));
+  const privateBindings = database.map((subnet, index) => addSubnet(subnet, "Rds", ref(rdsRouteTable), false, index));
   return {
     resources,
     publicSubnets: publicBindings.map(item => item.subnet),
     databaseSubnets: privateBindings.map(item => item.subnet),
-    applicationRouteTable: ref(applicationRouteTable),
-    publicRouteDependencies: [internetRoute, ...publicBindings.map(item => item.association)],
+    applicationRouteTable: appRoute,
+    publicRouteDependencies: [...(externalRouteTable ? [] : [internetRoute]), ...publicBindings.map(item => item.association)],
     privateRouteDependencies: privateBindings.map(item => item.association),
   };
 }

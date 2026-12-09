@@ -1,0 +1,583 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
+import { hash, references } from '../../ops/temporary-idle/environment-cfn.mjs'
+import { checkIngress, ingressPolicy } from '../../ops/platform-hosting-v1/ingress.mjs'
+import { readPermanentTarget, sides } from '../../ops/platform-hosting-deploy-v1/permanent-target.mjs'
+
+export const cookie = 'saas_session=' + '5'.repeat(64)
+export const at = '2026-01-01T12:00:00.000Z'
+export const gatewayPolicy = { Version: '2012-10-17', Statement: [] }
+const providerError = (providerCode, providerDetail) => Object.assign(new Error(providerCode), { providerCode, providerDetail })
+const exactMissing = id => providerError('ValidationError', `Stack with id ${id} does not exist`)
+
+export async function createOfflineTransport({ config, scope, operation }) {
+  const target = readPermanentTarget(config.target)
+  const filename = process.env.TECHLONG_PORTABILITY_TEST_STATE
+  const all = JSON.parse(await readFile(filename, 'utf8'))
+  const current = all.environments[scope.stackName]
+  const now = () => current.clock ?? Date.parse('2026-12-08T12:00:00.000Z')
+  const acceptanceToken = (current.renewalToken ? '6' : '5').repeat(64)
+  const sessionCookie = current.useRenewedCookie ? 'saas_session=' + '6'.repeat(64) : cookie
+  const sha256 = value => createHash('sha256').update(value).digest('hex')
+  assert.ok(current, scope.stackName)
+  const { account, region } = scope
+  const { edge, names, rds, roles, network, repository } = target
+  const { host, dbi, physical, stackIds } = current
+  const readArn = (service, value) => `arn:aws:${service}:${region}:${account}:${value}`
+  const alb = readArn('elasticloadbalancing', `loadbalancer/app/${names.alb}/1111111111111111`)
+  const listener = port => alb.replace(':loadbalancer/', ':listener/') + '/' + String(port).padStart(16, '0')
+  const ruleArn = listener(443).replace(':listener/', ':listener-rule/') + '/0000000000000001'
+  const albDns = `${names.alb}-100.${region}.elb.amazonaws.com`
+  const zone = { Id: '/hostedzone/' + edge.hostedZoneId, Name: edge.zoneName + '.', Config: { PrivateZone: false }, CallerReference: 'zone-fixture' }
+  const tg = readArn('elasticloadbalancing', `targetgroup/${names.alb}/1111111111111111`)
+  const cluster = name => readArn('ecs', `cluster/${name}`)
+  const svc = readArn('ecs', `service/${names.cluster}/${names.service}`)
+  const task = readArn('ecs', `task/${names.cluster}/${'1'.repeat(32)}`)
+  const taskIp = '10.12.10.42'
+  const dbArn = readArn('rds', 'db:' + rds.identifier)
+  const outputPairs = {
+    ClusterName: cluster(names.cluster), FirstOpenPostgresResourceId: dbi, FirstOpenPostgresHost: host,
+    FirstOpenPostgresPort: '5432', FirstOpenPostgresInstanceIdentifier: rds.identifier, FirstOpenPostgresControlDatabase: 'techlong_control',
+    FirstOpenSharedVpcId: network.vpcId, VpcId: network.vpcId, FirstOpenSharedAlbArn: alb, FirstOpenSharedAlbDnsName: albDns,
+    FirstOpenSharedAlbCanonicalHostedZoneId: 'ZALBFIXTURE', FirstOpenSharedAlbSecurityGroupId: physical.FirstOpenSharedAlbSecurityGroup,
+    FirstOpenSharedTenantSecurityGroupId: physical.FirstOpenSharedTenantSecurityGroup,
+    FirstOpenPlatformWebSecurityGroupId: physical.FirstOpenPlatformWebSecurityGroup,
+    FirstOpenSharedHttpsListenerArn: listener(443), HttpsListenerArn: listener(443),
+    FirstOpenSharedControlListenerArn: listener(8443), ControlListenerArn: listener(8443), FirstOpenSharedWebTargetGroupArn: tg,
+    FirstOpenSharedTenantFilesBucket: names.mediaBucket, FirstOpenSharedTenantMediaUrl: `https://d${dbi.toLowerCase().slice(3)}.cloudfront.net`,
+    TenantDomainSuffix: edge.tenantDomain, Url: `https://${edge.domain}`, TaskSecurityGroupId: physical.FirstOpenSharedTenantSecurityGroup,
+    FirstOpenTenantPublicSubnetIds: [physical.FirstOpenSharedApplicationSubnetA, physical.FirstOpenSharedApplicationSubnetB].join(','),
+    SubnetIds: [physical.FirstOpenSharedApplicationSubnetA, physical.FirstOpenSharedApplicationSubnetB].join(','),
+  }
+  const fixedResponse = [{ Type: 'fixed-response', FixedResponseConfig: { StatusCode: '404', ContentType: 'text/plain' } }]
+  const alias = { Name: edge.domain + '.', Type: 'A', AliasTarget: { DNSName: albDns + '.', HostedZoneId: 'ZALBFIXTURE', EvaluateTargetHealth: true } }
+  const appTable = network.applicationRouteTableId ?? physical.FirstOpenSharedApplicationRouteTable
+  const dbTable = physical.FirstOpenSharedRdsRouteTable
+  const bindings = id => ({ Cluster: cluster(names.cluster), CellCluster: cluster(names.cellCluster), Service: svc,
+    TaskDefinition: `${readArn('ecs', `task-definition/${names.taskFamily}`)}:${current.revision ?? 1}`, FirstOpenSharedAlb: alb,
+    FirstOpenSharedHttpsListener: listener(443), FirstOpenSharedControlListener: listener(8443), FirstOpenSharedWebTargetGroup: tg,
+    FirstOpenSharedWebListenerRule: ruleArn, FirstOpenPostgresDatabase: rds.identifier, FirstOpenSharedTenantFiles: names.mediaBucket,
+    FirstOpenSharedTenantMediaViewer: names.mediaViewer, FirstOpenSharedWebDns: alias.Name,
+  })[id] ?? physical[id] ?? 'cfn-' + id
+  const platform = () => current.stacks.platform?.status === 'REVIEW_IN_PROGRESS' ? {} : current.stacks.platform?.template.Resources ?? {}
+  const web = () => platform().TaskDefinition?.Properties?.ContainerDefinitions[0]
+  const live = id => Object.hasOwn(platform(), id)
+  const subnetData = () => ['Application', 'Rds'].flatMap(group => network.zones.flatMap((zone, i) => {
+    const id = `FirstOpenShared${group}Subnet${i === 0 ? 'A' : 'B'}`
+    return live(id) ? [{ SubnetId: bindings(id), VpcId: network.vpcId, AvailabilityZone: zone, OwnerId: account,
+      CidrBlock: (group === 'Rds' ? network.databaseSubnets : network.publicSubnets).find(x => x.availabilityZone === zone).cidrBlock,
+      MapPublicIpOnLaunch: group !== 'Rds' }] : []
+  }))
+  const routeData = () => [
+    { id: appTable, assoc: 'Application', exists: Boolean(network.applicationRouteTableId || live('FirstOpenSharedApplicationRouteTable')) },
+    { id: dbTable, assoc: 'Rds', exists: live('FirstOpenSharedRdsRouteTable') },
+  ].filter(row => row.exists).map(({ id, assoc }) => ({ RouteTableId: id, VpcId: network.vpcId, OwnerId: account,
+    Routes: [{ State: 'active', DestinationCidrBlock: network.vpcCidr, GatewayId: 'local' }, ...(assoc === 'Application' ?
+      [{ State: 'active', DestinationCidrBlock: '0.0.0.0/0', GatewayId: network.internetGatewayId }] : [])],
+    Associations: [...['A', 'B'].filter(letter => live(`FirstOpenShared${assoc}Subnet${letter}`)).map(letter =>
+      ({ RouteTableAssociationId: bindings(`FirstOpenShared${assoc}SubnetRoute${letter}`), Main: false,
+        SubnetId: bindings(`FirstOpenShared${assoc}Subnet${letter}`), AssociationState: { State: 'associated' } })),
+    ...(id === all.shared.routeTable ? [all.shared.association] : [])],
+  }))
+  const gateways = () => [['s3', 'FirstOpenSharedS3Gateway'], ['dynamodb', 'FirstOpenSharedDynamoDbGateway']].flatMap(([service, id]) => {
+    const external = network.gatewayEndpoints?.[service]
+    if (!external && !live(id)) return []
+    return [{ VpcEndpointId: external?.id ?? bindings(id), VpcId: network.vpcId, VpcEndpointType: 'Gateway',
+      ServiceName: `com.amazonaws.${region}.${service}`, State: 'available', OwnerId: account,
+      RouteTableIds: current.fault === 'unassociated' ? [] : [appTable, ...(current.extraGatewayRoutes?.[service] ?? [])],
+      PolicyDocument: JSON.stringify(external ? gatewayPolicy : platform()[id].Properties.PolicyDocument) }]
+  })
+  const db = () => ({ DBInstanceIdentifier: rds.identifier, DBInstanceArn: dbArn, DbiResourceId: dbi, DBInstanceStatus: 'available',
+    Engine: 'postgres', EngineVersion: '16.14', Port: 5432, DBName: 'techlong_control', PubliclyAccessible: false,
+    DeletionProtection: current.protected !== false, StorageEncrypted: true, KmsKeyId: rds.kmsKeyArn,
+    Endpoint: { Address: host, Port: 5432 }, DBSubnetGroup: { VpcId: network.vpcId,
+      DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup },
+    VpcSecurityGroups: [{ VpcSecurityGroupId: physical.FirstOpenPostgresSecurityGroup, Status: 'active' }] })
+  const repo = { registryId: account, repositoryName: repository, repositoryArn: readArn('ecr', 'repository/' + repository), createdAt: at }
+  const secrets = [rds.ca.pin, ...Object.values(config.target.control?.logins ?? {})]
+  const serviceRow = () => ({ serviceArn: svc, serviceName: names.service, clusterArn: cluster(names.cluster), status: 'ACTIVE',
+    launchType: 'FARGATE', enableExecuteCommand: false, desiredCount: current.scaled ?? 1, runningCount: current.scaled ?? 1,
+    pendingCount: 0, platformVersion: '1.4.0', taskDefinition: bindings('TaskDefinition'), deployments: [{ rolloutState: 'COMPLETED' }],
+    loadBalancers: [{ targetGroupArn: tg, containerName: 'web', containerPort: 3000 }],
+    deploymentConfiguration: { deploymentCircuitBreaker: { enable: true, rollback: true } },
+    networkConfiguration: { awsvpcConfiguration: { assignPublicIp: 'ENABLED',
+      subnets: subnetData().filter(row => row.MapPublicIpOnLaunch).map(row => row.SubnetId),
+      securityGroups: [physical.FirstOpenPlatformWebSecurityGroup] } } })
+  const changeResponse = (side, input, before, template) => {
+    const from = before?.template.Resources ?? {}, to = template.Resources
+    const changed = new Set(Object.keys(to).filter(id => hash(to[id]) !== hash(from[id] ?? null)))
+    const removing = Object.keys(from).filter(id => !to[id])
+    if (!removing.length) for (const [id, resource] of Object.entries(to)) {
+      if (references(resource).some(ref => changed.has(ref))) changed.add(id)
+    }
+    const rows = [...changed, ...removing].map(id => ({ Type: 'Resource', ResourceChange: {
+      LogicalResourceId: id, ResourceType: (to[id] ?? from[id]).Type,
+      Action: !to[id] ? 'Remove' : from[id] ? 'Modify' : 'Add',
+      ...(from[id] && { PhysicalResourceId: bindings(id), Replacement: 'False' }),
+      ...(!to[id] && { PolicyAction: from[id].DeletionPolicy === 'Retain' ? 'Retain' : 'Delete' }),
+      ...(removing.length && to[id] && { Scope: ['DeletionPolicy'], Details: [{ Target: { Attribute: 'DeletionPolicy' } }] }),
+    } }))
+    return { ChangeSetId: readArn('cloudformation', 'changeSet/' + input.ChangeSetName + '/fixture'), StackId: stackIds[side],
+      Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Tags: input.Tags, Capabilities: input.Capabilities, Changes: rows }
+  }
+
+  function cfn(action, input) {
+    if (action === 'list-imports') {
+      const cell = current.stacks.cell
+      return { Imports: cell && Object.values(cell.template.Outputs).some(row => row.Value?.['Fn::ImportValue'] === input.ExportName) ? [names.cell] : [] }
+    }
+    const side = sides.find(key => names[key] === input.StackName || stackIds[key] === input.StackName)
+    assert.ok(side, `unexpected stack ${input.StackName}`)
+    const row = current.stacks[side]
+    const change = Object.values(current.changes ?? {}).find(entry => entry.response.StackId === stackIds[side] &&
+      [entry.response.ChangeSetId, entry.response.ChangeSetId.split('/')[1]].includes(input.ChangeSetName))
+    if (action === 'describe-stacks') {
+      if (!row) throw exactMissing(input.StackName)
+      return { Stacks: [{ StackName: names[side], StackId: current.fault === 'wrong-stack' && side === 'platform' ?
+        stackIds[side].replace(/[^/]+$/, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') : stackIds[side], StackStatus: row.status,
+      RoleARN: row.role, Tags: row.tags, CreationTime: at, LastUpdatedTime: row.updated ?? at, Parameters: [],
+      Outputs: Object.entries(row.template.Outputs).map(([OutputKey, value]) => ({ OutputKey,
+        OutputValue: side === 'cell' && OutputKey === 'ClusterName' ? cluster(names.cellCluster) :
+          typeof value.Value === 'string' ? value.Value : outputPairs[OutputKey], ExportName: value.Export?.Name })),
+      }] }
+    }
+    if (action === 'get-template') return { TemplateBody: (change ?? row).template }
+    if (action === 'list-stack-resources') return { StackResourceSummaries: Object.entries(row.template.Resources).map(([id, resource]) =>
+      ({ LogicalResourceId: id, ResourceType: resource.Type, PhysicalResourceId: bindings(id), ResourceStatus: 'CREATE_COMPLETE' })) }
+    if (action === 'describe-stack-resource') {
+      const id = input.LogicalResourceId
+      const resource = (row ?? current.deletedStacks?.[side])?.template.Resources[id]
+      assert.ok(resource, `${side}/${id}`)
+      return { StackResourceDetail: { StackId: stackIds[side], LogicalResourceId: id,
+        PhysicalResourceId: bindings(id), ResourceType: resource.Type, ResourceStatus: row ? 'CREATE_COMPLETE' : 'DELETE_COMPLETE' } }
+    }
+    if (action === 'list-change-sets') return { Summaries: [] }
+    if (action === 'create-change-set') {
+      const template = JSON.parse(input.TemplateBody)
+      const response = changeResponse(side, input, row, template)
+      current.changes ??= {}
+      current.changes[response.ChangeSetId] = { template, response, role: input.RoleARN ?? row?.role, type: input.ChangeSetType }
+      if (!row) current.stacks[side] = { template, role: input.RoleARN, tags: input.Tags, status: 'REVIEW_IN_PROGRESS' }
+      if (side === 'platform' && current.fault === 'install-lost-create-ack') throw providerError('OFFLINE_CHANGE_SET_ACK_LOST')
+      return { Id: response.ChangeSetId, StackId: response.StackId }
+    }
+    if (action === 'describe-change-set') {
+      if (!change) throw providerError('ChangeSetNotFound')
+      return change.response
+    }
+    if (action === 'execute-change-set') {
+      const hasWeb = change.template.Resources.TaskDefinition
+      if (hasWeb && current.fault === 'web-rollback') {
+        row.status = 'UPDATE_ROLLBACK_COMPLETE'
+        row.updated = '2026-01-02T12:00:00.000Z'
+      } else {
+        if (hasWeb && web() && hash(web()) !== hash(hasWeb.Properties.ContainerDefinitions[0])) current.revision = (current.revision ?? 1) + 1
+        current.stacks[side] = { template: change.template, role: change.role, tags: change.response.Tags,
+          status: change.type + '_COMPLETE', updated: new Date(Date.parse(at) + all.calls.length * 1000).toISOString() }
+        if (change.type === 'CREATE' && side === 'platform') current.dbPresent = true
+      }
+      change.response.ExecutionStatus = 'EXECUTE_COMPLETE'
+      return {}
+    }
+    if (action === 'delete-stack') {
+      if (side === 'platform' && row.template.Resources.TaskDefinition?.DeletionPolicy === 'Retain') {
+        current.retainedTaskDefinition = row.template.Resources.TaskDefinition.Properties
+      }
+      current.deletedStacks ??= {}
+      current.deletedStacks[side] = row
+      delete current.stacks[side]
+      return {}
+    }
+    assert.fail(action)
+  }
+
+  async function respond(service, action, input) {
+    if (service === 'cloudformation') return cfn(action, input)
+    if (service === 'sts') return { Account: current.fault === 'identity' ? '999999999999' : account,
+      Arn: scope.principalArn, UserId: scope.principalId ?? 'AIDAEXAMPLEPLATFORM1' }
+    if (service === 'dynamodb') {
+      assert.equal(input.TableName, names.coordination)
+      if (action === 'describe-table') return { Table: { TableName: names.coordination, TableArn: readArn('dynamodb', 'table/' + names.coordination),
+        TableId: target.coordinationTableId, TableStatus: 'ACTIVE', KeySchema: [{ AttributeName: 'operationKey', KeyType: 'HASH' }] } }
+      const items = all.locks
+      const key = (input.Key ?? input.Item).operationKey.S
+      if (action === 'put-item') {
+        const previous = items[key]
+        if (previous && (previous.state?.S !== 'PENDING' || previous.approval.S !== input.Item.approval?.S)) {
+          throw providerError('ConditionalCheckFailedException')
+        }
+        items[key] = input.Item
+        return input.ReturnValues === 'ALL_OLD' && previous ? { Attributes: previous } : {}
+      }
+      if (action === 'delete-item') delete items[key]
+      if (action === 'update-item') items[key].state = { S: 'PENDING' }
+      return {}
+    }
+    if (service === 'ec2') {
+      if (action === 'describe-vpcs') return { Vpcs: [{ VpcId: network.vpcId, State: 'available', CidrBlock: network.vpcCidr }] }
+      if (action === 'describe-vpc-attribute') return { VpcId: network.vpcId,
+        [input.Attribute[0].toUpperCase() + input.Attribute.slice(1)]: { Value: true } }
+      if (action === 'describe-internet-gateways') return { InternetGateways: [{ InternetGatewayId: network.internetGatewayId,
+        Attachments: [{ VpcId: network.vpcId, State: 'available' }] }] }
+      if (action === 'describe-availability-zones') return { AvailabilityZones: network.zones.map(ZoneName =>
+        ({ ZoneName, RegionName: region, State: 'available', ZoneType: 'availability-zone' })) }
+      if (action === 'describe-subnets') {
+        const rows = subnetData().filter(row => !input.SubnetIds || input.SubnetIds.includes(row.SubnetId))
+        if (input.SubnetIds && !rows.length) throw providerError('InvalidSubnetID.NotFound')
+        return { Subnets: rows }
+      }
+      if (action === 'describe-route-tables') {
+        const rows = routeData().filter(row => !input.RouteTableIds || input.RouteTableIds.includes(row.RouteTableId))
+        if (input.RouteTableIds && !rows.length) throw providerError('InvalidRouteTableID.NotFound')
+        return { RouteTables: rows }
+      }
+      if (action === 'describe-vpc-endpoints') {
+        const rows = gateways().filter(row => !input.VpcEndpointIds || input.VpcEndpointIds.includes(row.VpcEndpointId))
+        if (input.VpcEndpointIds && !rows.length) throw providerError('InvalidVpcEndpointId.NotFound')
+        return { VpcEndpoints: rows }
+      }
+      if (action === 'describe-security-groups') {
+        const rows = Object.keys(platform()).filter(id => platform()[id].Type === 'AWS::EC2::SecurityGroup' &&
+          input.GroupIds?.includes(physical[id])).map(id => ({ GroupId: physical[id], VpcId: network.vpcId, OwnerId: account }))
+        if (!rows.length) throw providerError('InvalidGroup.NotFound')
+        return { SecurityGroups: rows }
+      }
+      if (action === 'describe-security-group-rules') {
+        const rows = Object.entries(platform()).flatMap(([id, row]) => /^AWS::EC2::SecurityGroup(?:Ingress|Egress)$/.test(row.Type) ? [{
+          SecurityGroupRuleId: bindings(id), GroupId: bindings(row.Properties.GroupId['Fn::GetAtt'][0]), IsEgress: row.Type.endsWith('Egress'),
+          IpProtocol: 'tcp', FromPort: row.Properties.FromPort, ToPort: row.Properties.ToPort,
+        }] : [])
+        const filtered = input.SecurityGroupRuleIds ? rows.filter(row => input.SecurityGroupRuleIds.includes(row.SecurityGroupRuleId)) :
+          rows.filter(row => input.Filters[0].Values.includes(row.GroupId))
+        if (input.SecurityGroupRuleIds && !filtered.length) throw providerError('InvalidSecurityGroupRuleId.NotFound')
+        return { SecurityGroupRules: filtered }
+      }
+      if (action === 'describe-network-interfaces') return { NetworkInterfaces: [] }
+    }
+    if (service === 'acm') return { Certificate: { CertificateArn: edge.certificateArn, Status: 'ISSUED', NotAfter: '2099-01-01T00:00:00Z',
+      DomainName: edge.domain, SubjectAlternativeNames: ['*.' + edge.tenantDomain] } }
+    if (service === 'route53') {
+      if (action === 'get-hosted-zone') return { HostedZone: zone }
+      if (action === 'list-resource-record-sets') return { IsTruncated: false, ResourceRecordSets: input.MaxItems === '1' ? [alias] :
+        [...(live('FirstOpenSharedWebDns') || current.fault === 'dns-collision' ? [alias] : []), ...(input.StartRecordName ? [] : all.shared.records)] }
+    }
+    if (service === 'kms') return { KeyMetadata: { Arn: rds.kmsKeyArn, KeyId: rds.kmsKeyArn.split('/').at(-1), AWSAccountId: account,
+      Enabled: true, KeyState: 'Enabled', KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: 'CUSTOMER' } }
+    if (service === 'iam') {
+      if (action === 'get-role') return { Role: { Arn: Object.values(roles).find(arn => arn.endsWith('/' + input.RoleName)), RoleId: 'AROAEXAMPLE' + input.RoleName } }
+      if (action === 'simulate-principal-policy') return { EvaluationResults: input.ActionNames.map(EvalActionName => ({
+        EvalActionName, EvalResourceName: input.ResourceArns[0], EvalDecision: current.fault === 'deny' ? 'explicitDeny' : 'allowed' })) }
+    }
+    if (service === 'ecr') {
+      if (action === 'describe-repositories') return { repositories: current.fault === 'no-repository' ? [] : [repo] }
+      if (action === 'describe-images') return { imageDetails: [{ ...repo, imageDigest: input.imageIds[0].imageDigest }] }
+    }
+    if (service === 'secretsmanager' && action === 'describe-secret') {
+      const pin = secrets.find(pin => pin.arn === input.SecretId)
+      assert.ok(pin, input.SecretId)
+      return { ARN: pin.arn, KmsKeyId: pin.kmsKeyArn, VersionIdsToStages: current.fault === 'missing-version' ? {} : { [pin.versionId]: ['AWSCURRENT'] } }
+    }
+    if (service === 'secretsmanager' && action === 'get-secret-value') {
+      const pin = secrets.find(pin => pin.arn === input.SecretId && pin.versionId === input.VersionId)
+      assert.ok(pin?.role)
+      const password = 'synthetic-fixture-only-password-' + pin.versionId
+      return { ARN: pin.arn, VersionId: pin.versionId,
+        SecretString: JSON.stringify({ [pin.jsonKey]: `postgresql://${pin.role}:${password}@${host}/techlong_control?sslmode=verify-full` }) }
+    }
+    if (service === 'rds') {
+      if (action === 'describe-db-engine-versions') return { DBEngineVersions: [{ Engine: 'postgres', EngineVersion: '16.14', Status: 'available' }] }
+      if (action === 'describe-db-instances') {
+        if (!current.dbPresent) throw providerError('DBInstanceNotFound')
+        assert.equal(input.DBInstanceIdentifier, rds.identifier)
+        return { DBInstances: [db()] }
+      }
+      if (action === 'describe-db-parameter-groups') {
+        if (!live('FirstOpenPostgresParameters')) throw providerError('DBParameterGroupNotFound')
+        return { DBParameterGroups: [{ DBParameterGroupName: physical.FirstOpenPostgresParameters, DBParameterGroupFamily: 'postgres16',
+          DBParameterGroupArn: readArn('rds', 'pg:' + physical.FirstOpenPostgresParameters) }] }
+      }
+      if (action === 'describe-db-subnet-groups') {
+        if (!live('FirstOpenPostgresSubnetGroup')) throw providerError('DBSubnetGroupNotFound')
+        return { DBSubnetGroups: [{ DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup, VpcId: network.vpcId,
+          DBSubnetGroupArn: readArn('rds', 'subgrp:' + physical.FirstOpenPostgresSubnetGroup) }] }
+      }
+      if (action === 'describe-db-snapshots') return { DBSnapshots: [] }
+      if (action === 'describe-db-instance-automated-backups') return { DBInstanceAutomatedBackups: [] }
+      if (action === 'modify-db-instance') { current.protected = false; return {} }
+      if (action === 'delete-db-instance') { current.dbPresent = false; return { DBInstance: db() } }
+    }
+    if (service === 'backup' && action === 'list-recovery-points-by-resource') return { RecoveryPoints: [] }
+    if (service === 'application-autoscaling' && action === 'describe-scalable-targets') return { ScalableTargets: [] }
+    if (service === 'elbv2') {
+      if (action === 'describe-trust-stores') return { TrustStores: [{ TrustStoreArn: edge.trustStoreArn, Status: 'ACTIVE', NumberOfCaCertificates: 1 }] }
+      if (action === 'describe-load-balancers') {
+        if (!live('FirstOpenSharedAlb')) throw providerError('LoadBalancerNotFound')
+        return { LoadBalancers: [{ LoadBalancerArn: alb, Type: 'application', Scheme: 'internet-facing', IpAddressType: 'ipv4',
+          State: { Code: 'active' }, VpcId: network.vpcId, DNSName: albDns, CanonicalHostedZoneId: alias.AliasTarget.HostedZoneId,
+          CreatedTime: at, SecurityGroups: [physical.FirstOpenSharedAlbSecurityGroup],
+          AvailabilityZones: subnetData().filter(row => row.MapPublicIpOnLaunch).map(row => ({ SubnetId: row.SubnetId })) }] }
+      }
+      if (action === 'describe-listeners') {
+        if (!live('FirstOpenSharedAlb')) throw providerError('ListenerNotFound')
+        return { Listeners: [443, 8443].filter(port => !input.ListenerArns || input.ListenerArns.includes(listener(port))).map(port =>
+          ({ ListenerArn: listener(port), LoadBalancerArn: alb, Port: port, DefaultActions: fixedResponse })) }
+      }
+      if (action === 'describe-target-groups') {
+        if (!live('FirstOpenSharedWebTargetGroup')) throw providerError('TargetGroupNotFound')
+        return { TargetGroups: [{ TargetGroupArn: tg, VpcId: network.vpcId, LoadBalancerArns: [alb] }] }
+      }
+      if (action === 'describe-target-health') return { TargetHealthDescriptions: [{ Target: { Id: taskIp, Port: 3000 }, TargetHealth: { State: 'healthy' } }] }
+      if (action === 'describe-rules') {
+        if (!live('FirstOpenSharedWebListenerRule') && input.RuleArns) throw providerError('RuleNotFound')
+        const conditions = platform().FirstOpenSharedWebListenerRule?.Properties.Conditions
+        return { Rules: conditions && input.ListenerArn !== listener(8443) ? [{ RuleArn: ruleArn, Conditions: conditions,
+          Actions: current.rule ?? [{ Type: 'forward', TargetGroupArn: tg }] }] : [] }
+      }
+      if (action === 'modify-rule') { current.rule = input.Actions; return {} }
+    }
+    if (service === 's3api') {
+      if (action === 'list-buckets') return { Buckets: live('FirstOpenSharedTenantFiles') ? [{ Name: names.mediaBucket, CreationDate: at }] : [] }
+      if (!live('FirstOpenSharedTenantFiles')) throw providerError('NoSuchBucket')
+      if (action === 'get-bucket-location') return { LocationConstraint: region === 'us-east-1' ? null : region }
+      if (action === 'get-public-access-block') return { PublicAccessBlockConfiguration: { BlockPublicAcls: true, IgnorePublicAcls: true,
+        BlockPublicPolicy: true, RestrictPublicBuckets: true } }
+      if (action === 'get-bucket-policy') throw providerError('NoSuchBucketPolicy')
+      if (action === 'get-object-lock-configuration') throw providerError('ObjectLockConfigurationNotFoundError')
+      if (action === 'list-object-versions') return { Versions: [], DeleteMarkers: [], IsTruncated: false }
+      if (action === 'list-objects-v2') return { Contents: [], IsTruncated: false }
+      if (action === 'list-multipart-uploads') return { Uploads: [], IsTruncated: false }
+    }
+    if (service === 'cloudfront') {
+      const Id = physical.FirstOpenSharedTenantMediaDistribution, origin = physical.FirstOpenSharedTenantMediaOrigin
+      const FunctionARN = `arn:aws:cloudfront::${account}:function/${names.mediaViewer}`
+      const distribution = { Id, Status: 'Deployed', DomainName: new URL(outputPairs.FirstOpenSharedTenantMediaUrl).hostname,
+        ARN: `arn:aws:cloudfront::${account}:distribution/${Id}`, DistributionConfig: { Origins: { Items: [{
+          DomainName: `${names.mediaBucket}.s3.${region}.amazonaws.com`, OriginAccessControlId: origin }] },
+        DefaultCacheBehavior: { FunctionAssociations: { Items: [{ EventType: 'viewer-request', FunctionARN }] } } } }
+      if (action === 'get-distribution') {
+        if (!live('FirstOpenSharedTenantMediaDistribution')) throw providerError('NoSuchDistribution')
+        return { Distribution: distribution }
+      }
+      if (action === 'get-origin-access-control') {
+        if (!live('FirstOpenSharedTenantMediaOrigin')) throw providerError('NoSuchOriginAccessControl')
+        return { OriginAccessControl: { Id: origin, OriginAccessControlConfig: { Name: names.mediaOrigin } } }
+      }
+      if (action === 'describe-function') {
+        if (!live('FirstOpenSharedTenantMediaViewer')) throw providerError('NoSuchFunctionExists')
+        return { FunctionSummary: { Name: names.mediaViewer, FunctionMetadata: { FunctionARN, CreatedTime: at } } }
+      }
+    }
+    if (service === 'ecs') {
+      if (action === 'describe-services') return live('Service') ? { services: [serviceRow()] } :
+        { services: [], failures: [{ reason: 'MISSING', arn: input.services[0] }] }
+      if (action === 'describe-task-definition') {
+        const props = platform().TaskDefinition?.Properties ?? current.retainedTaskDefinition
+        if (!props) throw providerError('ClientException', 'Unable to describe task definition.')
+        const container = props.ContainerDefinitions[0]
+        return { taskDefinition: { taskDefinitionArn: bindings('TaskDefinition'), family: props.Family, status: current.taskStatus ?? 'ACTIVE', networkMode: props.NetworkMode,
+          executionRoleArn: props.ExecutionRoleArn, requiresCompatibilities: props.RequiresCompatibilities, cpu: props.Cpu, memory: props.Memory,
+          containerDefinitions: [{ name: 'web', image: container.Image, command: container.Command,
+            environment: container.Environment.map(({ Name: name, Value: value }) => ({ name, value })),
+            secrets: container.Secrets.map(({ Name: name, ValueFrom: valueFrom }) => ({ name, valueFrom })) }] } }
+      }
+      if (action === 'list-tasks') return { taskArns: live('Service') && input.cluster === cluster(names.cluster) && current.scaled !== 0 ? [task] : [] }
+      if (action === 'describe-tasks') return !live('Service') ? { tasks: [], failures: [{ arn: task, reason: 'MISSING' }] } :
+        { tasks: [{ taskArn: task, lastStatus: current.scaled === 0 ? 'STOPPED' : 'RUNNING',
+          clusterArn: cluster(names.cluster), group: 'service:' + names.service, taskDefinitionArn: bindings('TaskDefinition'),
+          containers: [{ lastStatus: 'RUNNING', imageDigest: web().Image.split('@')[1] }],
+          attachments: [{ details: [{ name: 'privateIPv4Address', value: taskIp }] }] }] }
+      if (action === 'list-services') return { serviceArns: live('Service') && input.cluster === cluster(names.cluster) ? [svc] : [] }
+      if (action === 'list-task-definitions') return { taskDefinitionArns: input.status === (current.taskStatus ?? 'ACTIVE') &&
+        (web() || current.retainedTaskDefinition) ? [bindings('TaskDefinition')] : [] }
+      if (action === 'deregister-task-definition') { current.taskStatus = 'INACTIVE'; return {} }
+      if (action === 'delete-task-definitions') { delete current.retainedTaskDefinition; return { failures: [] } }
+      if (action === 'describe-clusters') {
+        const id = input.clusters[0]
+        const found = Boolean(id === cluster(names.cluster) ? current.stacks.platform : current.stacks.cell)
+        return found ? { clusters: [{ clusterArn: id, status: 'ACTIVE', runningTasksCount: id === cluster(names.cluster) && live('Service') && current.scaled !== 0 ? 1 : 0,
+          pendingTasksCount: 0, activeServicesCount: id === cluster(names.cluster) && live('Service') ? 1 : 0, registeredContainerInstancesCount: 0 }] } :
+          { clusters: [], failures: [{ reason: 'MISSING', arn: id }] }
+      }
+      if (action === 'update-service') { current.scaled = input.desiredCount; return { service: serviceRow() } }
+    }
+    assert.fail(`unexpected provider request ${service}/${action} ${JSON.stringify(input)}`)
+  }
+
+  const save = () => writeFile(filename, JSON.stringify(all), 'utf8')
+  let pending = Promise.resolve()
+  function request(service, action, input = {}, requestRegion = region) {
+    const result = pending.then(async () => {
+      assert.ok(requestRegion === region || requestRegion === 'us-east-1' && ['cloudfront', 'route53', 's3api'].includes(service))
+      all.calls.push({ entry: operation, environment: scope.environment, operation: service + ':' + action, input })
+      try { return await respond(service, action, input) } catch (error) {
+        if (error.code === 'ERR_ASSERTION') all.unexpected.push(error.message)
+        throw error
+      } finally { await save() }
+    })
+    pending = result.catch(() => {})
+    return result
+  }
+  const fetch = async (url, options) => {
+    const env = Object.fromEntries(web().Environment.map(({ Name, Value }) => [Name, Value]))
+    const policy = ingressPolicy(env, { host: '0.0.0.0', port: 3000 })
+    const headers = { host: url.host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443' }
+    const status = checkIngress({ headers, rawHeaders: Object.entries(headers).flat(), method: options.method, url: url.pathname }, policy)
+    assert.equal(status, 0)
+    assert.equal(options.redirect, 'manual')
+    all.webReads.push({ environment: scope.environment, origin: url.origin, path: url.pathname, image: web().Image })
+    await save()
+    if (url.pathname === '/login') return new Response('登录')
+    const json = value => Response.json(value, { headers: { 'cache-control': 'no-store' } })
+    if (url.pathname === '/api/health') return json({ data: { service: 'saas-platform', status: 'ok' } })
+    assert.equal(options.headers.cookie, sessionCookie)
+    const record = current.controlSim?.record ?? config.controlReceipt.record
+    assert.equal(url.pathname, `/api/workspaces/${record.workspaceId}/purchase-orders/${record.orderId}`)
+    if (current.controlSim) {
+      const session = current.controlSim.session
+      if (!session || session.expiresAt <= now() || session.tokenHash !== sha256(sessionCookie.slice('saas_session='.length))) {
+        return Response.json({ success: false }, { status: 401, headers: { 'cache-control': 'no-store' } })
+      }
+    }
+    return json({ success: true, error: null, data: { ...record, id: record.orderId, status: record.orderStatus } })
+  }
+  const readDatabase = async (binding, dbRegion) => {
+    assert.deepEqual([binding.host, binding.resourceId, dbRegion], [host, dbi, region])
+    all.databaseReads++
+    await save()
+    return { children: 0, ambiguous: 0, running: 0, payments: 0, active: 0, connected: 0,
+      databaseNames: ['postgres', 'rdsadmin', 'techlong_control', ...current.databases] }
+  }
+  let readers = Promise.resolve()
+  async function connectControl(binding) {
+    assert.deepEqual([binding.host, binding.database], [host, 'techlong_control'])
+    let tx, readOnly, explicitPath
+    const role = binding.role
+    all.databaseReads++
+    return {
+      async query(sql, args) {
+        if (sql.startsWith('BEGIN')) {
+          readOnly = sql.endsWith('READ ONLY')
+          tx = structuredClone(current.controlSim ?? { writes: 0, roles: [] })
+          return {}
+        }
+        if (sql.startsWith('SET LOCAL search_path = ')) {
+          explicitPath = sql.split(';')[0].slice('SET LOCAL search_path = '.length).split(', ')
+          return {}
+        }
+        if (sql === 'ROLLBACK' || sql.startsWith('SET LOCAL')) return {}
+        if (sql.startsWith('SELECT pg_catalog.current_schema() AS schema')) {
+          assert.deepEqual(explicitPath, ['public', 'pg_temp'])
+          return { rows: [{ schema: explicitPath[0], first: explicitPath.includes('pg_catalog') ? explicitPath[0] : 'pg_catalog' }] }
+        }
+        if (sql.startsWith('SELECT current_database() AS db')) return { rows: [{ db: 'techlong_control', login: role, role, version: '160014',
+          port: 5432, tls: true, recovery: false, read_only: readOnly ? 'on' : 'off', db_oid: '16414' }] }
+        if (sql.startsWith('SELECT to_regclass')) return { rows: [{ has_ledger: Boolean(tx.ledger), schemas: '0',
+          public_objects: tx.ledger ? '42' : current.fault === 'nonempty' ? '1' : '0' }] }
+        if (sql.startsWith('SELECT rolname')) return { rows: tx.roles }
+        if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] }
+        if (sql.startsWith('SELECT filename, checksum')) return { rows: tx.ledger }
+        if (sql.startsWith('SELECT attname AS name')) return { rows: args[0].map(name => ({ name, optional: true,
+          type: /_pid$|_code$/.test(name) ? 'integer' : /_at$/.test(name) ? 'bigint' : 'text' })) }
+        if (sql.startsWith('SELECT t.relname AS relation')) return { rows: args[0].map(name => ({ name, validated: true,
+          relation: name.startsWith('first_open_execution_events') ? 'first_open_execution_events' : 'first_open_executions',
+          type: name.endsWith('_key') ? 'u' : 'c', definition: name.endsWith('_key') ? 'UNIQUE (dispatch_task_arn)' :
+            'web_child dispatch_task_definition_arn CHILD_PROCESS_CREATION_FAILED' })) }
+        if (sql.startsWith('SELECT o.workspace_id')) {
+          assert.ok(role === 'techlong_platform_web_acceptance_v1' || role === 'techlongadmin')
+          assert.deepEqual(args, [tx.record.workspaceId, tx.record.orderId])
+          return { rows: [tx.record] }
+        }
+        if (sql.startsWith('SELECT c.relname AS name, n.nspname AS schema')) {
+          assert.deepEqual(explicitPath, ['pg_catalog', 'public'])
+          if (readOnly) all.controlIndependentSchemas = (all.controlIndependentSchemas ?? 0) + 1
+          return { rows: tx.tables.filter(row => args[0].includes(row.name)) }
+        }
+        if (sql.startsWith('SELECT id, key, kind, expected_account_id AS account')) {
+          if (readOnly) all.controlIndependentEnvironmentReads = (all.controlIndependentEnvironmentReads ?? 0) + 1
+          return { rows: tx.environments.filter(row => row.status === 'active' || args[0].includes(row.id)) }
+        }
+        if (sql.startsWith('SELECT s.expires_at::text')) {
+          const [user, workspaceId, orderId, tokenHash, id, email] = args
+          assert.deepEqual([user, workspaceId, orderId, email], [tx.user.id, tx.record.workspaceId, tx.record.orderId, tx.user.email])
+          const session = tx.session
+          if (session) assert.deepEqual([session.id, session.user], [id, user])
+          return { rows: [{ expiresAt: session ? String(session.expiresAt) : null,
+            issuedAt: session ? String(session.issuedAt) : null, tokenMatches: session?.tokenHash === tokenHash }] }
+        }
+        assert.equal(readOnly, false, 'unexpected SQL in READ ONLY')
+        if (sql === 'COMMIT') {
+          tx.writes++
+          current.controlSim = tx
+          readers = readers.then(save)
+          await readers
+          return { command: 'COMMIT' }
+        }
+        if (/^CREATE TABLE users\s*\(/m.test(sql)) {
+          tx.tables = modelControlBaselineTables(sql, explicitPath)
+          const seed = sql.match(/^INSERT INTO deployment_environments \([\s\S]*?\) VALUES \(([\s\S]*?)^\);/m)
+          assert.ok(seed, 'the original baseline includes the historical environment row')
+          const [id, key, , kind, , account, region, cellKey, tenantDomain, , status] =
+            [...seed[1].matchAll(/'([^']*)'/g)].map(match => match[1])
+          tx.environments = [{ id, key, kind, account, region, cellKey, tenantDomain, status, applyEnabled: 0, platformDomain: null }]
+        }
+        if (sql.startsWith("UPDATE public.deployment_environments SET status = 'inactive'")) {
+          const row = tx.environments.find(row => row.id === args[0])
+          if (!row) return { rowCount: 0 }
+          row.status = 'inactive'
+          return { rowCount: 1 }
+        }
+        if (sql.startsWith('UPDATE public.deployment_environments\n      SET policy')) {
+          const row = tx.environments.find(row => row.id === args[0])
+          if (!row) return { rowCount: 0 }
+          row.platformDomain = args[1]
+          return { rowCount: 1 }
+        }
+        if (sql.startsWith('INSERT INTO public.deployment_environments')) {
+          const [id, key, account, region, cellKey, tenantDomain, platformDomain, , seedId] = args
+          assert.ok(tx.environments.some(row => row.id === seedId && row.status === 'inactive'))
+          assert.ok(!tx.environments.some(row => row.key === key || row.id === id))
+          tx.environments.push({ id, key, kind: 'aws_production', account, region, cellKey, tenantDomain, platformDomain,
+            status: 'active', applyEnabled: 0 })
+          return { rowCount: 1 }
+        }
+        if (sql.startsWith('INSERT INTO public.schema_migrations SELECT')) tx.ledger = args[0].map((filename, index) =>
+          ({ filename, checksum: args[1][index] }))
+        if (sql.startsWith('CREATE ROLE "techlong_saas_control_migrator"')) tx.roles = [
+          { name: 'techlong_saas_control_migrator', login: false, oid: '17734' },
+          { name: 'techlong_platform_web_acceptance_v1', login: true, oid: '17808' },
+          { name: 'techlong_sandbox_first_purchase_webhook', login: true, oid: '17809' },
+        ]
+        if (sql.startsWith('ALTER ROLE') && sql.includes('PASSWORD')) {
+          assert.match(sql, /SCRAM-SHA-256\$4096:/)
+          assert.doesNotMatch(sql, /synthetic-fixture-only-password/)
+        }
+        if (sql.startsWith('INSERT INTO public.users')) tx.user = { id: args[0], email: args[1] }
+        if (sql.startsWith('INSERT INTO public.subscription_purchase_orders')) {
+          tx.orderWrites = (tx.orderWrites ?? 0) + 1
+          tx.record = { workspaceId: args[1], orderId: args[0], orderStatus: 'draft', paymentRecordId: args[5],
+            paymentStatus: 'pending', amount: args[6], currency: args[7] }
+        }
+        if (sql.startsWith('INSERT INTO public.auth_sessions')) {
+          const [id, user, tokenHash, expiresAt, issuedAt, previousExpiry] = args
+          assert.equal(expiresAt - issuedAt, 4 * 60 * 60_000)
+          assert.match(tokenHash, /^[a-f0-9]{64}$/)
+          assert.equal(tokenHash, sha256(acceptanceToken))
+          assert.ok(!tx.session || (tx.session.expiresAt === previousExpiry && tx.session.tokenHash !== tokenHash))
+          tx.session = { id, user, tokenHash, expiresAt, issuedAt }
+          return { rows: [{ id }] }
+        }
+        return {}
+      },
+      async end() { readers = readers.then(save); await readers },
+    }
+  }
+  return { request, fetch, readDatabase, connectControl, now, acceptanceToken, sessionCookie,
+    sleep: async () => { throw Error('UNEXPECTED_OFFLINE_POLL') } }
+}
+export function modelControlBaselineTables(sql, explicitSearchPath) {
+  // The default creation namespace is PostgreSQL's first explicit search-path entry.
+  const [schema] = explicitSearchPath
+  if (schema === 'pg_catalog') throw new Error('OFFLINE_CONTROL_SYSTEM_CATALOG_CREATE_REJECTED')
+  return [...sql.matchAll(/^CREATE TABLE ([a-z][a-z0-9_]*)\s*\(/gm)].map(match => ({ name: match[1], schema }))
+}

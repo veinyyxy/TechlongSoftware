@@ -10,6 +10,10 @@ import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, sharedRdsTenantNamesFromMarker } fro
 import { bindFirstOpenRdsCell, sharedCellOutputParameters } from "../ops/platform-hosting-v1/first-open-rds-cell.ts";
 import { FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT } from "../ops/platform-hosting-v1/first-open-https-scope.ts";
 import { sha256Hex } from "../lib/deployments/execution/hash.ts";
+import { FIRST_OPEN_SHARED_TENANT_BUCKET, FIRST_OPEN_SHARED_TENANT_BUCKET_OUTPUT, FIRST_OPEN_SHARED_TENANT_MEDIA_URL_OUTPUT,
+  sharedTenantObjectPrefix } from "../lib/deployments/execution/first-open-shared-media.mjs";
+import { SHARED_TENANT_MEDIA_POLICY_NAME, sharedTenantMediaTaskPolicy, sharedTenantMediaTaskRoleArn, sharedTenantMediaTaskTrustPolicy,
+  verifySharedTenantMediaRoleObservation } from "../lib/deployments/execution/first-open-shared-media-access.ts";
 import { createFirstOpenInspectorSdk, readFirstOpenPrivateTechnical } from "../ops/platform-hosting-v1/first-open-inspector-sdk.ts";
 import { createFirstOpenRdsInspector } from "../ops/platform-hosting-v1/first-open-rds-inspector.ts";
 import { createTenantPostgresAdapter } from "../ops/platform-hosting-v1/first-open-tenant-postgres.mjs";
@@ -24,7 +28,7 @@ const publicAliasZone = "ZPUBLIC001";
 const route53Endpoint = "https://vpce-0123456789abcdeff-abc.route53.us-east-1.vpce.amazonaws.com";
 const databaseName = "tenant_fixturedoc_db";
 const scope = { productId: "product_fixture", environmentId: "env_fixture" };
-const approval = { instanceId: "app_fixturedoc", workspaceId: "workspace_a", hostname: "fixture.sandbox.techlong.cloud",
+const approval = { instanceId: "app_" + "a".repeat(32), workspaceId: "workspace_a", hostname: "fixture.sandbox.techlong.cloud",
   baselineDigest, databaseSchemaVersion: "app-v1", dnsTarget: publicDns, writeBefore: now + 15_000 };
 const stackName = awsSandboxTenantStackName(approval.instanceId);
 const stack = name => `arn:aws:cloudformation:${region}:${account}:stack/${name}/12345678-1234-1234-1234-123456789abc`;
@@ -359,7 +363,7 @@ function sharedFixture(mutate = () => {}) {
     FirstOpenSharedWebTargetGroupArn: shared.webTargetGroupArn, FirstOpenPostgresInstanceIdentifier: sharedTenant.dbInstanceIdentifier,
     FirstOpenPostgresHost: sharedHost, FirstOpenPostgresResourceId: sharedTenant.dbiResourceId, FirstOpenPostgresPort: "5432",
     FirstOpenPostgresControlDatabase: "techlong_control", FirstOpenPostgresTenantDatabase: sharedTenant.database };
-  const material = { stackName, sampling: { ...sampling, cellOutputParameters: sharedCellOutputParameters,
+  const material = { stackName, sampling: { ...sampling, persistence: { ...sampling.persistence }, cellOutputParameters: sharedCellOutputParameters,
     database: { ...sampling.database, identifier: sharedTenant.dbInstanceIdentifier } }, publicSubnetIds: [...privateSubnetIds],
     ingress: shared, trustStoreArn, tenant: sharedTenant, route53Endpoint: FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT };
   const physicalResources = [
@@ -400,6 +404,7 @@ function sharedFixture(mutate = () => {}) {
   const calls = [];
   const occupied = [];
   let installed = true;
+  const mediaRequests = [];
   mutate({ readOnly, cellOutputs, platformOutputs, material, shared, tenantParameters, occupied });
   const cloudRead = async (service, operation, input) => {
     const key = service + ":" + operation;
@@ -421,6 +426,7 @@ function sharedFixture(mutate = () => {}) {
       return { Rules: report };
     }
     if (key === "secretsmanager:describe-secret") return { ARN: input.SecretId, VersionIdsToStages: { [versionId]: ["AWSCURRENT"] } };
+    if (key === "s3api:list-objects-v2") mediaRequests.push(input);
     assert(Object.hasOwn(readOnly, key), key);
     return readOnly[key];
   };
@@ -443,7 +449,7 @@ function sharedFixture(mutate = () => {}) {
       return { name: sharedTenant.database, roleName: sharedTenant.applicationRole, ownershipMarker: ownerMarker, baselineDigest };
     },
   });
-  return { calls, capture: () => reader.capture({ stackId, hostname: approval.hostname, databaseName: names.database, signal: new AbortController().signal }),
+  return { calls, mediaRequests, capture: () => reader.capture({ stackId, hostname: approval.hostname, databaseName: names.database, signal: new AbortController().signal }),
     async preflight() {
       installed = false;
       const pin = { templateSha256: await sha256Hex({}), parametersSha256: await sha256Hex(binding.tenantStackParameters),
@@ -466,6 +472,50 @@ test("shared Inspector verifies exact platform and Cell outputs, one target grou
   assert.equal(result.facts.privateTargets, undefined);
   assert.deepEqual(f.calls.slice(-3), ["readOnlySql", "/health", "/ready"]);
   assert.equal(f.calls.filter(value => value === "elbv2:describe-target-health").length, 1);
+});
+
+test("shared-bucket Inspector pins the task role and tenant prefix and requests no object keys", async () => {
+  const instance = approval.instanceId;
+  const prefix = sharedTenantObjectPrefix(instance);
+  const roleArn = sharedTenantMediaTaskRoleArn(instance);
+  const policy = sharedTenantMediaTaskPolicy(instance);
+  const proof = await verifySharedTenantMediaRoleObservation(instance, {
+    roleArn, roleId: "AROA" + "A".repeat(17), trustPolicy: sharedTenantMediaTaskTrustPolicy(),
+    inlinePolicy: policy, inlinePolicyNames: [SHARED_TENANT_MEDIA_POLICY_NAME], attachedPolicyArns: [],
+  });
+  const publicBaseUrl = "https://tenantmedia.cloudfront.net";
+  const configure = edit => sharedFixture(({ material, platformOutputs, readOnly }) => {
+    Object.assign(material.sampling.persistence, { bucket: FIRST_OPEN_SHARED_TENANT_BUCKET,
+      providerVariable: "IMAGE_STORAGE_PROVIDER", bucketVariable: "IMAGE_S3_BUCKET",
+      keyPrefix: prefix, mediaAccess: proof });
+    material.mediaPublicBaseUrl = publicBaseUrl;
+    platformOutputs[FIRST_OPEN_SHARED_TENANT_BUCKET_OUTPUT] = FIRST_OPEN_SHARED_TENANT_BUCKET;
+    platformOutputs[FIRST_OPEN_SHARED_TENANT_MEDIA_URL_OUTPUT] = publicBaseUrl;
+    const task = readOnly["ecs:describe-task-definition"].taskDefinition;
+    task.taskRoleArn = roleArn;
+    task.containerDefinitions[0].environment.push(
+      { name: "IMAGE_STORAGE_PROVIDER", value: "s3" },
+      { name: "IMAGE_S3_BUCKET", value: FIRST_OPEN_SHARED_TENANT_BUCKET },
+      { name: "IMAGE_S3_KEY_PREFIX", value: prefix },
+      { name: "IMAGE_PUBLIC_BASE_URL", value: publicBaseUrl },
+    );
+    readOnly["s3api:list-objects-v2"] = { Name: FIRST_OPEN_SHARED_TENANT_BUCKET, Prefix: prefix, KeyCount: 0 };
+    edit?.(task, material.sampling.persistence, platformOutputs);
+  });
+  const correct = configure();
+  const result = await correct.capture();
+  assert.equal(result.facts.persistentUploadsReady, true);
+  assert.equal(correct.calls.includes("s3api:head-bucket"), false);
+  assert.deepEqual(correct.mediaRequests, [{ Bucket: FIRST_OPEN_SHARED_TENANT_BUCKET, Prefix: prefix, MaxKeys: 0, ExpectedBucketOwner: account }]);
+  const differentRole = configure(task => { task.taskRoleArn = sharedTenantMediaTaskRoleArn("app_" + "b".repeat(32)); });
+  await assert.rejects(() => differentRole.capture(), /ECS_FIRST_OPEN_INSPECTOR_EXECUTION_SCOPE/);
+  assert.deepEqual(differentRole.mediaRequests, []);
+  const differentPrefix = configure((_task, persisted) => { persisted.keyPrefix = sharedTenantObjectPrefix("app_" + "b".repeat(32)); });
+  await assert.rejects(() => differentPrefix.capture(), /FIRST_OPEN_MEDIA_ROLE_EVIDENCE/);
+  assert.deepEqual(differentPrefix.calls, []);
+  const differentDistribution = configure((_task, _persisted, outputs) => { outputs[FIRST_OPEN_SHARED_TENANT_MEDIA_URL_OUTPUT] = "https://other.cloudfront.net"; });
+  await assert.rejects(() => differentDistribution.capture(), /ECS_FIRST_OPEN_SHARED_STACK_OUTPUT_UNVERIFIED/);
+  assert.deepEqual(differentDistribution.mediaRequests, []);
 });
 
 test("shared Inspector rejects public-route, target-group, same-instance wrong database and wrong stack output before SQL or buyer read", async () => {

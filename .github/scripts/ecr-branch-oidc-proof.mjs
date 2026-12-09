@@ -2,24 +2,22 @@ import { createPublicKey, verify } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { configuredBranchEcrTarget, ecrBranchSource } from '../../ops/releases/branch-ecr-target.mjs';
 
 const issuer = 'https://token.actions.githubusercontent.com';
 const jwksUri = `${issuer}/.well-known/jwks`;
 const audience = 'sts.amazonaws.com';
 const owner = 'veinyyxy';
 const ownerId = '14145707';
-const environment = 'techlong-sandbox-ecr-publish';
 const ref = 'refs/heads/main';
 const targets = {
   platform: {
-    repository: 'veinyyxy/TechlongSoftware', id: '1323312747', before: '813bde87fb1c3f9887bd83cce19339d77ed0fb2c',
+    before: '813bde87fb1c3f9887bd83cce19339d77ed0fb2c',
     file: 'platform-ecr-release.yml', workflow: 'Platform branch release to ECR',
-    subject: 'repo:veinyyxy@14145707/TechlongSoftware@1323312747:environment:techlong-sandbox-ecr-publish',
   },
   tenant: {
-    repository: 'veinyyxy/SpeedFeast_Backend_main', id: '1064124445', before: 'a062a4d552ea76b8b24b09ab948954f69a4f8ef2',
+    before: 'a062a4d552ea76b8b24b09ab948954f69a4f8ef2',
     file: 'backend-ecr-release.yml', workflow: 'Release tenant image to ECR',
-    subject: 'repo:veinyyxy/SpeedFeast_Backend_main:environment:techlong-sandbox-ecr-publish',
   },
 };
 
@@ -30,7 +28,11 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function selectSource(role, env, event) {
   requireProof(Object.hasOwn(targets, role), 'TARGET');
-  const target = targets[role];
+  let publication;
+  try { publication = configuredBranchEcrTarget(env); } catch { requireProof(false, 'RELEASE_TARGET'); }
+  const source = ecrBranchSource(role);
+  const { environment } = publication;
+  const target = { ...source, ...targets[role], subject: `${source.subject}:environment:${environment}` };
   const workflowRef = `${target.repository}/.github/workflows/${target.file}@${ref}`;
   requireProof(env.GITHUB_EVENT_NAME === 'push' && env.GITHUB_REF === ref && env.GITHUB_REF_TYPE === 'branch' &&
     event?.ref === ref && event.before === target.before && event.deleted === false && event.created === false &&
@@ -44,7 +46,7 @@ function selectSource(role, env, event) {
     runId.test(env.GITHUB_RUN_ID) && env.GITHUB_RUN_ATTEMPT === '1', 'RUN');
   requireProof(env.GITHUB_WORKFLOW === target.workflow && env.GITHUB_WORKFLOW_REF === workflowRef &&
     env.GITHUB_WORKFLOW_SHA === env.GITHUB_SHA, 'WORKFLOW');
-  return { target, sha: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, workflowRef };
+  return { target, environment, sha: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, workflowRef };
 }
 
 function selectTokenEndpoint(env) {
@@ -117,7 +119,7 @@ function parseJwt(value) {
   return { header, claims, signature: decodePart(encodedSignature), signingInput: Buffer.from(`${encodedHeader}.${encodedClaims}`, 'ascii') };
 }
 
-function verifyClaims(claims, { target, sha, run, workflowRef }, currentTime) {
+function verifyClaims(claims, { target, environment, sha, run, workflowRef }, currentTime) {
   const expected = {
     iss: issuer, aud: audience, sub: target.subject, repository: target.repository, repository_id: target.id,
     repository_owner: owner, repository_owner_id: ownerId, ref, ref_type: 'branch', environment,
@@ -158,7 +160,7 @@ export async function collectEcrOidcProof(role, env, event, { fetchImpl = global
   const jwks = await fetchJson(fetchImpl, jwksUri, {}, 256 * 1024, 'JWKS');
   verifySignature(jwt, jwks);
   verifyClaims(jwt.claims, source, now());
-  const { target, sha, run, workflowRef } = source;
+  const { target, environment, sha, run, workflowRef } = source;
   return {
     schema: 'techlong/t42-branch-ecr-oidc-proof/v1', role, signatureVerified: true, issuer, audience,
     subject: target.subject, repository: target.repository, repositoryId: target.id, repositoryOwnerId: ownerId,

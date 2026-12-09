@@ -1,4 +1,5 @@
 import {P,B,must,safeCode,assertInventory} from './contract.mjs';
+import {isEntryPoint, printCli} from './permanent-cli.mjs';
 export async function deployHosting({manifest:m,sha,io,now=Date.now}){
   const started=now(),guard=async()=>{must(now()<Date.parse(m.expiresAt)&&now()-started<20*60000,'WRITE_WINDOW');await io.cloud.source();};
   const pre=await io.cloud.inventory();assertInventory(pre,m.inventory);await guard();
@@ -24,4 +25,11 @@ export async function deployHosting({manifest:m,sha,io,now=Date.now}){
     stackId:stackId??null,roleId:B.roleId,hostingExpiresAt:hostingExpiresAt??null,url:'https://'+P.domain,errors,awsCalls:{...io.cloud.counts},
     directSecretValueReads:0,directSqlConnections:0,directHttpRequests:0,applicationAcceptancePassed:false,automaticCleanup:false,retryAllowed:false};
   await io.record('result',result);return result;
+}
+
+if (isEntryPoint(import.meta.url)) {
+  await printCli(async () => {
+    const { permanentDeployMain } = await import('./permanent-deploy.mjs');
+    return permanentDeployMain();
+  });
 }

@@ -79,9 +79,9 @@ function fixture(now = Date.now()) {
 }
 
 async function cliFixture(t, input = fixture()) {
-  const cwd = await mkdtemp(join(tmpdir(), "techlong-foundation-config-"));
+  const cwd = await mkdtemp(join(tmpdir(), "techlong foundation config "));
   const files = { "target.json": JSON.stringify(input.target), "observations.json": JSON.stringify(input.observations),
-    "handoff.json": JSON.stringify(input.handoff), "platform.json": input.basis.platform, "cell.json": input.basis.cell };
+    "handoff.json": JSON.stringify(input.handoff), "platform-original.json": input.basis.platform, "cell-original.json": input.basis.cell };
   const output = join(cwd, "deploy.json");
   t.after(async () => {
     await Promise.all([...Object.keys(files).map(name => join(cwd, name)), output].map(file => rm(file, { force: true })));
@@ -90,8 +90,8 @@ async function cliFixture(t, input = fixture()) {
   await Promise.all(Object.entries(files).map(([name, body]) => writeFile(join(cwd, name), body)));
   const run = (...args) => exec(process.execPath, [script, ...args], { cwd });
   const build = () => run("--target", "target.json", "--observations", "observations.json", "--handoff", "handoff.json",
-    "--platform-original", "platform.json", "--cell-original", "cell.json", "--out", "deploy.json");
-  return { run, build, output, input };
+    "--platform-original", "platform-original.json", "--cell-original", "cell-original.json", "--out", "deploy.json");
+  return { run, build, directory: cwd, output, input };
 }
 
 test("the offline CLI lists exact reads from its supplied target", async t => {
@@ -129,6 +129,21 @@ test("the CLI writes a deployment config from only the five supplied files and p
   assert.deepEqual(config.provenance.originalSha256, input.target.basisSha256);
   await assert.rejects(build(), error => JSON.parse(error.stderr).code === "OUTPUT_EXISTS");
   assert.equal(await readFile(output, "utf8"), bytes);
+});
+
+test("one directory argument works for read scope and build, including spaces in its path", async t => {
+  const { run, directory, output, input } = await cliFixture(t);
+  const scoped = JSON.parse((await run(directory, "--read-scope")).stdout);
+  const explicit = JSON.parse((await run("--target", "target.json", "--read-scope")).stdout);
+  assert.deepEqual(scoped, explicit);
+  await assert.rejects(access(output), { code: "ENOENT" });
+  await assert.rejects(run(directory, "--out", output), error => JSON.parse(error.stderr).code === "PERMANENT_FOUNDATION_ARGUMENTS");
+  const receipt = JSON.parse((await run(directory)).stdout);
+  const generated = JSON.parse(await readFile(output, "utf8"));
+  assert.deepEqual(generated, buildPermanentFoundationConfig(input));
+  assert.equal(receipt.output, output);
+  assert.equal(receipt.awsRequests, 0);
+  await assert.rejects(run(directory), error => JSON.parse(error.stderr).code === "OUTPUT_EXISTS");
 });
 
 test("a refused CLI build leaves no configuration file", async t => {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   FIRST_OPEN_BASELINE_BUCKET, FIRST_OPEN_BASELINE_OBJECTS, validFirstOpenVersionId,
 } from "../../lib/deployments/execution/first-onboarding-baseline-versions.ts";
@@ -6,6 +7,9 @@ import { awsSandboxTenantStackName } from "../../lib/deployments/cloudformation/
 import {
   FIRST_OPEN_SHARED_RDS_INSTANCE_ID, isFirstOpenSharedRdsEndpoint, sharedRdsTenantNames,
 } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
+import { canonicalJson } from "../../lib/deployments/execution/hash.ts";
+import { checkedSharedTenantMediaInputs, sharedTenantMediaTaskPolicy, sharedTenantMediaTaskTrustPolicy,
+  SHARED_TENANT_MEDIA_POLICY_NAME } from "../../lib/deployments/execution/first-open-shared-media-access.ts";
 import {
   FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, FIRST_OPEN_WEB_CHILD_ROLE as webRoleArn,
 } from "../platform-hosting-v1/first-open-task-identity.ts";
@@ -98,8 +102,13 @@ function approvedScope(pin, window, shared) {
   if (!checkedStack("cell-sandbox-1", cellStackId) || !checkedStack("platform-hosting-v1", platformStackId)) {
     throw Error("WEB_INSTALL_IAM_STACK_SCOPE");
   }
+  const media = checkedSharedTenantMediaInputs(persistence, instanceId);
+  const mediaPolicy = media ? sharedTenantMediaTaskPolicy(instanceId) : undefined;
+  if (media && (!shared || createHash("sha256").update(canonicalJson(mediaPolicy)).digest("hex") !== media.access.policyDocumentSha256)) {
+    throw Error("FIRST_OPEN_MEDIA_POLICY_SCOPE");
+  }
   return { tenantStack: arn("cloudformation") + `stack/${tenantStackName}/*`, cellStackId, platformStackId,
-    clusterArn, clusterName, hostedZoneId, bucket: persistence.bucket, deploymentId, instanceId, target, databaseIdentifier };
+    clusterArn, clusterName, hostedZoneId, bucket: persistence.bucket, deploymentId, instanceId, target, databaseIdentifier, media, mediaPolicy };
 }
 
 /** Desired permissions, never an attachment or an assertion of effective AWS permissions. */
@@ -110,7 +119,7 @@ export function renderFirstOpenWebIamCandidate({ resourceBinding: pin, webExecut
   if (!pin && !window) return { installationAuthorized: false, webExecution, sharedWebTask: null, tenantExecution: null };
   const scope = approvedScope(pin, window, topology === sharedTopology);
   const { tenantStack, cellStackId, platformStackId, clusterArn, clusterName, hostedZoneId, bucket, deploymentId, instanceId, target,
-    databaseIdentifier } = scope;
+    databaseIdentifier, media, mediaPolicy } = scope;
   const fenced = (string = {}, extra = {}) => ({ StringEquals: { ...regional, ...string }, ...extra });
   const resourceTags = { "aws:ResourceTag/AppInstanceId": instanceId, "aws:ResourceTag/DeploymentId": deploymentId,
     "aws:ResourceTag/ResourceGeneration": "1" };
@@ -169,11 +178,19 @@ export function renderFirstOpenWebIamCandidate({ resourceBinding: pin, webExecut
       "elasticloadbalancing:DescribeRules"], "*", fenced()),
     statement("ReadFixedTenantDatabase", "rds:DescribeDBInstances", arn("rds") + "db:" + databaseIdentifier, fenced()),
     statement("ReadFixedDnsZone", "route53:ListResourceRecordSets", `arn:aws:route53:::hostedzone/${hostedZoneId}`),
-    statement("HeadFixedMediaBucket", "s3:ListBucket", `arn:aws:s3:::${bucket}`, fenced({ "s3:ResourceAccount": account })),
+    media ? statement("ListReviewedMediaPrefix", "s3:ListBucket", `arn:aws:s3:::${bucket}`,
+      fenced({ "s3:ResourceAccount": account, "s3:prefix": media.keyPrefix })) :
+      statement("HeadFixedMediaBucket", "s3:ListBucket", `arn:aws:s3:::${bucket}`, fenced({ "s3:ResourceAccount": account })),
   ];
   if (JSON.stringify(document(runtime)).length > 10_240) throw Error("WEB_INSTALL_INLINE_POLICY_SIZE");
   return {
     installationAuthorized: false, webExecution,
+    ...(media && { tenantApplication: { roleArn: media.access.roleArn, policyName: SHARED_TENANT_MEDIA_POLICY_NAME,
+      policyDocument: mediaPolicy, trustDocument: sharedTenantMediaTaskTrustPolicy() },
+      tenantCloudFormation: { roleArn: cfRole, policySupplement: document([
+        statement("PassOnlyReviewedTenantMediaRole", "iam:PassRole", media.access.roleArn,
+          { StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" } }),
+      ]) } }),
     sharedWebTask: {
       roleArn: webRoleArn, policyDocument: document(runtime),
       trustDocument: document([{

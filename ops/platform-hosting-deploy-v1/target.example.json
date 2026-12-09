@@ -1,0 +1,53 @@
+{
+  "schema": "techlong/platform-deployment-target/v1",
+  "mode": "install",
+  "environment": "example-staging",
+  "prefix": "example-staging",
+  "account": "123456789012",
+  "region": "eu-west-1",
+  "principalArn": "arn:aws:iam::123456789012:role/ExampleDeploy",
+  "coordinationTableId": "00000000-0000-4000-8000-000000000001",
+  "repository": "example-staging/web",
+  "publication": {
+    "environment": "example-staging-ecr-publish",
+    "roleArn": "arn:aws:iam::123456789012:role/ExampleStagingEcrPublisher"
+  },
+  "roles": {
+    "platform": "arn:aws:iam::123456789012:role/ExamplePlatformCloudFormation",
+    "cell": "arn:aws:iam::123456789012:role/ExampleCellCloudFormation",
+    "webExecution": "arn:aws:iam::123456789012:role/ExampleWebTaskExecution"
+  },
+  "network": {
+    "vpcId": "vpc-12345678",
+    "vpcCidr": "10.12.0.0/16",
+    "internetGatewayId": "igw-12345678",
+    "zones": ["eu-west-1b", "eu-west-1c"],
+    "publicSubnets": [
+      { "availabilityZone": "eu-west-1b", "cidrBlock": "10.12.10.0/24" },
+      { "availabilityZone": "eu-west-1c", "cidrBlock": "10.12.11.0/24" }
+    ],
+    "databaseSubnets": [
+      { "availabilityZone": "eu-west-1b", "cidrBlock": "10.12.12.0/24" },
+      { "availabilityZone": "eu-west-1c", "cidrBlock": "10.12.13.0/24" }
+    ]
+  },
+  "edge": {
+    "domain": "console.staging.example.net",
+    "tenantDomain": "tenants.staging.example.net",
+    "zoneName": "example.net",
+    "hostedZoneId": "ZEXAMPLE001",
+    "certificateArn": "arn:aws:acm:eu-west-1:123456789012:certificate/00000000-0000-4000-8000-000000000002",
+    "trustStoreArn": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:truststore/example/0123456789abcdef"
+  },
+  "rds": {
+    "kmsKeyArn": "arn:aws:kms:eu-west-1:123456789012:key/00000000-0000-4000-8000-000000000003",
+    "ca": {
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "pin": {
+        "arn": "arn:aws:secretsmanager:eu-west-1:123456789012:secret:example-staging/rds-ca-abc123",
+        "jsonKey": "pem",
+        "versionId": "00000000-0000-4000-8000-000000000004"
+      }
+    }
+  }
+}

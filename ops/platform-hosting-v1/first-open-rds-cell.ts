@@ -5,6 +5,7 @@ import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LI
   FIRST_OPEN_SHARED_WEB_TARGET_GROUP_OUTPUT, FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT, isFirstOpenPublicSubnetIds,
   isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds, isFirstOpenSharedIngress, type FirstOpenSharedIngress } from "../../lib/deployments/execution/first-open-tenant-network.ts";
 import { sha256Hex } from "../../lib/deployments/execution/hash.ts";
+import { FIRST_OPEN_SHARED_TENANT_BUCKET_OUTPUT, FIRST_OPEN_SHARED_TENANT_MEDIA_URL_OUTPUT } from "../../lib/deployments/execution/first-open-shared-media.mjs";
 import type { SingleDeploymentClaimScope } from "../../lib/deployments/execution/single-deployment-scope.ts";
 import type { SupervisedCleanupReadinessPort } from "../../lib/deployments/execution/single-tenant-workload-strategy.ts";
 import { assertFirstOpenSharedListenerRoster } from "../../lib/deployments/releases/sampling.ts";
@@ -36,9 +37,10 @@ export const sharedCellOutputParameters = { ClusterName: "ClusterName", HttpsLis
 
 type ObservedStack = { StackId?: string; StackStatus?: string; Outputs?: { OutputKey?: string; OutputValue?: string }[] };
 type ObserveStacks = { Stacks?: ObservedStack[]; NextToken?: string };
+type SharedMediaOutputs = { bucket: string; publicBaseUrl: string };
 
 export function assertFirstOpenSharedStackOutputs(observed: ObserveStacks, stackId: string, which: "platform" | "cell",
-  ingress: FirstOpenSharedIngress, publicSubnetIds: readonly string[], tenant: Tenant) {
+  ingress: FirstOpenSharedIngress, publicSubnetIds: readonly string[], tenant: Tenant, media?: SharedMediaOutputs) {
   const stack = observed.Stacks?.[0];
   if (observed.NextToken || observed.Stacks?.length !== 1 || stack?.StackId !== stackId || !healthyStacks.includes(stack.StackStatus ?? "")) {
     throw Error("ECS_FIRST_OPEN_SHARED_STACK_UNVERIFIED");
@@ -54,6 +56,7 @@ export function assertFirstOpenSharedStackOutputs(observed: ObserveStacks, stack
       FirstOpenPostgresInstanceIdentifier: tenant.dbInstanceIdentifier, FirstOpenPostgresHost: tenant.host,
       FirstOpenPostgresResourceId: tenant.dbiResourceId, FirstOpenPostgresPort: "5432", FirstOpenPostgresControlDatabase: "techlong_control",
       FirstOpenPostgresTenantDatabase: tenant.database,
+      ...(media && { [FIRST_OPEN_SHARED_TENANT_BUCKET_OUTPUT]: media.bucket, [FIRST_OPEN_SHARED_TENANT_MEDIA_URL_OUTPUT]: media.publicBaseUrl }),
     } : { VpcId: ingress.vpcId, HttpsListenerArn: ingress.httpsListenerArn, ControlListenerArn: ingress.controlListenerArn,
       TaskSecurityGroupId: ingress.tenantSecurityGroupId }),
   };
@@ -73,8 +76,9 @@ export function assertFirstOpenSharedStackOutputs(observed: ObserveStacks, stack
 export async function bindFirstOpenRdsCell(input: {
   pin: FirstOpenCellBinding; scope: SingleDeploymentClaimScope; cellStackId: string; ingress: FirstOpenRdsInspectorMaterial["ingress"];
   platformStackId?: string; tenant: Tenant; cellOutputParameters: Record<string, string>; writeBefore: number; now: () => number; read: Reader;
+  media?: SharedMediaOutputs;
 }) {
-  const { pin, scope, cellStackId, platformStackId, ingress, tenant, cellOutputParameters, writeBefore, now, read } = input;
+  const { pin, scope, cellStackId, platformStackId, ingress, tenant, cellOutputParameters, writeBefore, now, read, media } = input;
   const { cleanup } = pin;
   const shared = isFirstOpenSharedIngress(ingress) ? ingress : undefined;
   const legacy = isFirstOpenRdsIngress(ingress) ? ingress : undefined;
@@ -131,7 +135,7 @@ export async function bindFirstOpenRdsCell(input: {
     if (shared) {
       assertFirstOpenSharedStackOutputs(result, cellStackId, "cell", shared, publicSubnetIds, tenant);
       const platform = await read("cloudformation", "describe-stacks", { StackName: platformStackId }, signal) as ObserveStacks;
-      assertFirstOpenSharedStackOutputs(platform, platformStackId!, "platform", shared, publicSubnetIds, tenant);
+      assertFirstOpenSharedStackOutputs(platform, platformStackId!, "platform", shared, publicSubnetIds, tenant, media);
     } else {
       const pinnedOutputs: Record<string, string> = { VpcId: ingress.vpcId, HttpsListenerArn: publicHttpsArn,
         [FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT]: ingress.httpsListenerArn, [FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT]: ingress.controlListenerArn };

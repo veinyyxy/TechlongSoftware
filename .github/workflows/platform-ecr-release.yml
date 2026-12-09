@@ -10,14 +10,11 @@ jobs:
   publish:
     if: >-
       github.repository_id == '1323312747' && github.run_attempt == '1' && github.event.deleted == false &&
+      vars.ECR_RELEASE_ENVIRONMENT != '' &&
       github.ref_name == (vars.ECR_RELEASE_BRANCH || 'main')
-    environment: techlong-sandbox-ecr-publish
+    environment: ${{ vars.ECR_RELEASE_ENVIRONMENT }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      ECR_ACCOUNT: '402010193138'
-      ECR_REGION: ca-central-1
-      ECR_REPOSITORY: techlong-sandbox-platform-web
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -27,9 +24,12 @@ jobs:
         with:
           node-version: '22.19.0'
       - name: Verify the protected platform branch, push, and publisher role
+        id: release_scope
         shell: bash
         env:
           ECR_RELEASE_BRANCH: ${{ vars.ECR_RELEASE_BRANCH }}
+          ECR_RELEASE_ENVIRONMENT: ${{ vars.ECR_RELEASE_ENVIRONMENT }}
+          ECR_RELEASE_TARGET: ${{ vars.ECR_RELEASE_TARGET }}
           ECR_RELEASE_ROLE_ARN: ${{ vars.ECR_RELEASE_ROLE_ARN }}
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/ecr-branch-release.mjs guard platform
@@ -49,6 +49,10 @@ jobs:
       - name: Verify signed GitHub OIDC source
         if: steps.release_mode.outputs.mode == 'oidc-proof'
         shell: bash
+        env:
+          ECR_RELEASE_ENVIRONMENT: ${{ steps.release_scope.outputs.environment }}
+          ECR_RELEASE_TARGET: ${{ steps.release_scope.outputs.target }}
+          ECR_RELEASE_ROLE_ARN: ${{ steps.release_scope.outputs.role_arn }}
         run: |
           set -euo pipefail
           evidence=$(node .github/scripts/ecr-branch-oidc-proof.mjs platform)
@@ -113,27 +117,25 @@ jobs:
         if: steps.release_mode.outputs.mode == 'publish'
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
         with:
-          aws-region: ca-central-1
-          role-to-assume: ${{ vars.ECR_RELEASE_ROLE_ARN }}
+          aws-region: ${{ steps.release_scope.outputs.region }}
+          role-to-assume: ${{ steps.release_scope.outputs.role_arn }}
           role-session-name: t42-platform-${{ github.run_id }}
           role-duration-seconds: 900
-          allowed-account-ids: '402010193138'
+          allowed-account-ids: ${{ steps.release_scope.outputs.account }}
           disable-retry: true
           unset-current-credentials: true
-          inline-session-policy: >-
-            {"Version":"2012-10-17","Statement":[
-              {"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*",
-                "Condition":{"StringEquals":{"aws:RequestedRegion":"ca-central-1"}}},
-              {"Effect":"Allow","Action":["ecr:BatchCheckLayerAvailability","ecr:InitiateLayerUpload",
-                "ecr:UploadLayerPart","ecr:CompleteLayerUpload","ecr:PutImage","ecr:BatchGetImage"],
-                "Resource":"arn:aws:ecr:ca-central-1:402010193138:repository/techlong-sandbox-platform-web",
-                "Condition":{"StringEquals":{"aws:RequestedRegion":"ca-central-1"}}}
-            ]}
+          inline-session-policy: ${{ steps.release_scope.outputs.session_policy }}
       - name: Push the scanned platform image and confirm the ECR manifest
         if: steps.release_mode.outputs.mode == 'publish'
         shell: bash
         env:
           IMAGE_ID: ${{ steps.image.outputs.image_id }}
+          ECR_ACCOUNT: ${{ steps.release_scope.outputs.account }}
+          ECR_REGION: ${{ steps.release_scope.outputs.region }}
+          ECR_REPOSITORY: ${{ steps.release_scope.outputs.repository }}
+          ECR_RELEASE_ENVIRONMENT: ${{ steps.release_scope.outputs.environment }}
+          ECR_RELEASE_TARGET: ${{ steps.release_scope.outputs.target }}
+          ECR_RELEASE_ROLE_ARN: ${{ steps.release_scope.outputs.role_arn }}
           AWS_PAGER: ''
           AWS_MAX_ATTEMPTS: '1'
         run: |

@@ -3,6 +3,9 @@ import test from "node:test";
 import { awsSandboxTenantStackName } from "../lib/deployments/cloudformation/tenant-stack.ts";
 import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, sharedRdsTenantNames } from "../lib/deployments/execution/first-open-shared-rds.mjs";
 import { COST_CONTROL_SCOPE_V1 } from "../lib/deployments/execution/sandbox-cost-controls-v1.ts";
+import { FIRST_OPEN_SHARED_TENANT_BUCKET, sharedTenantObjectPrefix } from "../lib/deployments/execution/first-open-shared-media.mjs";
+import { SHARED_TENANT_MEDIA_POLICY_NAME, sharedTenantMediaTaskPolicy, sharedTenantMediaTaskRoleArn,
+  sharedTenantMediaTaskTrustPolicy, verifySharedTenantMediaRoleObservation } from "../lib/deployments/execution/first-open-shared-media-access.ts";
 import { firstOpenSharedInstallCost } from "../ops/aws-sandbox/first-open-shared-install-cost.mjs";
 import { renderFirstOpenWebIamCandidate } from "../ops/aws-sandbox/first-open-web-iam-candidate.mjs";
 
@@ -80,6 +83,31 @@ test("shared IAM refuses the old instance, wrong database or a second endpoint b
   const oldCall = fixture();
   delete oldCall.topology;
   assert.throws(() => renderFirstOpenWebIamCandidate(oldCall), /WEB_INSTALL_IAM_SCOPE/);
+});
+
+test("new shared bucket models only one tenant role, a prefix list for Inspector and exact CloudFormation PassRole", async () => {
+  const input = fixture();
+  const pin = input.resourceBinding;
+  const id = "app_" + "b".repeat(32);
+  pin.selection.instanceId = pin.scope.appInstanceId = pin.management.fence.resourceFence.identity.appInstanceId = id;
+  pin.inspector.stackName = awsSandboxTenantStackName(id);
+  const roleArn = sharedTenantMediaTaskRoleArn(id), keyPrefix = sharedTenantObjectPrefix(id);
+  const inlinePolicy = sharedTenantMediaTaskPolicy(id), trustPolicy = sharedTenantMediaTaskTrustPolicy();
+  const mediaAccess = await verifySharedTenantMediaRoleObservation(id, { roleArn, roleId: "AROA" + "B".repeat(17), inlinePolicy,
+    trustPolicy, inlinePolicyNames: [SHARED_TENANT_MEDIA_POLICY_NAME], attachedPolicyArns: [] });
+  pin.inspector.sampling.persistence = { bucket: FIRST_OPEN_SHARED_TENANT_BUCKET, keyPrefix, mediaAccess };
+  const candidate = renderFirstOpenWebIamCandidate(input);
+  assert.equal(candidate.installationAuthorized, false);
+  assert.deepEqual(candidate.tenantApplication, { roleArn, policyName: SHARED_TENANT_MEDIA_POLICY_NAME,
+    policyDocument: inlinePolicy, trustDocument: trustPolicy });
+  const storage = candidate.sharedWebTask.policyDocument.Statement.filter(entry => entry.Resource === `arn:aws:s3:::${FIRST_OPEN_SHARED_TENANT_BUCKET}`);
+  assert.equal(storage.length, 1);
+  assert.equal(storage[0].Action, "s3:ListBucket");
+  assert.equal(storage[0].Condition.StringEquals["s3:prefix"], keyPrefix);
+  assert.deepEqual(candidate.tenantCloudFormation.policySupplement.Statement, [{ Sid: "PassOnlyReviewedTenantMediaRole", Effect: "Allow",
+    Action: "iam:PassRole", Resource: roleArn, Condition: { StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" } } }]);
+  pin.inspector.sampling.persistence.mediaAccess.policyDocumentSha256 = "0".repeat(64);
+  assert.throws(() => renderFirstOpenWebIamCandidate(input), /FIRST_OPEN_MEDIA_POLICY_SCOPE/);
 });
 
 test("one platform and one standard tenant use the accepted 98.82 USD monthly basis", () => {

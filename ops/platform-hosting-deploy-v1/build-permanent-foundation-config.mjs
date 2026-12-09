@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { renderFirstOpenDedicatedNetwork } from "../aws-sandbox/first-open-shared-dedicated-network.mjs";
 import { hash } from "../temporary-idle/environment-cfn.mjs";
+import { readPermanentTarget, TARGET_SCHEMA, targetReleaseInputs } from "./permanent-target.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -175,7 +177,14 @@ function checkedBasis(basis, basisSha256) {
   }));
 }
 
-export function buildPermanentFoundationConfig({ target, observations, handoff, basis }, now = Date.now()) {
+export function buildPermanentFoundationConfig({ target, observations, handoff, basis, controlReceipt }, now = Date.now()) {
+  if (target?.schema === TARGET_SCHEMA) {
+    const reviewed = readPermanentTarget(target);
+    targetReleaseInputs(target, reviewed);
+    renderFirstOpenDedicatedNetwork({ ...reviewed.network, dnsSupport: true, dnsHostnames: true, existingSubnets: [] }, reviewed);
+    return { target, scope: reviewed.scope, coordinationTableId: reviewed.coordinationTableId,
+      ...(controlReceipt && { controlReceipt }) };
+  }
   const reviewed = readTarget(target);
   const { observedAtUtc, results } = observations ?? {};
   requireFact(fresh(observedAtUtc, now) && readScope(reviewed).every(({ key }) => {
@@ -202,34 +211,70 @@ export function buildPermanentFoundationConfig({ target, observations, handoff, 
 }
 
 const usage = [
+  "npm.cmd run foundation:config -- <materials-directory>",
+  "npm.cmd run foundation:config -- <materials-directory> --read-scope",
   "node ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs --target <target.json> --read-scope",
   "node ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs --target <target.json> --observations <observations.json> --handoff <handoff.json> --platform-original <template.json> --cell-original <template.json> --out <deploy.json>",
 ];
 const options = {
   "help": { type: "boolean" }, "read-scope": { type: "boolean" }, "target": { type: "string" },
   "observations": { type: "string" }, "handoff": { type: "string" }, "platform-original": { type: "string" },
-  "cell-original": { type: "string" }, "out": { type: "string" },
+  "cell-original": { type: "string" }, "control-readiness": { type: "string" }, "out": { type: "string" },
 };
-const buildArguments = ["target", "observations", "handoff", "platform-original", "cell-original", "out"];
+const materialFiles = {
+  target: "target.json",
+  observations: "observations.json",
+  handoff: "handoff.json",
+  "platform-original": "platform-original.json",
+  "cell-original": "cell-original.json",
+  out: "deploy.json",
+};
 const readJson = async path => JSON.parse(await readFile(path, "utf8"));
 
 async function main(args) {
-  if (args.length === 1 && args[0] === "--help") return { usage, awsRequests: 0 };
-  const { values, tokens } = parseArgs({ args, options, tokens: true });
-  requireFact(tokens.length === Object.keys(values).length && values.target && !values.help, "ARGUMENTS");
-  if (values["read-scope"]) {
-    requireFact(tokens.length === 2, "ARGUMENTS");
-    const reads = readScope(readTarget(await readJson(values.target)));
+  if (args.length === 1 && args[0] === "--help") return { usage, materialFiles, awsRequests: 0 };
+  const { values, positionals, tokens } = parseArgs({ args, options, tokens: true, allowPositionals: true });
+  const flags = Object.keys(values);
+  requireFact(tokens.filter(token => token.kind === "option").length === flags.length &&
+    positionals.length <= 1 && !values.help, "ARGUMENTS");
+  const scopeOnly = values["read-scope"] === true;
+  const [directory] = positionals;
+  let paths = values;
+  if (directory !== undefined) {
+    requireFact(directory.length > 0 && flags.every(flag => ["read-scope", "out"].includes(flag)), "ARGUMENTS");
+    paths = Object.fromEntries(Object.entries(materialFiles).map(([key, name]) => [key, resolve(directory, name)]));
+    if (values.out) paths.out = values.out;
+  }
+  requireFact(paths.target, "ARGUMENTS");
+  const target = await readJson(paths.target);
+  if (target.schema === TARGET_SCHEMA) {
+    requireFact(!scopeOnly || values.out === undefined, "ARGUMENTS");
+    const reviewed = readPermanentTarget(target);
+    if (scopeOnly) return { account: reviewed.scope.account, region: reviewed.scope.region, names: reviewed.names,
+      prerequisitesCheckedBy: "deploy.mjs plan", awsRequests: 0 };
+    requireFact(paths.out && (directory !== undefined || flags.every(flag => ["target", "control-readiness", "out"].includes(flag))), "ARGUMENTS");
+    const receiptPath = paths["control-readiness"] ?? (directory === undefined ? null : resolve(directory, "control-readiness.json"));
+    const controlReceipt = receiptPath ? await readJson(receiptPath).catch(error => {
+      if (error.code !== "ENOENT" || paths["control-readiness"]) throw error;
+    }) : undefined;
+    const config = buildPermanentFoundationConfig({ target, controlReceipt });
+    await writeFile(paths.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: paths.out, awsRequests: 0 };
+  }
+  requireFact(directory === undefined || !values.out, "ARGUMENTS");
+  if (scopeOnly) {
+    requireFact(paths.target && (directory !== undefined || flags.length === 2), "ARGUMENTS");
+    const reads = readScope(readTarget(target));
     return { account, region, readScope: reads, maximumCalls: reads.length, awsRequests: 0 };
   }
-  requireFact(buildArguments.every(key => values[key]), "ARGUMENTS");
-  const [target, observations, handoff, platform, cell] = await Promise.all([
-    readJson(values.target), readJson(values.observations), readJson(values.handoff),
-    readFile(values["platform-original"]), readFile(values["cell-original"]),
+  requireFact(Object.keys(materialFiles).every(key => paths[key]), "ARGUMENTS");
+  const [observations, handoff, platform, cell] = await Promise.all([
+    readJson(paths.observations), readJson(paths.handoff),
+    readFile(paths["platform-original"]), readFile(paths["cell-original"]),
   ]);
   const config = buildPermanentFoundationConfig({ target, observations, handoff, basis: { platform, cell } });
-  await writeFile(values.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-  return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: values.out, awsRequests: 0 };
+  await writeFile(paths.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: paths.out, awsRequests: 0 };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -237,7 +282,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     console.log(JSON.stringify(await main(process.argv.slice(2)), null, 2));
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
-    const code = /^(PERMANENT_FOUNDATION_|FIRST_OPEN_SHARED_INSTALL_)[A-Z_]+$/.test(message) ? message :
+    const code = /^(PERMANENT_FOUNDATION_|FIRST_OPEN_SHARED_INSTALL_|PLATFORM_TARGET_)[A-Z_]+$/.test(message) ? message :
       ({ ENOENT: "INPUT_OR_OUTPUT_PATH_MISSING", EEXIST: "OUTPUT_EXISTS", ERR_PARSE_ARGS_UNKNOWN_OPTION: "ARGUMENTS",
         ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL: "ARGUMENTS", ERR_PARSE_ARGS_INVALID_OPTION_VALUE: "ARGUMENTS" }[error?.code] ??
         (error instanceof SyntaxError ? "INVALID_JSON" : "BUILD_FAILED"));

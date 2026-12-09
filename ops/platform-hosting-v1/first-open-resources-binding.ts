@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isFirstOpenDispatchSelection, type FirstOpenDispatchSelection } from "../../lib/deployments/execution/ecs-first-open-dispatch.ts";
 import { canonicalJson } from "../../lib/deployments/execution/hash.ts";
+import { checkedSharedTenantMediaInputs } from "../../lib/deployments/execution/first-open-shared-media-access.ts";
 import type { SingleDeploymentClaimScope } from "../../lib/deployments/execution/single-deployment-scope.ts";
 import { isFirstOpenPublicSubnetIds, isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds,
   isFirstOpenSharedIngress } from "../../lib/deployments/execution/first-open-tenant-network.ts";
@@ -87,6 +88,10 @@ export function readFirstOpenRdsResourceBinding(env: Env): FirstOpenRdsResourceB
           !["privateSubnetIds", "publicSubnetIds", "trustStoreArn"].some(key => Object.hasOwn(pin.inspector, key)) &&
           !Object.hasOwn(pin.inspector.tenant, "databaseUrl")) {
           const { ingress, route53Endpoint } = pin.inspector;
+          const { persistence } = pin.inspector.sampling;
+          if (persistence !== undefined && !record(persistence)) throw Error();
+          const sharedMedia = persistence && checkedSharedTenantMediaInputs(persistence, pin.selection.instanceId);
+          if (sharedMedia && pin.version !== "techlong/ecs-first-open-resources/v3") throw Error();
           if (pin.version === "techlong/ecs-first-open-resources/v3" ?
             isFirstOpenSharedIngress(ingress) && isFirstOpenPublicSubnetIds(pin.cell.publicSubnetIds) && !Object.hasOwn(pin.cell, "privateSubnetIds") &&
             route53Endpoint === FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT && [ingress.dnsName, "dualstack." + ingress.dnsName].includes(pin.settings.dnsTarget) :

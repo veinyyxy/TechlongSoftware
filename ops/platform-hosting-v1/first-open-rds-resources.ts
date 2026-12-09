@@ -8,6 +8,7 @@ import { readEcsFirstOpenRelease } from "../../lib/deployments/execution/ecs-fir
 import { tenantExternalOperationHash } from "../../lib/deployments/execution/external-ownership-coordinator.ts";
 import { FIRST_OPEN_BASELINE_OBJECTS } from "../../lib/deployments/execution/first-onboarding-baseline-versions.ts";
 import { canonicalJson, sha256Hex } from "../../lib/deployments/execution/hash.ts";
+import { bindSharedTenantMediaAccess } from "../../lib/deployments/execution/first-open-shared-media-access.ts";
 import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT,
   FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT, isFirstOpenSharedIngress } from "../../lib/deployments/execution/first-open-tenant-network.ts";
 import { FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE, FIRST_OPEN_SHARED_RDS_INSTANCE_ID, isFirstOpenSharedRdsEndpoint,
@@ -95,6 +96,8 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
     const { tenant, sampling, ingress, mediaPublicBaseUrl } = inspected;
     const { providerVariable, bucketVariable } = sampling.persistence;
     const shared = pin.version === "techlong/ecs-first-open-resources/v3";
+    const sharedMedia = await bindSharedTenantMediaAccess(sampling.persistence, selection.instanceId);
+    if (sharedMedia && !shared) throw missing();
     const expectedOutputs = shared ? sharedCellOutputParameters : mandatoryCellOutputs;
     if (shared && (transport !== "web_child" || !isFirstOpenSharedIngress(ingress) || !isFirstOpenSharedRdsEndpoint(target.host) ||
       target.host !== env.TECHLONG_SAAS_CONTROL_RDS_HOST || env.TECHLONG_SAAS_CONTROL_RDS_DATABASE !== FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE ||
@@ -179,6 +182,7 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
     const cloud = openInspectorCloud(identity.credentials, inspected.route53Endpoint, shared ? "official" : "private");
     const cell = await bindFirstOpenRdsCell({ pin: pin.cell, cellStackId: sampling.cellStackId, platformStackId: sampling.platformStackId,
       cellOutputParameters: sampling.cellOutputParameters, ingress, tenant, scope,
+      ...(sharedMedia && { media: { bucket: sharedMedia.bucket, publicBaseUrl: mediaPublicBaseUrl } }),
       writeBefore: settings.writeBefore, now, read: cloud.read });
     const binding = await readDb.prepare(readEnvironmentBinding).bind(scope.environmentId).first<DeploymentExecutionBinding>();
     await cell.checkBinding(binding);

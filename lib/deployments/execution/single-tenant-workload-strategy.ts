@@ -11,6 +11,9 @@ import { FIRST_OPEN_BASELINE_BINDING } from "./first-onboarding-baseline-version
 import { assertFirstOpenBuyerParameters } from "./first-open-buyer-binding.ts";
 import { FIRST_OPEN_EXECUTION_PARAMETER, FIRST_OPEN_EXECUTION_PATTERN, freezeFirstOpenTemplate } from "./first-open-frozen-template.ts";
 import { firstOpenControlAudience } from "./control-jwt.ts";
+import { FIRST_OPEN_SHARED_TENANT_BUCKET } from "./first-open-shared-media.mjs";
+import { bindSharedTenantMediaAccess, checkedSharedTenantMediaInputs,
+  type SharedTenantMediaInputs } from "./first-open-shared-media-access.ts";
 import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT, FIRST_OPEN_SHARED_CONTROL_PATH_REGEX,
   isFirstOpenPublicSubnetIds, isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds, isFirstOpenSharedIngress,
   type FirstOpenRdsIngress, type FirstOpenSharedIngress } from "./first-open-tenant-network.ts";
@@ -84,8 +87,7 @@ const scopedBindings = new WeakMap<DeploymentExecutionBinding, string>();
 type ExpressBinding = Pick<FirstOnboardingExpressComposition, "controlRef" | "applicationRoleArn">;
 export type FirstOpenRdsSecretVersion = Readonly<{ arn: string; versionId: string }>;
 export type FirstOpenRdsControlPublicKey = FirstOpenRdsSecretVersion & Readonly<{ jsonKey?: string }>;
-export type FirstOpenRdsPersistence = Readonly<{
-  bucket: string;
+export type FirstOpenRdsPersistence = SharedTenantMediaInputs & Readonly<{
   providerVariable: "IMAGE_STORAGE_PROVIDER";
   bucketVariable: "IMAGE_S3_BUCKET";
   verificationSha256: string;
@@ -103,7 +105,8 @@ const secretJsonKey = /^[A-Za-z0-9_.-]{1,128}$/;
 
 function bindRdsWorkload(application: FirstOpenRdsSecretVersion | undefined, control: FirstOpenRdsControlPublicKey | undefined,
   persistence: FirstOpenRdsPersistence | undefined, privateSubnetIds: readonly string[] | undefined,
-  publicSubnetIds: readonly string[] | undefined, ingress: FirstOpenRdsIngress | FirstOpenSharedIngress | undefined): FirstOpenRdsWorkload {
+  publicSubnetIds: readonly string[] | undefined, ingress: FirstOpenRdsIngress | FirstOpenSharedIngress | undefined,
+  instanceId: string): FirstOpenRdsWorkload {
   if (!application || !control || typeof application.arn !== "string" || typeof application.versionId !== "string" ||
       !secretVersionId.test(application.versionId) || typeof control.arn !== "string" || !controlSecretArn.test(control.arn) ||
       typeof control.versionId !== "string" || !secretVersionId.test(control.versionId) || application.arn === control.arn ||
@@ -116,11 +119,13 @@ function bindRdsWorkload(application: FirstOpenRdsSecretVersion | undefined, con
       typeof persistence.mediaPublicBaseUrl !== "string" || !/^https:\/\/[a-z0-9]+\.cloudfront\.net$/.test(persistence.mediaPublicBaseUrl)) {
     fail("ECS_FIRST_OPEN_RDS_PERSISTENCE_REQUIRED");
   }
-  const material = { application: { ...application }, control: { ...control }, persistence: { ...persistence } };
+  const material = { application: { ...application }, control: { ...control }, persistence: structuredClone(persistence) };
+  const sharedMedia = checkedSharedTenantMediaInputs(persistence, instanceId);
   if (isFirstOpenSharedIngress(ingress)) {
     if (privateSubnetIds !== undefined || !isFirstOpenPublicSubnetIds(publicSubnetIds)) fail("ECS_FIRST_OPEN_SHARED_PUBLIC_SUBNETS_REQUIRED");
     return freeze({ ...material, publicSubnetIds: [...publicSubnetIds], ingress: structuredClone(ingress) });
   }
+  if (sharedMedia) fail("FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
   if (publicSubnetIds !== undefined || !isFirstOpenRdsPrivateSubnetIds(privateSubnetIds)) fail("ECS_FIRST_OPEN_RDS_PRIVATE_SUBNETS_REQUIRED");
   if (!isFirstOpenRdsIngress(ingress)) fail("ECS_FIRST_OPEN_RDS_INGRESS_SCOPE");
   return freeze({ ...material, privateSubnetIds: [...privateSubnetIds], ingress: structuredClone(ingress) });
@@ -142,6 +147,7 @@ const rdsWorkloadEnvironment = (persistence: FirstOpenRdsPersistence) => ({
   PG_DATABASE_PROFILE: "full_password",
   IMAGE_STORAGE_PROVIDER: "s3",
   IMAGE_S3_BUCKET: persistence.bucket,
+  ...(persistence.keyPrefix === undefined ? {} : { IMAGE_S3_KEY_PREFIX: persistence.keyPrefix }),
   IMAGE_PUBLIC_BASE_URL: persistence.mediaPublicBaseUrl,
   ALLOW_EPHEMERAL_IMAGE_STORAGE: "false",
 });
@@ -157,6 +163,8 @@ export function assertFirstOpenRdsTaskDefinition(pins: FirstOpenRdsWorkload, tas
   expected.push({ name: "SAAS_CONTROL_PUBLIC_KEY", valueFrom: `${pins.control.arn}:${pins.control.jsonKey ?? ""}::${pins.control.versionId}` });
   const byName = (a: { name?: string }, b: { name?: string }) => (a.name ?? "").localeCompare(b.name ?? "");
   if (app?.name !== "speedfeast-backend" || app.logConfiguration !== undefined || app.firelensConfiguration !== undefined || !app.environment ||
+    (pins.persistence.bucket === FIRST_OPEN_SHARED_TENANT_BUCKET &&
+      (!pins.persistence.keyPrefix || !pins.persistence.mediaAccess || task.taskRoleArn !== pins.persistence.mediaAccess.roleArn)) ||
     canonicalJson([...(app.secrets ?? [])].sort(byName)) !== canonicalJson(expected.sort(byName)) ||
     app.environment.some(entry => expected.some(secret => entry.name === secret.name)) ||
     Object.entries(requiredEnvironment).some(([name, value]) => {
@@ -270,10 +278,12 @@ async function pinRdsWorkload(rendered: Rendered, input: AwsSandboxTenantStackIn
     fail("ECS_FIRST_OPEN_RDS_SECRET_SCOPE_CHANGED");
   }
   assertRdsWorkloadSubnets(pins, context.binding);
+  const media = await bindSharedTenantMediaAccess(pins.persistence, context.appInstance.id);
+  if (media && !("publicSubnetIds" in pins)) fail("FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
   type Value = string | Record<string, string>;
   const resources = rendered.template.Resources as Record<string, {
     Type?: string;
-    Properties?: { ContainerDefinitions?: Array<{ Name: string; Environment: { Name: string; Value: Value }[];
+    Properties?: { TaskRoleArn?: Value; ContainerDefinitions?: Array<{ Name: string; Environment: { Name: string; Value: Value }[];
       Secrets: { Name: string; ValueFrom: Value }[]; LogConfiguration?: unknown; FirelensConfiguration?: unknown }>;
       NetworkConfiguration?: { AwsvpcConfiguration?: { AssignPublicIp?: string; Subnets?: Value; SecurityGroups?: Value[] } } };
   }>;
@@ -315,6 +325,15 @@ async function pinRdsWorkload(rendered: Rendered, input: AwsSandboxTenantStackIn
   const rdsEnvironment = rdsWorkloadEnvironment(pins.persistence);
   container.Environment = [...container.Environment.filter(item => !Object.hasOwn(rdsEnvironment, item.Name)),
     ...Object.entries(rdsEnvironment).map(([Name, Value]) => ({ Name, Value }))];
+  if (media) {
+    const parameters = rendered.template.Parameters as Record<string, Record<string, unknown>>;
+    if (parameters.TaskRoleArn?.Type !== "String" || Object.hasOwn(rendered.parameters, "TaskRoleArn") ||
+        canonicalJson(task.Properties?.TaskRoleArn) !== canonicalJson({ Ref: "TaskRoleArn" })) {
+      fail("FIRST_OPEN_MEDIA_TASK_ROLE_SCOPE");
+    }
+    parameters.TaskRoleArn = { ...parameters.TaskRoleArn, AllowedValues: [media.access.roleArn] };
+    rendered.parameters.TaskRoleArn = media.access.roleArn;
+  }
   delete container.LogConfiguration;
   if ("publicSubnetIds" in pins) {
     const audience = container.Environment.filter(item => item.Name === "SAAS_JWT_AUDIENCE");
@@ -534,7 +553,7 @@ export function createFirstOnboardingWorkloadStrategy(input: {
     fail("ECS_FIRST_OPEN_RDS_CONTEXT_SCOPE");
   }
   const rdsWorkload = input.rdsAuthority ? bindRdsWorkload(input.rdsApplicationSecret, input.rdsControlPublicKey,
-    input.rdsPersistence, input.rdsPrivateSubnetIds, input.rdsPublicSubnetIds, input.rdsIngress) : undefined;
+    input.rdsPersistence, input.rdsPrivateSubnetIds, input.rdsPublicSubnetIds, input.rdsIngress, input.scope.appInstanceId) : undefined;
   if (rdsWorkload && "publicSubnetIds" in rdsWorkload && input.rdsAuthority?.transport !== "web_child") {
     fail("ECS_FIRST_OPEN_SHARED_WEB_CHILD_REQUIRED");
   }

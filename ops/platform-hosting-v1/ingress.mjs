@@ -2,19 +2,26 @@ import {must} from './contract.mjs';
 import {firstOpenBuyerWire,hasFirstOpenBuyerSigningMaterial} from '../../lib/buyer-forward/wire.mjs';
 
 export const PUBLIC_ORIGIN=firstOpenBuyerWire.consoleOrigin;
-const PUBLIC_HOST=new URL(PUBLIC_ORIGIN).host;
 const SAFE_METHODS=new Set(['GET','HEAD']);
 const WRITE_METHODS=new Set(['POST','PUT','PATCH','DELETE']);
 const CRITICAL=new Set(['host','origin','x-forwarded-host','x-forwarded-proto','x-forwarded-port','sec-fetch-site','stripe-signature']);
 const forwarded=name=>name==='forwarded'||name.startsWith('x-forwarded-')||name==='x-real-ip';
 
+export function platformPublicOrigin(value){
+  const host=typeof value==='string'&&value.startsWith('https://')?value.slice(8):'';
+  const labels=host.split('.');
+  must(host.length<=253&&labels.length>=2&&/^[a-z]{2,63}$/.test(labels.at(-1))&&
+    labels.every(label=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)),'INGRESS_CONFIG');
+  return {host,origin:value};
+}
+
 export function ingressPolicy(env,options){
   const mode=env.TECHLONG_PLATFORM_INGRESS,origin=env.TECHLONG_PLATFORM_PUBLIC_ORIGIN;
   if(!mode&&!origin)return Object.freeze({mode:'loopback',host:`127.0.0.1:${options.port}`,origin:`http://127.0.0.1:${options.port}`});
-  must(mode==='alb-https-v1'&&origin===PUBLIC_ORIGIN&&options.host==='0.0.0.0','INGRESS_CONFIG');
-  return Object.freeze({mode,host:PUBLIC_HOST,origin:PUBLIC_ORIGIN,
+  must(mode==='alb-https-v1'&&options.host==='0.0.0.0','INGRESS_CONFIG');
+  return Object.freeze({mode,...platformPublicOrigin(origin),
     ...(env.TECHLONG_SANDBOX_FIRST_PURCHASE==='true'?{sandboxStripeWebhook:true}:{}),
-    ...(hasFirstOpenBuyerSigningMaterial(env[firstOpenBuyerWire.signerEnvName])?{sandboxBuyerForward:true}:{})});
+    ...(origin===PUBLIC_ORIGIN&&hasFirstOpenBuyerSigningMaterial(env[firstOpenBuyerWire.signerEnvName])?{sandboxBuyerForward:true}:{})});
 }
 
 // Validate original wire fields, before Node's merged headers can hide duplicates.

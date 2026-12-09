@@ -9,6 +9,7 @@ import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LI
 import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, isFirstOpenSharedRdsEndpoint, sharedRdsTenantNamesFromMarker } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
 import type { FirstOnboardingRuntimeReader } from "../../lib/deployments/execution/first-onboarding-inspection.ts";
 import { canonicalJson } from "../../lib/deployments/execution/hash.ts";
+import { bindSharedTenantMediaAccess } from "../../lib/deployments/execution/first-open-shared-media-access.ts";
 import type { InstanceBinding, SoftwareRelease } from "../../lib/deployments/releases/contract.ts";
 import { FIRST_OPEN_RDS_INGRESS_RULES, FIRST_OPEN_RDS_TARGET_GROUPS, FIRST_OPEN_SHARED_INGRESS_RULES, sampleInstanceRelease,
   type ReleaseMetadataApi, type ReleaseSamplingBinding } from "../../lib/deployments/releases/sampling.ts";
@@ -27,6 +28,7 @@ type DatabaseObservation = Awaited<ReturnType<FirstOnboardingRuntimeReader["capt
 export interface FirstOpenRdsInspectorMaterial {
   stackName: string;
   sampling: ReleaseSamplingBinding;
+  mediaPublicBaseUrl?: string;
   privateSubnetIds?: readonly string[];
   publicSubnetIds?: readonly string[];
   route53Endpoint: string;
@@ -77,12 +79,17 @@ function scopedStack(stackId: string, name: string) {
   return stackId.startsWith(prefix) && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(stackId.slice(prefix.length));
 }
 
-function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: Approval, stackId: string, databaseName: Database) {
-  const { stackName, sampling, privateSubnetIds, publicSubnetIds, route53Endpoint, ingress, trustStoreArn, tenant } = structuredClone(material);
+async function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: Approval, stackId: string, databaseName: Database) {
+  const { stackName, sampling, mediaPublicBaseUrl, privateSubnetIds, publicSubnetIds, route53Endpoint, ingress, trustStoreArn, tenant } = structuredClone(material);
   requireScope(stackName === awsSandboxTenantStackName(approval.instanceId) && scopedStack(stackId, stackName));
   const shared = isFirstOpenSharedIngress(ingress) ? ingress : undefined;
   const legacy = isFirstOpenRdsIngress(ingress) ? ingress : undefined;
   requireScope(shared || legacy);
+  const sharedMedia = await bindSharedTenantMediaAccess(sampling.persistence, approval.instanceId);
+  requireScope(!sharedMedia || shared, "FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
+  requireScope(!sharedMedia || typeof mediaPublicBaseUrl === "string" && /^https:\/\/[a-z0-9]+\.cloudfront\.net$/.test(mediaPublicBaseUrl),
+    "FIRST_OPEN_MEDIA_PUBLIC_URL_SCOPE");
+  const media = sharedMedia && { ...sharedMedia, publicBaseUrl: mediaPublicBaseUrl! };
   const publicIngress = shared ?? legacy!.public;
   requireScope(shared ? isFirstOpenPublicSubnetIds(publicSubnetIds) && privateSubnetIds === undefined :
     publicSubnetIds === undefined && isFirstOpenRdsPrivateSubnetIds(privateSubnetIds) &&
@@ -125,10 +132,11 @@ function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: Approva
       tenant.applicationRole === names.applicationRole, "ECS_FIRST_OPEN_INSPECTOR_RDS_SCOPE");
     requireScope(/^exec_[a-f0-9]{32}$/.test(approval.executionId ?? ""));
   }
-  return { sampling, subnets: (shared ? publicSubnetIds : privateSubnetIds)!, shared, publicIngress, ingress, trustStoreArn, tenant, route53Endpoint };
+  return { sampling, media, subnets: (shared ? publicSubnetIds : privateSubnetIds)!, shared, publicIngress, ingress,
+    trustStoreArn, tenant, route53Endpoint };
 }
 
-type BoundMaterial = ReturnType<typeof bindMaterial>;
+type BoundMaterial = Awaited<ReturnType<typeof bindMaterial>>;
 type Cloud = ReturnType<typeof createFirstOpenInspectorSdk>;
 type Technical = typeof readFirstOpenPrivateTechnical;
 type DatabaseReader = (input: { tenant: BoundMaterial["tenant"]; baselineDigest: string; signal: AbortSignal }) => Promise<DatabaseObservation>;
@@ -145,7 +153,7 @@ function makeReadBoundary(input: {
   bound: BoundMaterial; approval: Approval; stackId: string; release: SoftwareRelease; cloud: Cloud;
   technical: Technical; signal: AbortSignal; now: () => number;
 }) {
-  const { bound: { sampling, subnets, shared, publicIngress, ingress, tenant }, approval, stackId, release, cloud, technical, signal, now } = input;
+  const { bound: { sampling, media, subnets, shared, publicIngress, ingress, tenant }, approval, stackId, release, cloud, technical, signal, now } = input;
   const cluster = ingress.clusterArn.slice((ecsArn + "cluster/").length);
   let resources: ResourceRow[] = [], taskArns: string[] = [], observedDns: string | undefined, reads = 0;
   let targetHealthReads = 0;
@@ -211,7 +219,12 @@ function makeReadBoundary(input: {
           exact(args, { HostedZoneId: sampling.hostedZoneId, StartRecordName: approval.hostname + ".", StartRecordType: "A", MaxItems: "1" }); break;
         case "secretsmanager:describe-secret":
           requireScope(sampling.secrets.some(secret => same(args, { SecretId: secret.arn }))); break;
-        case "s3api:head-bucket": exact(args, { Bucket: sampling.persistence.bucket, ExpectedBucketOwner: account }); break;
+        case "s3api:head-bucket":
+          requireScope(!media);
+          exact(args, { Bucket: sampling.persistence.bucket, ExpectedBucketOwner: account }); break;
+        case "s3api:list-objects-v2":
+          requireScope(media);
+          exact(args, { Bucket: media.bucket, Prefix: media.keyPrefix, MaxKeys: 0, ExpectedBucketOwner: account }); break;
         case "ecr:batch-get-image":
           exact(args, { registryId: account, repositoryName: release.image.repository.slice(ecrRepositoryPrefix.length),
             imageIds: [{ imageDigest: release.image.manifestDigest }] }); break;
@@ -221,7 +234,7 @@ function makeReadBoundary(input: {
       checkWindow();
       if (shared && action === "cloudformation:describe-stacks" && (args.StackName === sampling.cellStackId || args.StackName === sampling.platformStackId)) {
         assertFirstOpenSharedStackOutputs(result as Parameters<typeof assertFirstOpenSharedStackOutputs>[0], args.StackName,
-          args.StackName === sampling.cellStackId ? "cell" : "platform", shared, subnets, tenant);
+          args.StackName === sampling.cellStackId ? "cell" : "platform", shared, subnets, tenant, media);
       }
       if (shared && action === "cloudformation:describe-stacks" && args.StackName === stackId) {
         const { Stacks, NextToken } = result as { Stacks?: { Parameters?: { ParameterKey?: string; ParameterValue?: string }[] }[]; NextToken?: string };
@@ -289,9 +302,11 @@ function makeReadBoundary(input: {
         const exactControl = { SAAS_JWT_AUDIENCE: firstOpenControlAudience(approval.instanceId, approval.executionId),
           SAAS_LICENSE_AUDIENCE: firstOpenControlAudience(approval.instanceId),
           SAAS_INSTANCE_ID: approval.instanceId, SAAS_REQUIRE_INSTANCE_CLAIM: "true", SAAS_REQUIRE_MTLS: "true",
-          SAAS_TRUST_PROXY_MTLS_HEADER: "true", SAAS_MTLS_PROXY_MODE: "aws_alb_verify" };
+          SAAS_TRUST_PROXY_MTLS_HEADER: "true", SAAS_MTLS_PROXY_MODE: "aws_alb_verify",
+          ...(media ? { IMAGE_STORAGE_PROVIDER: "s3", IMAGE_S3_BUCKET: media.bucket, IMAGE_S3_KEY_PREFIX: media.keyPrefix,
+            IMAGE_PUBLIC_BASE_URL: media.publicBaseUrl } : {}) };
         requireScope(taskDefinition?.taskDefinitionArn === resource("TenantTaskDefinition") && container?.length === 1 &&
-          !container[0].logConfiguration && Object.entries(exactControl).every(([key, value]) =>
+          !container[0].logConfiguration && (!media || taskDefinition?.taskRoleArn === media.access.roleArn) && Object.entries(exactControl).every(([key, value]) =>
           same(entries.filter(row => row.name === key).map(row => row.value), [value])), "ECS_FIRST_OPEN_INSPECTOR_EXECUTION_SCOPE");
       }
       if (action === "ecs:describe-tasks") {
@@ -384,7 +399,7 @@ export function createFirstOpenRdsInspector({ approval: raw, scope: rawScope, re
     requireScope(!captured && hostname === approval.hostname && now() < approval.writeBefore);
     captured = true;
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(approval.writeBefore - now())]);
-    const bound = bindMaterial(await material(bounded), approval, stackId, databaseName);
+    const bound = await bindMaterial(await material(bounded), approval, stackId, databaseName);
     const cloud = openCloud(identity.credentials, bound.route53Endpoint, bound.shared ? "official" : "private");
     const caller = await cloud.caller(bounded);
     requireScope(caller.Account === account && isFirstOpenRuntimeSession(caller.Arn, identity.roleArn, 128), "ECS_FIRST_OPEN_INSPECTOR_ROLE_SCOPE");

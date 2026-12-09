@@ -7,7 +7,7 @@ import { ElasticLoadBalancingV2Client, DescribeListenersCommand, DescribeLoadBal
   DescribeTargetHealthCommand, DescribeRulesCommand } from "@aws-sdk/client-elastic-load-balancing-v2";
 import { RDSClient, DescribeDBInstancesCommand } from "@aws-sdk/client-rds";
 import { Route53Client, ListResourceRecordSetsCommand } from "@aws-sdk/client-route-53";
-import { S3Client, HeadBucketCommand } from "@aws-sdk/client-s3";
+import { S3Client, HeadBucketCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { SecretsManagerClient, DescribeSecretCommand } from "@aws-sdk/client-secrets-manager";
 import { STSClient, GetCallerIdentityCommand } from "@aws-sdk/client-sts";
 import { FIRST_OPEN_TASK_REGION, type attestFirstOpenTask } from "./first-open-task-identity.ts";
@@ -65,6 +65,7 @@ export function createFirstOpenInspectorSdk(credentials: Credentials, route53End
       case "route53:list-resource-record-sets": return dns.send(new ListResourceRecordSetsCommand(exact), options);
       case "secretsmanager:describe-secret": return secrets.send(new DescribeSecretCommand(exact), options);
       case "s3api:head-bucket": return s3.send(new HeadBucketCommand(exact), options);
+      case "s3api:list-objects-v2": return s3.send(new ListObjectsV2Command(exact), options);
       default: throw Error("ECS_FIRST_OPEN_INSPECTOR_OPERATION");
     }
   };

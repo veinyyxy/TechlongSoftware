@@ -5,6 +5,7 @@ import type { InstanceBinding, SoftwareRelease, ImageUpdatePlan, InstanceRelease
 import type { ReleaseRuntimeFacts, ReleaseRuntimeReader } from "./inspection.ts";
 import { releaseRuntimeDigests, targetHealthMatches } from "./inspection.ts";
 import { canonicalJson, sha256Hex } from "../execution/hash.ts";
+import { bindSharedTenantMediaAccess, type SharedTenantMediaInputs } from "../execution/first-open-shared-media-access.ts";
 import {
   FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT as privateControlListener,
   FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT as privateHealthListener,
@@ -18,7 +19,7 @@ export interface ReleaseSamplingBinding {
   cellOutputParameters: Record<string, string>;
   database: { kind: "cluster" | "instance"; identifier: string; profile: InstanceReleaseObservation["databaseProfile"]; schemaVersion: string };
   secrets: { arn: string; versionId: string }[];
-  persistence: { bucket: string; providerVariable: string; bucketVariable: string; verificationSha256: string };
+  persistence: SharedTenantMediaInputs & { providerVariable: string; bucketVariable: string; verificationSha256: string };
 }
 export interface ReleaseMetadataApi {
   read<T>(service: string, operation: string, input: Record<string, unknown>): Promise<T>;
@@ -246,6 +247,8 @@ export async function sampleInstanceRelease(binding: InstanceBinding, release: S
   const shared = isFirstOpenSharedIngress(firstOpenRds?.ingress);
   const privateMode = Boolean(firstOpenRds) && !shared;
   const s = samplingBinding(binding, privateMode), read = api.read.bind(api);
+  const media = await bindSharedTenantMediaAccess(s.persistence, binding.instanceId);
+  if (media && privateMode) throw Error("FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
   if (firstOpenRds && (s.database.kind !== "instance" || s.database.profile !== "full_password" || changeSetId ||
     (shared ? !["HttpsListenerArn", "ControlListenerArn", "VpcId", "TaskSecurityGroupId"].every(key => s.cellOutputParameters[key] === key) :
     !isFirstOpenRdsIngress(firstOpenRds.ingress) ||
@@ -362,9 +365,25 @@ export async function sampleInstanceRelease(binding: InstanceBinding, release: S
     f.relatedBindings[secret.arn] = secret.versionId;
   }
   const apiContainer = f.taskDefinition.containerDefinitions?.find(c => c.name === f.service.loadBalancers?.[0]?.containerName);
-  const environment = map((apiContainer?.environment ?? []).map(e => ({ key: e.name ?? "", value: e.value ?? "" })));
+  const entries = apiContainer?.environment ?? [];
+  const environment = map(entries.map(e => ({ key: e.name ?? "", value: e.value ?? "" })));
   if (environment[s.persistence.providerVariable] === "s3" && environment[s.persistence.bucketVariable] === s.persistence.bucket) {
-    await read("s3api", "head-bucket", { Bucket: s.persistence.bucket, ExpectedBucketOwner: binding.accountId }); f.persistentUploadsReady = true;
+    if (media) {
+      const values = (name: string) => entries.filter(row => row.name === name).map(row => row.value);
+      if (!same(values(s.persistence.providerVariable), ["s3"]) || !same(values(s.persistence.bucketVariable), [media.bucket]) ||
+        !same(values("IMAGE_S3_KEY_PREFIX"), [media.keyPrefix]) || f.taskDefinition.taskRoleArn !== media.access.roleArn) {
+        throw Error("FIRST_OPEN_MEDIA_TASK_ROLE_SCOPE");
+      }
+      const listed = await read<{ Name?: string; Prefix?: string; KeyCount?: number; Contents?: unknown[] }>(
+        "s3api", "list-objects-v2", { Bucket: media.bucket, Prefix: media.keyPrefix, MaxKeys: 0, ExpectedBucketOwner: binding.accountId });
+      if (listed.Name !== media.bucket || listed.Prefix !== media.keyPrefix || listed.KeyCount !== 0 || listed.Contents?.length) {
+        throw Error("FIRST_OPEN_MEDIA_PREFIX_READBACK");
+      }
+      f.relatedBindings.persistenceRoleEvidence = media.access.effectiveScopeReadbackSha256;
+    } else {
+      await read("s3api", "head-bucket", { Bucket: s.persistence.bucket, ExpectedBucketOwner: binding.accountId });
+    }
+    f.persistentUploadsReady = true;
   }
   const image = await read<{ images: { imageManifest: string; imageId: { imageDigest: string } }[]; failures?: unknown[] }>("ecr", "batch-get-image",
     { registryId: binding.accountId, repositoryName: release.image.repository.split("amazonaws.com/")[1], imageIds: [{ imageDigest: release.image.manifestDigest }] });
