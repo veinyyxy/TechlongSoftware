@@ -2,7 +2,7 @@
 
 2026-11-27（温尼伯）登记直发路径，2026-11-28（温尼伯）更新为用户本人下载和查看。当前处于 T4.2，已在本地实现可配置分支的 ECR 发布和独立手动下载。 [总方案和进度表](saas-first-open-ecs-migration-plan.md#first-open-current)
 
-**2026-12-01，本机 PowerShell Get-Date · T4.3「逐库切换与对账」前置核对进行中。** 用户已确认先切 SaaS 控制库，验收过渡状态后再切租户库。当前唯一继续点是批准本轮最多 16 次 Sandbox AWS 元数据只读，核对持久目标及控制库写入方。 [当前检查点](saas-first-open-ecs-migration-plan.md#t43-persistent-target-control-first-20261201)
+**2026-12-01，本机 PowerShell Get-Date · T4.3「逐库切换与对账」已暂停。** 停点在控制库切换前置核对。已确认先切 SaaS 控制库，过渡状态验收后再切租户库。最多 16 次 Sandbox AWS 元数据只读尚未获批或执行，持久 RDS 与现有写入方待核。等用户指示恢复。 [暂停记录](saas-first-open-ecs-migration-plan.md#t43-pause-20261201)
 
 **此前进度与历史回执。**
 

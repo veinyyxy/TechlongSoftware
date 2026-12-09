@@ -39,6 +39,25 @@ on:
       - 'postcss.config.mjs'
       - 'tsconfig.json'
       - 'package*.json'
+  workflow_dispatch:
+    inputs:
+      oci_evidence:
+        description: Record exact OCI evidence without publishing an image
+        type: boolean
+        default: false
+      buildkit_image:
+        description: Reviewed docker.io/moby/buildkit image pinned by digest for OCI evidence
+        type: string
+      replay_inputs_sha256:
+        description: Approved SHA-256 of the staged platform materials manifest for OCI replay
+        type: string
+      replay_materials_only:
+        description: Verify the fixed replay inputs on this runner without building or scanning
+        type: boolean
+        default: false
+      replay_carrier_sha256:
+        description: Approved SHA-256 of the checked-in platform replay carrier review
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -46,9 +65,26 @@ concurrency:
   cancel-in-progress: false
 jobs:
   candidate:
+    if: github.event_name != 'workflow_dispatch' || (inputs.oci_evidence && !inputs.replay_materials_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      OCI_EVIDENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.oci_evidence }}
+      BUILDKIT_IMAGE: ${{ inputs.buildkit_image }}
+      REPLAY_INPUTS_SHA256: ${{ inputs.replay_inputs_sha256 }}
+      REPLAY_CARRIER_SHA256: ${{ inputs.replay_carrier_sha256 }}
     steps:
+      - name: Validate the manual OCI evidence scope
+        if: env.OCI_EVIDENCE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'veinyyxy/TechlongSoftware'
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$BUILDKIT_IMAGE" = 'docker.io/moby/buildkit@sha256:a521fc1fd903a46c611c733dd692548512232fba2e0386d6055846a903d05a71'
+          [[ "$REPLAY_INPUTS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$REPLAY_CARRIER_SHA256" =~ ^[0-9a-f]{64}$ ]]
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
@@ -56,35 +92,86 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '22.19.0'
-          cache: npm
+          cache: ${{ env.OCI_EVIDENCE != 'true' && 'npm' || '' }}
       - run: npm ci --ignore-scripts --no-audit --no-fund
+        if: env.OCI_EVIDENCE != 'true'
       - run: npm ci --prefix ops/cloud-worker --ignore-scripts --no-audit --no-fund
+        if: env.OCI_EVIDENCE != 'true'
       - name: Hosting contracts, liveness and published cloud closure from its frozen source
+        if: env.OCI_EVIDENCE != 'true'
         run: node --experimental-strip-types --test tests/platform-hosting-v1.test.mjs tests/platform-hosting-release.test.mjs tests/platform-hosted-control-v6.test.mjs
       - name: Typecheck and scoped lint
+        if: env.OCI_EVIDENCE != 'true'
         run: |
           node node_modules/typescript/bin/tsc --noEmit --incremental false
           node node_modules/eslint/bin/eslint.js ops/platform-hosting-v1/ app/api/health/route.ts tests/platform-hosting-v1.test.mjs tests/platform-hosting-release.test.mjs tests/platform-hosted-control-v6.test.mjs --max-warnings 0
       - name: Build exact tracked sources without local private files
+        id: candidate_build
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           candidate_context=$(mktemp -d "${RUNNER_TEMP}/platform-hosting.XXXXXX")
           candidate_source=$(mktemp "${RUNNER_TEMP}/platform-hosting-source.XXXXXX")
-          trap 'rm -f "$candidate_source"' EXIT
+          builder=''
+          locked_docker() { docker --config "$docker_config" "$@"; }
+          cleanup() {
+            status=$?
+            if [[ -n "$builder" ]]; then locked_docker buildx rm --force "$builder" || status=1; fi
+            rm -f "$candidate_source" || status=1
+            exit "$status"
+          }
+          trap cleanup EXIT
           git archive HEAD > "$candidate_source"
           test "$(git get-tar-commit-id < "$candidate_source")" = "$GITHUB_SHA"
           sha256sum "$candidate_source"
           tar -xf "$candidate_source" -C "$candidate_context"
-          docker build --platform linux/amd64 --file "$candidate_context/ops/platform-hosting-v1/Dockerfile" --tag "techlong-platform-ci:${GITHUB_SHA}" "$candidate_context"
+          dockerfile="$candidate_context/ops/platform-hosting-v1/Dockerfile"
+          image="techlong-platform-ci:${GITHUB_SHA}"
+          if [[ "$OCI_EVIDENCE" != 'true' ]]; then
+            docker build --platform linux/amd64 --file "$dockerfile" --tag "$image" "$candidate_context"
+          else
+            artifact_dir="$RUNNER_TEMP/platform-web-image"
+            layout="$RUNNER_TEMP/platform-web-oci-layout"
+            replay_inputs="$RUNNER_TEMP/t42-replay-inputs"
+            docker_config=$(mktemp -d "$RUNNER_TEMP/platform-replay-docker.XXXXXX")
+            source_epoch=$(git show -s --format=%ct "$GITHUB_SHA")
+            mkdir "$artifact_dir" "$layout"
+            node ops/releases/t42-replay-carrier.mjs platform ops/platform-hosting-v1/t42-replay-carrier.json \
+              "$REPLAY_CARRIER_SHA256" "$REPLAY_INPUTS_SHA256" "$replay_inputs"
+            node --experimental-strip-types ops/platform-hosting-v1/replay-inputs.mjs "$candidate_context" "$replay_inputs" \
+              "$artifact_dir" "$candidate_source" "$GITHUB_SHA" "$source_epoch" "$REPLAY_INPUTS_SHA256" "$BUILDKIT_IMAGE"
+            mkdir "$docker_config/cli-plugins"
+            install -m 0555 "$replay_inputs/buildx" "$docker_config/cli-plugins/docker-buildx"
+            echo "5fb31a097304fbf6dd4038649a0decf32c2b9510e4047acd7d68b9d700c46194  $docker_config/cli-plugins/docker-buildx" | sha256sum --check --strict
+            locked_docker buildx version > "$artifact_dir/buildx-version.txt"
+            grep -Eq '^github\.com/docker/buildx v0\.39\.0([[:space:]]|$)' "$artifact_dir/buildx-version.txt"
+            builder_name="platform-oci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            locked_docker buildx create --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" --name "$builder_name"
+            builder="$builder_name"
+            locked_docker buildx inspect --bootstrap "$builder"
+            expected_config=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).buildkitConfigDigest)' "$artifact_dir/replay-inputs.json")
+            test "$(locked_docker image inspect --format '{{.Id}}' "$BUILDKIT_IMAGE")" = "$expected_config"
+            test "$(locked_docker container inspect --format '{{.Image}}' "buildx_buildkit_${builder}0")" = "$expected_config"
+            compression='compression=gzip,compression-level=6,force-compression=true,rewrite-timestamp=true'
+            locked_docker buildx build --builder "$builder" --platform linux/amd64 --file "$artifact_dir/replay.Dockerfile" --tag "$image" \
+              --build-context "replay-inputs=$replay_inputs/platform" --build-arg "SOURCE_DATE_EPOCH=$source_epoch" --no-cache --network none \
+              --provenance=false --sbom=false \
+              --output "type=oci,dest=$layout,tar=false,oci-mediatypes=true,$compression" \
+              --output "type=docker,dest=$RUNNER_TEMP/platform-docker.tar,$compression" "$candidate_context"
+            docker load --input "$RUNNER_TEMP/platform-docker.tar"
+            docker image inspect "$image" > "$artifact_dir/image-inspect.json"
+            node ops/releases/first-open-ecr-oci-evidence.mjs inspect "$layout" "$artifact_dir/image-inspect.json"
+            image_id=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1]))[0].Id)' "$artifact_dir/image-inspect.json")
+            printf 'OCI_RUNTIME_IMAGE=%s\n' "$image_id" >> "$GITHUB_ENV"
+          fi
       - name: Non-root read-only container, anonymous GETs, network disabled
         shell: bash
         run: |
           set -euo pipefail
           candidate_name="techlong-platform-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker logs "$candidate_name"; docker rm --force "$candidate_name"' EXIT
-          docker run --detach --name "$candidate_name" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 1g --cpus 1 "techlong-platform-ci:${GITHUB_SHA}"
+          docker run --detach --name "$candidate_name" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 1g --cpus 1 "${OCI_RUNTIME_IMAGE:-techlong-platform-ci:${GITHUB_SHA}}"
           test "$(docker exec "$candidate_name" id -u)" != 0
           docker exec "$candidate_name" node ops/platform-hosting-v1/smoke.mjs
       - name: Fixed HTTPS origin and ALB-header simulation, no database or TLS credentials
@@ -93,7 +180,7 @@ jobs:
           set -euo pipefail
           candidate_name="techlong-platform-https-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker logs "$candidate_name"; docker rm --force "$candidate_name"' EXIT
-          docker run --detach --name "$candidate_name" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 1g --cpus 1 --env TECHLONG_PLATFORM_INGRESS=alb-https-v1 --env TECHLONG_PLATFORM_PUBLIC_ORIGIN=https://console.sandbox.techlong.cloud "techlong-platform-ci:${GITHUB_SHA}"
+          docker run --detach --name "$candidate_name" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 1g --cpus 1 --env TECHLONG_PLATFORM_INGRESS=alb-https-v1 --env TECHLONG_PLATFORM_PUBLIC_ORIGIN=https://console.sandbox.techlong.cloud "${OCI_RUNTIME_IMAGE:-techlong-platform-ci:${GITHUB_SHA}}"
           test "$(docker exec "$candidate_name" id -u)" != 0
           docker exec "$candidate_name" node ops/platform-hosting-v1/https-smoke.mjs
       - name: Hosted controller bootstrap and expiry, no private bindings or AWS
@@ -102,7 +189,7 @@ jobs:
           set -euo pipefail
           candidate_name="techlong-platform-hosted-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker logs "$candidate_name"; docker rm --force "$candidate_name"' EXIT
-          docker run --detach --name "$candidate_name" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 1g --cpus 1 --env CI=true --env GITHUB_ACTIONS=true --env GITHUB_SHA="$GITHUB_SHA" "techlong-platform-ci:${GITHUB_SHA}" node ops/platform-hosting-v1/hosted-smoke.mjs
+          docker run --detach --name "$candidate_name" --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 1g --cpus 1 --env CI=true --env GITHUB_ACTIONS=true --env GITHUB_SHA="$GITHUB_SHA" "${OCI_RUNTIME_IMAGE:-techlong-platform-ci:${GITHUB_SHA}}" node ops/platform-hosting-v1/hosted-smoke.mjs
           test "$(timeout 60s docker wait "$candidate_name")" = 0
           docker logs "$candidate_name" | grep --fixed-strings NODE_HOSTED_CONTROL_SMOKE_PASSED_NO_REAL_PRIVATE_BINDINGS
           docker logs "$candidate_name" | grep --fixed-strings PLATFORM_HOSTING_CONTROL_LEASE_CLOSED
@@ -117,7 +204,10 @@ jobs:
           docker image inspect "techlong-platform-ci:${GITHUB_SHA}" > "$artifact_dir/image-inspect.json"
           node ops/platform-hosting-v1/image-artifact.mjs seal "$artifact_dir"
       - name: Fresh OS HIGH and CRITICAL gate before candidate image upload
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+        id: os_scan
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1) ||
+          env.OCI_EVIDENCE == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -127,13 +217,93 @@ jobs:
           echo "c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f  $scanner/trivy.tar.gz" | sha256sum --check --strict
           tar --extract --gzip --file "$scanner/trivy.tar.gz" --directory "$scanner" trivy
           touch "$scanner/empty.ignore"
-          image_id=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).imageConfigDigest)' "$artifact_dir/image-receipt.json")
+          if [[ "$OCI_EVIDENCE" == 'true' ]]; then
+            layout="$RUNNER_TEMP/platform-web-oci-layout"
+            docker image inspect "$OCI_RUNTIME_IMAGE" > "$artifact_dir/image-inspect.json"
+            node ops/releases/first-open-ecr-oci-evidence.mjs inspect "$layout" "$artifact_dir/image-inspect.json"
+            image_id="$OCI_RUNTIME_IMAGE"
+          else
+            image_id=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).imageConfigDigest)' "$artifact_dir/image-receipt.json")
+          fi
           set +e
           (cd "$scanner" && env -i PATH="$PATH" HOME="$HOME" DOCKER_CONFIG="$scanner/docker-config" "$scanner/trivy" image --image-src docker --scanners vuln --pkg-types os --severity HIGH,CRITICAL --exit-code 1 --format json --list-all-pkgs --ignorefile "$scanner/empty.ignore" --cache-dir "$scanner/cache" --timeout 8m --output "$artifact_dir/os-scan.json" "$image_id")
           scan_exit=$?
           set -e
-          node ops/platform-hosting-v1/security-scan.mjs "$artifact_dir" "$scanner/cache"
+          if [[ "$OCI_EVIDENCE" == 'true' ]]; then
+            node --input-type=module - "$artifact_dir" "$scanner/cache" "$image_id" "$GITHUB_SHA" "$GITHUB_RUN_ID" <<'NODE'
+          import {createHash} from 'node:crypto';
+          import {createReadStream} from 'node:fs';
+          import {readFile, writeFile} from 'node:fs/promises';
+          import {join} from 'node:path';
+          import {checkCandidateScan} from './ops/platform-hosting-v1/security-scan.mjs';
+
+          const [, , artifacts, cache, imageConfigDigest, sourceCommit, runId] = process.argv;
+          const reportFile = join(artifacts, 'os-scan.json');
+          const dbMetadataFile = join(cache, 'db/metadata.json');
+          const report = JSON.parse(await readFile(reportFile, 'utf8'));
+          const db = JSON.parse(await readFile(dbMetadataFile, 'utf8'));
+          const result = checkCandidateScan(report, db, imageConfigDigest);
+          async function sha256(file) {
+            const hash = createHash('sha256');
+            for await (const chunk of createReadStream(file)) hash.update(chunk);
+            return hash.digest('hex');
+          }
+          Object.assign(result, {
+            recordedAtUtc: new Date().toISOString(),
+            sourceCommit,
+            runId,
+            reportSha256: await sha256(reportFile),
+            databaseMetadataSha256: await sha256(dbMetadataFile),
+            databaseSha256: await sha256(join(cache, 'db/trivy.db')),
+          });
+          await writeFile(join(artifacts, 'os-scan-summary.json'), JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
+          if (result.outcome !== 'OS_HIGH_CRITICAL_ZERO') process.exitCode = 1;
+          NODE
+          else
+            node ops/platform-hosting-v1/security-scan.mjs "$artifact_dir" "$scanner/cache"
+          fi
           test "$scan_exit" -eq 0
+      - name: Seal exact OCI manifest and receipts after the runtime and security gates
+        id: oci_record
+        if: >-
+          !cancelled() && env.OCI_EVIDENCE == 'true' && steps.candidate_build.outcome == 'success' &&
+          (steps.os_scan.outcome == 'success' || steps.os_scan.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/platform-web-image"
+          layout="$RUNNER_TEMP/platform-web-oci-layout"
+          docker image inspect "$OCI_RUNTIME_IMAGE" > "$artifact_dir/image-inspect.json"
+          node ops/releases/first-open-ecr-oci-evidence.mjs inspect "$layout" "$artifact_dir/image-inspect.json"
+          node --input-type=module - "$artifact_dir" <<'NODE'
+          import {createHash} from 'node:crypto';
+          import {readFile, writeFile} from 'node:fs/promises';
+          import {join} from 'node:path';
+
+          const artifacts = process.argv[2];
+          const [image] = JSON.parse(await readFile(join(artifacts, 'image-inspect.json'), 'utf8'));
+          const buildxVersion = (await readFile(join(artifacts, 'buildx-version.txt'), 'utf8')).trim();
+          const replayInputs = await readFile(join(artifacts, 'replay-inputs.json'));
+          const selfCheck = {
+            schema: 'techlong/t42-oci-self-check/v1',
+            sourceCommit: process.env.GITHUB_SHA,
+            imageConfigDigest: image.Id,
+            platform: 'linux/amd64',
+            network: 'none',
+            outcome: 'PASSED',
+            checks: ['web-default', 'https-origin', 'hosted-controller'],
+            buildkitImage: process.env.BUILDKIT_IMAGE,
+            buildxVersion,
+            replayInputsSha256: createHash('sha256').update(replayInputs).digest('hex'),
+          };
+          await writeFile(join(artifacts, 'self-check.json'), JSON.stringify(selfCheck, null, 2) + '\n', {flag: 'wx'});
+          NODE
+          public_dir="$RUNNER_TEMP/platform-web-oci-evidence"
+          mkdir "$public_dir"
+          node ops/releases/first-open-ecr-oci-evidence.mjs record "$layout" "$artifact_dir/image-inspect.json" "$public_dir" \
+            "$artifact_dir/os-scan.json" "$artifact_dir/os-scan-summary.json" "$artifact_dir/self-check.json"
+          cp "$artifact_dir/os-scan.json" "$artifact_dir/os-scan-summary.json" "$artifact_dir/self-check.json" \
+            "$artifact_dir/replay-inputs.json" "$public_dir/"
       - name: Retain the legacy image archive only for a confirmed private repository
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: >-
@@ -149,6 +319,21 @@ jobs:
           retention-days: 3
           compression-level: 0
           overwrite: false
+      - name: Retain the exact OCI manifest and bounded public evidence only
+        if: ${{ !cancelled() && steps.oci_record.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: platform-web-oci-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-web-oci-evidence/oci-manifest.json
+            ${{ runner.temp }}/platform-web-oci-evidence/oci-receipt.json
+            ${{ runner.temp }}/platform-web-oci-evidence/os-scan.json
+            ${{ runner.temp }}/platform-web-oci-evidence/os-scan-summary.json
+            ${{ runner.temp }}/platform-web-oci-evidence/self-check.json
+            ${{ runner.temp }}/platform-web-oci-evidence/replay-inputs.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: false
       - name: Preserve small scan evidence even when image upload was refused
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -156,5 +341,104 @@ jobs:
           name: platform-web-security-${{ github.sha }}-${{ github.run_id }}
           path: ${{ runner.temp }}/platform-web-image/os-scan-summary.json
           if-no-files-found: warn
+          retention-days: 3
+          overwrite: false
+  replay-materials:
+    if: github.event_name == 'workflow_dispatch' && inputs.replay_materials_only && !inputs.oci_evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BUILDKIT_IMAGE: ${{ inputs.buildkit_image }}
+      REPLAY_INPUTS_SHA256: ${{ inputs.replay_inputs_sha256 }}
+      REPLAY_CARRIER_SHA256: ${{ inputs.replay_carrier_sha256 }}
+    steps:
+      - name: Validate the platform material preflight scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'veinyyxy/TechlongSoftware'
+          test "$GITHUB_REPOSITORY_ID" = 1323312747
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_ENVIRONMENT" = 'github-hosted'
+          test "$RUNNER_ARCH" = 'X64'
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/platform-hosting-candidate.yml@refs/heads/main"
+          test "$BUILDKIT_IMAGE" = 'docker.io/moby/buildkit@sha256:a521fc1fd903a46c611c733dd692548512232fba2e0386d6055846a903d05a71'
+          [[ "$REPLAY_INPUTS_SHA256" =~ ^[0-9a-f]{64}$ && "$REPLAY_CARRIER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.19.0'
+      - name: Verify the exact platform replay materials on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          candidate_context=$(mktemp -d "$RUNNER_TEMP/platform-replay-materials-source.XXXXXX")
+          candidate_source=$(mktemp "$RUNNER_TEMP/platform-replay-materials-archive.XXXXXX")
+          trap 'rm -f "$candidate_source"' EXIT
+          git archive HEAD > "$candidate_source"
+          test "$(git get-tar-commit-id < "$candidate_source")" = "$GITHUB_SHA"
+          tar -xf "$candidate_source" -C "$candidate_context"
+          source_epoch=$(git show -s --format=%ct "$GITHUB_SHA")
+          replay_inputs="$RUNNER_TEMP/t42-replay-inputs"
+          proof_dir="$RUNNER_TEMP/platform-replay-materials-proof"
+          mkdir "$proof_dir"
+          node ops/releases/t42-replay-carrier.mjs platform ops/platform-hosting-v1/t42-replay-carrier.json \
+            "$REPLAY_CARRIER_SHA256" "$REPLAY_INPUTS_SHA256" "$replay_inputs" > "$proof_dir/carrier-intake.json"
+          node --experimental-strip-types ops/platform-hosting-v1/replay-inputs.mjs "$candidate_context" "$replay_inputs" \
+            "$proof_dir" "$candidate_source" "$GITHUB_SHA" "$source_epoch" "$REPLAY_INPUTS_SHA256" "$BUILDKIT_IMAGE"
+          node --input-type=module - "$proof_dir" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {createHash} from 'node:crypto';
+          import {appendFile, readFile, writeFile} from 'node:fs/promises';
+          import {join} from 'node:path';
+
+          const directory = process.argv[2];
+          const rawInputs = await readFile(join(directory, 'replay-inputs.json'));
+          const inputs = JSON.parse(rawInputs);
+          const intake = JSON.parse(await readFile(join(directory, 'carrier-intake.json'), 'utf8'));
+          assert.equal(intake.role, 'platform');
+          assert.equal(intake.carrierConfigSha256, process.env.REPLAY_CARRIER_SHA256);
+          assert.equal(intake.materialsSha256, inputs.materialsManifestSha256);
+          assert.equal(intake.materialFiles, inputs.checkedMaterialFiles);
+          assert.match(intake.archiveSha256, /^[a-f0-9]{64}$/);
+          assert(Number.isSafeInteger(intake.archiveBytes) && intake.archiveBytes > 0);
+          const receipt = {
+            schema: 'techlong/t42-replay-materials-preflight/v1',
+            role: 'platform',
+            repository: process.env.GITHUB_REPOSITORY,
+            repositoryId: process.env.GITHUB_REPOSITORY_ID,
+            workflowRef: process.env.GITHUB_WORKFLOW_REF,
+            runId: process.env.GITHUB_RUN_ID,
+            runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+            runnerEnvironment: process.env.RUNNER_ENVIRONMENT,
+            runnerArchitecture: process.env.RUNNER_ARCH,
+            sourceCommit: inputs.sourceCommit,
+            sourceDateEpoch: inputs.sourceDateEpoch,
+            sourceArchiveSha256: inputs.sourceArchiveSha256,
+            carrierConfigSha256: intake.carrierConfigSha256,
+            archiveSha256: intake.archiveSha256,
+            archiveBytes: intake.archiveBytes,
+            materialsManifestSha256: inputs.materialsManifestSha256,
+            replayInputsSha256: createHash('sha256').update(rawInputs).digest('hex'),
+            materialFiles: inputs.checkedMaterialFiles,
+            buildxSha256: inputs.buildxSha256,
+            buildkitManifestDigest: inputs.buildkitManifestDigest,
+            buildkitConfigDigest: inputs.buildkitConfigDigest,
+            imageBuilds: 0,
+            osScans: 0,
+          };
+          await writeFile(join(directory, 'materials-preflight.json'), JSON.stringify(receipt, null, 2) + '\n', {flag: 'wx'});
+          await appendFile(process.env.GITHUB_STEP_SUMMARY, 'Platform fixed replay materials verified. Image builds 0. OS scans 0.\n');
+          NODE
+      - name: Retain the platform material preflight receipt only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: platform-web-replay-materials-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-replay-materials-proof/materials-preflight.json
+          if-no-files-found: error
           retention-days: 3
           overwrite: false

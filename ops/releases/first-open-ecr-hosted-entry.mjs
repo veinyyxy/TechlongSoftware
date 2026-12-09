@@ -4,6 +4,7 @@ import { parseT42HostedEcrSource, runT42HostedEcrPublisher, runT42HostedEcrReade
   t42PrivateHostedEcrSourceSchema } from './first-open-ecr-hosted-job.mjs';
 import { openT42HostedSessionContext } from './first-open-ecr-hosted-session.mjs';
 import { parseT42RawEcrReview } from './first-open-ecr-raw-publication.mjs';
+import { prepareT42DirectOci, runT42DirectOciPublisher } from './first-open-ecr-direct-oci.mjs';
 
 function need(condition, code) {
   if (!condition) throw Error(`T42_ECR_HOSTED_ENTRY_${code}`);
@@ -24,7 +25,25 @@ export function loadT42HostedEntryInputs(side, env) {
     uploadBundlePath, artifactNodePath };
 }
 
-export async function runT42HostedEntry(side, env = process.env) {
+function loadDirectOciInputs(env) {
+  const { TECHLONG_T42_ECR_OCI_REVIEW_TEXT: reviewText, TECHLONG_T42_ECR_APPROVAL_SHA: approvedSha256,
+    TECHLONG_T42_ECR_PLATFORM_OCI_LAYOUT: platformLayout, TECHLONG_T42_ECR_PLATFORM_OCI_EVIDENCE: platformEvidence,
+    TECHLONG_T42_ECR_TENANT_OCI_LAYOUT: tenantLayout, TECHLONG_T42_ECR_TENANT_OCI_EVIDENCE: tenantEvidence } = env;
+  return { reviewText, approvedSha256, inputs: {
+    platform: { layout: platformLayout, evidenceDirectory: platformEvidence },
+    tenant: { layout: tenantLayout, evidenceDirectory: tenantEvidence },
+  } };
+}
+
+export async function runT42HostedEntry(side, env = process.env, directPorts) {
+  if (side === 'direct-oci-preflight') {
+    const { approvedSha256, targets } = await prepareT42DirectOci(loadDirectOciInputs(env));
+    return { side, status: 'OCI_BYTE_PREFLIGHT_VERIFIED', approvedSha256, targets: targets.map(target => ({
+      side: target.short, manifest: target.manifest, config: target.config, blobs: target.blobs.length,
+      replayInputsSha256: target.replayInputsSha256,
+    })) };
+  }
+  if (side === 'direct-oci-publisher') return runT42DirectOciPublisher(loadDirectOciInputs(env), directPorts);
   const bound = loadT42HostedEntryInputs(side, env);
   const session = await openT42HostedSessionContext({ side, source: bound.source, review: bound.review,
     approvedSha256: bound.approvedSha256, env, githubToken: bound.githubToken });

@@ -10,6 +10,7 @@ export const FORBIDDEN=Object.freeze(['TECHLONG_PLATFORM_CONTROLLER_PRIVATE_KEY'
   'AWS_WEB_IDENTITY_TOKEN_FILE','AWS_ROLE_ARN','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS',
   'VINEXT_TRUSTED_HOSTS','VINEXT_TRUST_PROXY','STRIPE_SECRET_KEY','STRIPE_WEBHOOK_SECRET']);
 export const must=(v,code)=>{if(!v)throw Error('PLATFORM_HOSTING_'+code);};
+export const canonicalBuildEpoch=/^(?:0|[1-9][0-9]{0,10})$/;
 export function assertRuntimeEnvironment(env){
   must(FORBIDDEN.every(k=>!env[k])&&env.NODE_TLS_REJECT_UNAUTHORIZED!=='0'&&
     !Object.keys(env).some(k=>/^AWS_ENDPOINT_URL/.test(k))&&Object.entries(CLOSED_BINDINGS).every(([k,v])=>!env[k]||env[k]===v),'CLOSED_RUNTIME_REQUIRED');
@@ -23,8 +24,10 @@ export function assertRuntimeEnvironment(env){
 export function buildEnvironment(env){
   // Never forward DATABASE_URL, NEXT_PUBLIC_*, AWS/Git/Cloudflare or Node overrides.
   const names=new Set(['systemroot','windir','temp','tmp','localappdata','appdata','userprofile','path']);
+  const epoch=env.SOURCE_DATE_EPOCH;
+  must(epoch===undefined||(typeof epoch==='string'&&canonicalBuildEpoch.test(epoch)),'BUILD_SOURCE_DATE_EPOCH');
   return {...Object.fromEntries(Object.entries(env).filter(([k])=>names.has(k.toLowerCase()))),
-    NODE_ENV:'production',CI:'true',GITHUB_ACTIONS:'true',...CLOSED_BINDINGS};
+    ...(epoch===undefined?{}:{SOURCE_DATE_EPOCH:epoch}),NODE_ENV:'production',CI:'true',GITHUB_ACTIONS:'true',...CLOSED_BINDINGS};
 }
 export function assertBuildChildEnvironment(env){
   const expected=buildEnvironment(env);

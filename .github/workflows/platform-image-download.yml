@@ -1,0 +1,55 @@
+name: Platform image download
+on:
+  workflow_dispatch:
+    inputs:
+      recipient_key:
+        description: X25519 public key from the image download helper
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  download:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'veinyyxy/TechlongSoftware' &&
+      github.repository_id == '1323312747' && github.repository_owner_id == '14145707' &&
+      github.actor_id == '14145707' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.19.0'
+      - name: Build and encrypt the tracked platform image
+        shell: bash
+        env:
+          RECIPIENT_KEY: ${{ inputs.recipient_key }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/github-image-download.mjs validate-key "$RECIPIENT_KEY"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          context=$(mktemp -d "$RUNNER_TEMP/platform-image-source.XXXXXX")
+          source_archive=$(mktemp "$RUNNER_TEMP/platform-image-source-archive.XXXXXX")
+          trap 'rm -f "$source_archive"' EXIT
+          git archive HEAD > "$source_archive"
+          test "$(git get-tar-commit-id < "$source_archive")" = "$GITHUB_SHA"
+          tar -xf "$source_archive" -C "$context"
+          image="techlong-platform-download:${GITHUB_SHA}"
+          docker build --platform linux/amd64 --file "$context/ops/platform-hosting-v1/Dockerfile" --tag "$image" "$context"
+          artifact_dir="$RUNNER_TEMP/platform-image-download-ciphertext"
+          mkdir "$artifact_dir"
+          docker save "$image" | gzip -n | node .github/scripts/github-image-download.mjs encrypt \
+            "$RECIPIENT_KEY" - "$artifact_dir/platform-image.tar.gz.enc"
+      - name: Retain the encrypted image only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: platform-image-download-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/platform-image-download-ciphertext/platform-image.tar.gz.enc
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          overwrite: false

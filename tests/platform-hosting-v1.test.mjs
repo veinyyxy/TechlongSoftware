@@ -30,6 +30,16 @@ test('compiler child gets no caller database, key, public override or cloud cred
   assert(!Object.values(e).some(v=>String(v).includes('private')));assert.equal(e.NEXT_PUBLIC_PLATFORM_NAME,undefined);assertBuildChildEnvironment(e);
   assert.throws(()=>assertBuildChildEnvironment({...e,DATABASE_URL:'synthetic-private'}));
 });
+test('only a canonical source epoch survives the isolated build environment',()=>{
+  assert.equal(buildEnvironment({}).SOURCE_DATE_EPOCH,undefined);
+  const env=buildEnvironment({SOURCE_DATE_EPOCH:'1795878842',OPERATIONAL_BUILD_OVERRIDE:'synthetic-false'});
+  assert.equal(env.SOURCE_DATE_EPOCH,'1795878842');
+  assert.equal(env.OPERATIONAL_BUILD_OVERRIDE,undefined);
+  assertBuildChildEnvironment(env);
+  for(const value of ['','01795878842','1795878842.0','+1795878842','1795878842\n',1795878842]){
+    assert.throws(()=>buildEnvironment({SOURCE_DATE_EPOCH:value}),/BUILD_SOURCE_DATE_EPOCH/);
+  }
+});
 for(const name of FORBIDDEN)test('candidate start rejects unreviewed '+name,()=>{
   assert.throws(()=>assertRuntimeEnvironment({[name]:'synthetic-unreviewed'}),/CLOSED_RUNTIME/);
 });

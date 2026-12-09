@@ -387,14 +387,50 @@ await assert.rejects(
   /mutually exclusive/,
 );
 
-// Reconstruct the exact J5d locked template currently deployed before the J5e
-// stable read increment, then the historical registration/CodeBuild states.
+// The executed historical templates still contain the retired scan. Restore it
+// only in these test fixtures, in its original order for the raw JSON proof.
+const historicalGlobalJanitorSchedule = {
+  Type: "AWS::Scheduler::Schedule",
+  Condition: "IsExpectedTarget",
+  DependsOn: ["SandboxScheduleGroup"],
+  Properties: {
+    Name: "global-expired-stack-scan",
+    Description: "Safety-net scan for expired Techlong Sandbox CloudFormation stacks.",
+    GroupName: { Ref: "ScheduleGroupName" },
+    ScheduleExpression: "rate(15 minutes)",
+    ScheduleExpressionTimezone: "UTC",
+    FlexibleTimeWindow: { Mode: "OFF" },
+    State: "ENABLED",
+    Target: {
+      Arn: { "Fn::GetAtt": ["JanitorFunction", "Arn"] },
+      RoleArn: { "Fn::GetAtt": ["SchedulerInvokeRole", "Arn"] },
+      Input: '{"schemaVersion":1,"action":"scan_expired_cloudformation_stacks"}',
+      RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 2 },
+    },
+  },
+};
+const historicalRendered = structuredClone(rendered);
+historicalRendered.Resources = Object.fromEntries(
+  Object.entries(historicalRendered.Resources).flatMap(([logicalId, resource]) =>
+    logicalId === "SandboxEcrRepository"
+      ? [["GlobalJanitorSchedule", historicalGlobalJanitorSchedule], [logicalId, resource]]
+      : [[logicalId, resource]],
+  ),
+);
+assert.equal(
+  canonicalTemplateSha256(historicalRendered),
+  "ccf14717e1fa8ec1ccfe453b2d96211022e0df4bf060105b7f4c3a6b98cd745a",
+  "the reconstructed template must match the original published before retirement",
+);
+
+// Reconstruct the J5d locked template before the J5e stable-read increment and
+// the earlier executed registration and CodeBuild shapes.
 const sharedCellTemplateImmutabilitySids = [
   "DenyMutableSharedCellTemplateOperation",
   "DenySharedCellTemplateDeletion",
   "DenyBuildSourceLifecycleMutation",
 ];
-const deployedJ5dLocked = structuredClone(rendered);
+const deployedJ5dLocked = structuredClone(historicalRendered);
 deployedJ5dLocked.Description =
   "Techlong AWS Sandbox bootstrap: bounded roles, TTL janitor, immutable ECR, disabled-by-default CodeBuild, and low-cost B5 receipt/epoch support resources.";
 deployedJ5dLocked.Resources.ProvisionerBoundary.Properties.PolicyDocument.Statement =
@@ -525,7 +561,7 @@ function changedResourceIds(before, after) {
     .sort();
 }
 
-const renderedBeforeSharedCellTemplatePolicy = structuredClone(rendered);
+const renderedBeforeSharedCellTemplatePolicy = structuredClone(historicalRendered);
 renderedBeforeSharedCellTemplatePolicy.Resources.CodeBuildSourceBucketPolicy.Properties.PolicyDocument.Statement =
   renderedBeforeSharedCellTemplatePolicy.Resources.CodeBuildSourceBucketPolicy.Properties.PolicyDocument.Statement.filter(
     (statement) => !sharedCellTemplateImmutabilitySids.includes(statement.Sid),
@@ -580,10 +616,15 @@ assert.deepEqual(
 assert.deepEqual(
   changedResourceIds(
     renderedBeforeSharedCellTemplatePolicy.Resources,
-    rendered.Resources,
+    historicalRendered.Resources,
   ),
   ["CodeBuildSourceBucketPolicy"],
   "J5g-a authoring preflight must add only the immutable Shared Cell template policy",
+);
+assert.deepEqual(
+  changedResourceIds(historicalRendered.Resources, rendered.Resources),
+  ["GlobalJanitorSchedule"],
+  "retirement may only remove the retired schedule from the forward template",
 );
 assert.deepEqual(
   changedResourceIds(rendered.Resources, provisionAuthorityGrant.Resources),
@@ -622,6 +663,7 @@ assert.deepEqual(
     "CodeBuildRole",
     "CodeBuildSourceBucketPolicy",
     "ExecutionRoleBoundary",
+    "GlobalJanitorSchedule",
     ...rollbackResourceChanges,
   ].sort(),
   "historical B5-I to rollback must retain the later execution-boundary hardening",
@@ -632,6 +674,7 @@ assert.deepEqual(
     "CodeBuildRole",
     "CodeBuildSourceBucketPolicy",
     "ExecutionRoleBoundary",
+    "GlobalJanitorSchedule",
     ...rollbackResourceChanges,
   ].sort(),
   "historical LifecycleReadback to rollback must retain the later execution-boundary hardening",
@@ -645,6 +688,7 @@ assert.deepEqual(
     "CodeBuildRole",
     "CodeBuildSourceBucketPolicy",
     "ExecutionRoleBoundary",
+    "GlobalJanitorSchedule",
     ...rollbackResourceChanges,
   ].sort(),
   "rollback from the temporary registration grant must also reflect its final revocation",
@@ -654,7 +698,7 @@ assert.deepEqual(
     deployedLifecycleRegistrationRevoke.Resources,
     rollback.Resources,
   ),
-  ["CodeBuildRole", "CodeBuildSourceBucketPolicy", ...rollbackResourceChanges].sort(),
+  ["CodeBuildRole", "CodeBuildSourceBucketPolicy", "GlobalJanitorSchedule", ...rollbackResourceChanges].sort(),
   "rollback from the historical final revoke must retain CodeBuild image-pull readback",
 );
 assert.deepEqual(
@@ -1558,6 +1602,13 @@ assert.ok(
 );
 assert.equal(renderedSource.includes("__JANITOR_INLINE_SOURCE__"), false);
 assert.equal(rollbackSource.includes("__JANITOR_INLINE_SOURCE__"), false);
+for (const document of [template, rendered, registrationGrant, provisionAuthorityGrant, rollback]) {
+  assert.equal(Object.hasOwn(document.Resources, "GlobalJanitorSchedule"), false);
+  assert.ok(!Object.values(document.Resources).some((resource) =>
+    resource.Type === "AWS::Scheduler::Schedule" &&
+    resource.Properties?.Name === "global-expired-stack-scan",
+  ), "Bootstrap must not recreate the retired global scan");
+}
 const renderedCanonicalHash = canonicalTemplateSha256(rendered);
 const registrationGrantCanonicalHash =
   canonicalTemplateSha256(registrationGrant);
@@ -1573,41 +1624,41 @@ const provisionAuthorityGrantRawHash = createHash("sha256")
   .update(provisionAuthorityGrantSource)
   .digest("hex");
 const rollbackRawHash = createHash("sha256").update(rollbackSource).digest("hex");
-assert.equal(Buffer.byteLength(renderedSource, "utf8"), 50_562);
+assert.equal(Buffer.byteLength(renderedSource, "utf8"), 49_901);
 assert.equal(
   renderedRawHash,
-  "13d4bcb5cc799fc54610a4398aa2cbaf13a410354eb83e720db4116ad3d71435",
+  "b80d9557e6ca4069bf9ca83106de3e4d54102b4d966258a8116ceb01d3ed8e69",
 );
 assert.equal(
   renderedCanonicalHash,
-  "ccf14717e1fa8ec1ccfe453b2d96211022e0df4bf060105b7f4c3a6b98cd745a",
+  "7ac43d36a78264d60397794dafcda75c984a59ffeab416576c9901cf6a719ec8",
 );
-assert.equal(Buffer.byteLength(registrationGrantSource, "utf8"), 50_633);
+assert.equal(Buffer.byteLength(registrationGrantSource, "utf8"), 49_972);
 assert.equal(
   registrationGrantRawHash,
-  "092e280ee02a0412bc9eb79cf9b9dacd4cb5653e2c1f3873f7b211ff39dd763e",
+  "a760b83d26e10d8ad7ad7233117c05401ad373b6bf553fd92444f91f58f0f8c2",
 );
 assert.equal(
   registrationGrantCanonicalHash,
-  "81f7764b3d0f89d6bffb2e00201d75458b51e62074af68812fa3063a0699a15c",
+  "885dd300dc22721154c0b8183b932470ed107fa4accddfe0c973e1d4abd69556",
 );
-assert.equal(Buffer.byteLength(provisionAuthorityGrantSource, "utf8"), 51_097);
+assert.equal(Buffer.byteLength(provisionAuthorityGrantSource, "utf8"), 50_436);
 assert.equal(
   provisionAuthorityGrantRawHash,
-  "669ab58bbb3ea6ca3c6adb6ccfb6304b41a3353d1548379772b96cbde4fa51ec",
+  "9e964728e60b1089dd06831e493a61aaf4569c612f284ebac8f0f89923c3e66e",
 );
 assert.equal(
   provisionAuthorityGrantCanonicalHash,
-  "21519f6e5effeb31af4aa62cfe0ee461bccae214d49a1b23aab48f06ea31a276",
+  "fbbcbec21f986b471d396b3002ac59f2982f83008e57b835108bb934c4662302",
 );
-assert.equal(Buffer.byteLength(rollbackSource, "utf8"), 34_153);
+assert.equal(Buffer.byteLength(rollbackSource, "utf8"), 33_492);
 assert.equal(
   rollbackRawHash,
-  "3c0e382d821750496d8cff7fc665158b64c1134a1122b6437314f7bcc05fb9f8",
+  "3a6b11eedbeecd4b895669d5b32871217448a74b2f12b6b715f8f6705f165921",
 );
 assert.equal(
   rollbackCanonicalHash,
-  "f877d15556b2c907eca20bf74d0ef9339f1fe8e2cb04373c950bc64668d0d7ff",
+  "f65753e3da5d7b29e65e1c814c10fe5bd6cdf88c760749b4f4034c09987bd04a",
 );
 assert.equal(canonicalTemplateSha256(renderedSource), renderedCanonicalHash);
 assert.equal(

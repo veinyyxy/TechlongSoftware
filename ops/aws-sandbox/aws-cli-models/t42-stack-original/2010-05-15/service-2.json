@@ -1,0 +1,43 @@
+{
+  "version": "2.0",
+  "metadata": {
+    "apiVersion": "2010-05-15",
+    "endpointPrefix": "cloudformation",
+    "protocol": "query",
+    "serviceFullName": "CloudFormation Original template reader",
+    "serviceId": "T42 Stack Original",
+    "signatureVersion": "v4",
+    "signingName": "cloudformation",
+    "uid": "t42-stack-original-2010-05-15",
+    "xmlNamespace": "http://cloudformation.amazonaws.com/doc/2010-05-15/"
+  },
+  "operations": {
+    "GetTemplate": {
+      "name": "GetTemplate",
+      "http": { "method": "POST", "requestUri": "/" },
+      "input": { "shape": "GetTemplateInput" },
+      "output": { "shape": "GetTemplateOutput", "resultWrapper": "GetTemplateResult" }
+    }
+  },
+  "shapes": {
+    "GetTemplateInput": {
+      "type": "structure",
+      "required": ["StackName", "TemplateStage"],
+      "members": {
+        "StackName": { "shape": "String" },
+        "ChangeSetName": { "shape": "String" },
+        "TemplateStage": { "shape": "OriginalStage" }
+      }
+    },
+    "GetTemplateOutput": {
+      "type": "structure",
+      "members": {
+        "TemplateBody": { "shape": "String" },
+        "StagesAvailable": { "shape": "StageList" }
+      }
+    },
+    "OriginalStage": { "type": "string", "enum": ["Original"] },
+    "StageList": { "type": "list", "member": { "shape": "String" } },
+    "String": { "type": "string" }
+  }
+}

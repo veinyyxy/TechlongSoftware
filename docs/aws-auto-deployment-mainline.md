@@ -2,9 +2,33 @@
 
 后续工作先遵守[执行手册：主线顺序、开窗门槛与禁止偏离](aws-auto-deployment-execution-runbook.md)。下方历史阶段文字保留追溯，不构成当前执行指令或批准。
 
-## 当前主线状态：T4.3「逐库切换与对账」前置核对进行中（2026-12-01，本机时间）
+## 当前状态：Sandbox SaaS Web、Cell 和控制库已退役
 
-**2026-12-01，本机 PowerShell Get-Date · T4.3「逐库切换与对账」前置核对进行中。** 用户已确认先切 SaaS 控制库，验收过渡状态后再切租户库。当前唯一继续点是批准本轮最多 16 次 Sandbox AWS 元数据只读，核对持久目标及控制库写入方。 [当前检查点](saas-first-open-ecs-migration-plan.md#t43-persistent-target-control-first-20261201)
+**2026-12-08（温尼伯）｜可移植性六项审核修复已完成，离线验收通过。** 两条反例在写入前拦截，控制库、会话续发和双环境 ECR 门禁已回归。唯一继续点为收到目标环境及实际操作授权后生成该环境的计划。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-portability-review-fixes-20261208)
+
+**2026-12-08（温尼伯）｜常驻部署及整套删除工具可移植化已实现，离线验收通过。** 每个环境使用一份目标配置，五组命令行验收及控制库就绪回执演练通过。唯一继续点为收到环境及实际操作授权后按新入口生成该环境的计划。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-deployment-portability-20261208)
+
+**2026-12-06（温尼伯）｜AWS 盘点工具已纳入正式运维目录。** 后续使用 `inventory-resources.mjs` 盘点 AWS 或从已有证据离线生成审核表。新清册和审核表放入独立的输出目录，同批编号可交给统一删除入口。历史回执保留，本轮 AWS 调用为零。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-resource-inventory-tool-20261206)
+
+**2026-12-04（温尼伯）｜残留资源统一删除入口已离线验收。** 后续按原审核清单编号调用 `delete-platform.mjs resources`。默认只读，用户已明确指定删除范围时用 `--apply`。角色、策略、参数及其回读共用适配器，之前的临时脚本只作为历史记录。AWS 调用为零。继续等待其余清册项目的处置决定。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-residual-unified-retirement-20261204)
+
+**2026-12-04（温尼伯）｜CA-58 至 CA-65 已删除并独立回读。** 旧 SpeedFeast 的八个 SSM 参数由一次批量请求删除，按名回读剩余零项，参数值读取为零。继续等待其余清册项目的处置决定。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-residual-ca58-ca65-20261204)
+
+**2026-12-04（温尼伯）｜CA-66 已核销。** 旧租户 ECS 集群 `cell-sandbox-1` 按准确 ARN 回读为 `INACTIVE`，活跃服务、运行和等待任务、注册实例均为零。本次 AWS 写入为零。继续等待其余项目的处置决定。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-residual-ca66-20261204)
+
+**2026-12-04（温尼伯）｜GL-45 已核销。** 同一 Sandbox 登录恢复后，两次按精确 ARN 回读旧 Cell 权限边界均返回 `NoSuchEntity`。AWS 写入为零。继续按残留清册等待其他项目的处置决定。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-residual-gl45-20261204)
+
+**2026-12-03（温尼伯）｜GL-18 已删除并独立回读。** 四区无存续栈引用后，移除旧 Cell IAM 角色及其两项内联策略。GL-45 权限边界仍在，使用数回读为零。其余项目继续按残留清册等待用户决定。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-residual-gl18-20261203)
+
+**2026-12-03（温尼伯）｜AWS 四区残留清册已提交审核。** 东京、孟买、加拿大中部、弗吉尼亚北部及全局服务合计完成 400 条 AWS CLI 资源查询并列出 126 个审核编号。已绑定旧 SpeedFeast API、两座 ECR 所属栈、共享 Worker 资源、计划删除中的 Secret 与未核实项均单列。没有 AWS 资源写入。本轮唯一继续点为等待用户按编号决定处置范围。T4.3／T4.4／T5 状态不变。 [第 6.1 节盘点记录](saas-first-open-ecs-migration-plan.md#aws-residual-inventory-20261203)
+
+**2026-12-03（温尼伯）｜正式删除入口补强。** `delete-platform.mjs apply` 已接入上次退役使用的定向清单和资源处理逻辑。下次有明确下线授权时，用最新环境配置生成一次 `plan`，确认摘要后执行 `apply`。本轮只做本地代码和离线验收。T4.3 正式逐库切换与 T4.4／T5 继续暂停。 [第 6.1 节回执](saas-first-open-ecs-migration-plan.md#platform-delete-scoped-apply-20261203)
+
+**2026-12-02（温尼伯）｜Sandbox SaaS 已核销本套环境的已确认余项，两座 ECR 保留。** 平台基础栈、ALB、旧媒体和 Buyer CDN、专属 S3 与网络、Sandbox 子域、Cell 配套、Aurora 最终快照及已核定旧 Bootstrap 配套均已删除。两座 ECR 各保留两个镜像。跨流程的共享证据和协调资源、默认 VPC 与注册根域保留。旧任务定义和两个 Secret 继续由 AWS 异步完成。当前没有剩余可提交的已核定删除。T4.3 正式逐库切换与 T4.4／T5 保持暂停。 [扩围删除及费用资源回读](saas-first-open-ecs-migration-plan.md#platform-permanent-delete-old-entry-stop-20261202)
+
+**2026-12-01（温尼伯）｜SaaS 常驻部署第 2 步已完成。** 同一私有控制库已完成 `0011–0014` 并独立回读 14 条账本。Web 与 Stripe 两套运行身份和固定 Secret、一笔合成订单及付款均已独立回读。部署入口已验证控制库就绪回执，临时 CloudShell、ENI、安全组及入站均已核销。第 3 步进行中。本地 Web 预览已生成。访问栈 IAM 补件已执行并独立回读，现有角色及权限边界准确更新，两份固定版本 RDS Secret 的读取模拟均通过。Web 云端只读发布预览已独立核对。平台仅三项 Web 变更，平台基础设施与 Cell 均为零。实际发布和现场验收清单已封存。12 月 2 日同范围只读刷新通过，IAM 固定版本权限和云端预览重新核对，原 PowerShell 私密验收会话已匹配。12 月 2 日 SaaS Web 已发布且现场验收通过。ECS 固定摘要、健康目标、域名和同一控制库已独立回读。浏览器健康与登录通过，匿名订单访问返回未授权。用户已明确恢复 T4.3 的 SaaS 控制库测试数据迁移一项。修正后的 Neon 只读盘点已通过。源库和 Sandbox RDS 只读盘点均已通过，临时访问已撤回。用户再次暂停 T4.3。两库盘点回执保留，测试数据导入及租户库切换暂停。本轮 CloudShell、ENI 和临时安全组已核销，原私有 RDS 保持。用户已明确恢复 Neon 测试数据导入。原 Neon 至当前 Sandbox RDS 的一次性数据导入、独立回读和临时入口撤回已封存并离线验收。准确导入清单已获批准。原 Neon 导出的一次尝试已用尽，停在只读阶段，未生成加密包。Neon 的 11 条只读查询已完成，套餐引用的模板版本未通过新增计划约束。保留原模板状态的修正已通过 PostgreSQL 16.14 合成演练。单条新模板状态补件已获批准。本机加密包已重封存并验证。预检第一次 STS 请求返回通用错误，本机 CLI 缓存先前已到期。操作者已刷新原 Sandbox 登录，缓存有效。准确 STS 补核与五项原预检已通过，新临时安全组就绪。导入命令在私密输入阶段停止，尚未启动 psql。临时 RDS 入站与出站已撤回。CloudShell、ENI 和临时安全组均已核销，RDS 未连接或写入。私密输入前移修正已通过离线校验。前移私密输入的新一轮清单已获批准，Sandbox 预检与临时安全组准备通过。Sandbox SaaS 控制库的 38 条旧测试记录和一条管理员凭据已提交并独立回读。本轮临时入站、出站、CloudShell、ENI 和安全组已全部核销。T4.3 正式逐库切换与 T4.4／T5 仍暂停。该导入批次已无待执行的云操作。 [迁移检查点](saas-first-open-ecs-migration-plan.md#t43-sandbox-control-test-data-20261202) [SaaS 部署检查点](saas-first-open-ecs-migration-plan.md#platform-live-deploy-web-step3-local-preview-20261201)
+
+**2026-12-01 · T4.3 原暂停记录。** 原 16 次读证清单仍未执行，保留供追溯。12 月 2 日仅恢复 SaaS 控制库测试数据迁移。 [暂停记录](saas-first-open-ecs-migration-plan.md#t43-pause-20261201)
 
 **此前进度与历史回执。**
 

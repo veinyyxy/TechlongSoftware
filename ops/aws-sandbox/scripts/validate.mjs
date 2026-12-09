@@ -524,14 +524,12 @@ if (bootstrap) {
   );
 
   const group = resources.SandboxScheduleGroup?.Properties;
-  const schedule = resources.GlobalJanitorSchedule?.Properties;
   check(group?.Name?.Ref === "ScheduleGroupName", "Scheduler group must use its fixed parameter");
-  check(schedule?.GroupName?.Ref === "ScheduleGroupName", "global scan must use the sandbox group");
-  check(schedule?.ScheduleExpression === "rate(15 minutes)", "Janitor scan must run every 15 minutes");
-  check(schedule?.FlexibleTimeWindow?.Mode === "OFF", "Janitor flexible time window must be off");
   check(
-    schedule?.Target?.RoleArn?.["Fn::GetAtt"]?.[0] === "SchedulerInvokeRole",
-    "global scan must use the bounded Scheduler invoke role",
+    !Object.hasOwn(resources, "GlobalJanitorSchedule") &&
+      !Object.values(resources).some((resource) => resource.Type === "AWS::Scheduler::Schedule" &&
+        resource.Properties?.Name === "global-expired-stack-scan"),
+    "Sandbox Bootstrap must not recreate the retired global Janitor scan",
   );
   check(
     resources.SchedulerInvokeRole?.Properties?.AssumeRolePolicyDocument?.Statement?.[0]

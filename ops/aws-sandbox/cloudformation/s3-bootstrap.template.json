@@ -426,29 +426,6 @@
         ]
       }
     },
-    "GlobalJanitorSchedule": {
-      "Type": "AWS::Scheduler::Schedule",
-      "Condition": "IsExpectedTarget",
-      "DependsOn": ["SandboxScheduleGroup"],
-      "Properties": {
-        "Name": "global-expired-stack-scan",
-        "Description": "Safety-net scan for expired Techlong Sandbox CloudFormation stacks.",
-        "GroupName": { "Ref": "ScheduleGroupName" },
-        "ScheduleExpression": "rate(15 minutes)",
-        "ScheduleExpressionTimezone": "UTC",
-        "FlexibleTimeWindow": { "Mode": "OFF" },
-        "State": "ENABLED",
-        "Target": {
-          "Arn": { "Fn::GetAtt": ["JanitorFunction", "Arn"] },
-          "RoleArn": { "Fn::GetAtt": ["SchedulerInvokeRole", "Arn"] },
-          "Input": "{\"schemaVersion\":1,\"action\":\"scan_expired_cloudformation_stacks\"}",
-          "RetryPolicy": {
-            "MaximumEventAgeInSeconds": 3600,
-            "MaximumRetryAttempts": 2
-          }
-        }
-      }
-    },
     "SandboxEcrRepository": {
       "Type": "AWS::ECR::Repository",
       "Condition": "IsExpectedTarget",

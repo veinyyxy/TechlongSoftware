@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,rm,rmdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {load} from 'js-yaml';
 import {imageReceipt,verifyReceipt,main} from '../ops/platform-hosting-v1/image-artifact.mjs';
 import {lockedImageFoundation,IMAGE_FOUNDATION as S} from '../ops/platform-hosting-v1/image-foundation.mjs';
 import {WEB_DATABASE_PROFILE as D,WEB_DATABASE_CATALOG_SQL} from '../ops/platform-hosting-v1/database-profile.mjs';
 import {checkCandidateScan,scanCandidate} from '../ops/platform-hosting-v1/security-scan.mjs';
+import {platformReplayDockerfile,preparePlatformReplay} from '../ops/platform-hosting-v1/replay-inputs.mjs';
 const context={CI:'true',GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'veinyyxy/TechlongSoftware',GITHUB_EVENT_NAME:'push',
   GITHUB_REF:'refs/heads/main',GITHUB_RUN_ATTEMPT:'1',GITHUB_SHA:'a'.repeat(40),GITHUB_RUN_ID:'123456789'};
 const inspect=[{Id:'sha256:'+'b'.repeat(64),Os:'linux',Architecture:'amd64',Config:{User:'node',WorkingDir:'/app',
@@ -96,8 +98,10 @@ test('first main push uploads the legacy archive only with explicit private visi
   assert.deepEqual(w.permissions,{contents:'read'});assert.equal(w.jobs.candidate.environment,undefined);
   const exportStep=w.jobs.candidate.steps.find(s=>s.name?.startsWith('Export the checked'));
   assert.match(exportStep.if,/github.run_attempt == 1/);assert.match(exportStep.if,/github.event_name == 'push'/);
-  const [upload,scanEvidence,...extraUploads]=w.jobs.candidate.steps.filter(s=>s.uses?.startsWith('actions/upload-artifact@'));
-  assert.deepEqual(extraUploads,[]);
+  const uploads=w.jobs.candidate.steps.filter(s=>s.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(uploads.length,3);
+  const upload=uploads.find(s=>s.with.name.startsWith('platform-web-image-'));
+  const scanEvidence=uploads.find(s=>s.with.name.startsWith('platform-web-security-'));
   assert.equal(upload.if,"github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && "
     + "github.event.repository.visibility == 'private' && toJSON(github.event.repository.private) == 'true'");
   assert.match(upload.with.name,/^platform-web-image-/);
@@ -106,6 +110,105 @@ test('first main push uploads the legacy archive only with explicit private visi
   assert.equal(scanEvidence.if,"always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1");
   assert.equal(scanEvidence.with.path,'${{ runner.temp }}/platform-web-image/os-scan-summary.json');
   assert.doesNotMatch(w.jobs.candidate.steps.map(s=>s.run??'').join('\n'),/docker push|configure-aws|aws ecr|id-token|secrets\./);
+});
+
+test('manual OCI evidence gates one build and uploads only explicit manifest and receipt files',async()=>{
+  const w=load(await readFile(new URL('../.github/workflows/platform-hosting-candidate.yml',import.meta.url),'utf8'));
+  const job=w.jobs.candidate;
+  const inputs=w.on.workflow_dispatch.inputs;
+  assert.deepEqual(Object.keys(inputs),['oci_evidence','buildkit_image','replay_inputs_sha256','replay_materials_only','replay_carrier_sha256']);
+  assert.equal(inputs.oci_evidence.type,'boolean');
+  assert.equal(inputs.oci_evidence.default,false);
+  assert.equal(inputs.buildkit_image.type,'string');
+  assert.equal(inputs.replay_inputs_sha256.type,'string');
+  assert.equal(inputs.replay_materials_only.type,'boolean');
+  assert.equal(inputs.replay_materials_only.default,false);
+  assert.equal(inputs.replay_carrier_sha256.type,'string');
+  assert.equal(job.if,"github.event_name != 'workflow_dispatch' || (inputs.oci_evidence && !inputs.replay_materials_only)");
+  assert.equal(job.env.OCI_EVIDENCE,"${{ github.event_name == 'workflow_dispatch' && inputs.oci_evidence }}");
+  const guard=job.steps.find(s=>s.name?.startsWith('Validate the manual'));
+  assert.equal(guard.if,"env.OCI_EVIDENCE == 'true'");
+  for(const part of ['veinyyxy/TechlongSoftware','refs/heads/main','"$GITHUB_RUN_ATTEMPT" = 1',
+    'moby/buildkit@sha256:a521fc1fd903a46c611c733dd692548512232fba2e0386d6055846a903d05a71','REPLAY_INPUTS_SHA256','REPLAY_CARRIER_SHA256']){
+    assert(guard.run.includes(part));
+  }
+  const build=job.steps.find(s=>s.name?.startsWith('Build exact tracked sources')).run;
+  assert.equal(build.match(/locked_docker buildx build/g)?.length,1);
+  for(const part of ['--platform linux/amd64','type=oci,dest=$layout,tar=false','type=docker,dest=',
+    '--provenance=false --sbom=false','docker load --input','first-open-ecr-oci-evidence.mjs inspect','OCI_RUNTIME_IMAGE=',
+    't42-replay-inputs','git show -s --format=%ct "$GITHUB_SHA"','--build-arg "SOURCE_DATE_EPOCH=$source_epoch"',
+    '--no-cache --network none','buildkitConfigDigest','buildx rm --force','compression-level=6',
+    'rewrite-timestamp=true','--build-context "replay-inputs=$replay_inputs/platform"']){
+    assert(build.includes(part));
+  }
+  const loader=build.indexOf('t42-replay-carrier.mjs platform ops/platform-hosting-v1/t42-replay-carrier.json');
+  const prepare=build.indexOf('ops/platform-hosting-v1/replay-inputs.mjs');
+  assert(loader>build.indexOf('if [[ "$OCI_EVIDENCE" != '));
+  assert(loader<prepare&&prepare<build.indexOf('install -m 0555'));
+  const hostChecks=job.steps.filter(s=>s.run?.startsWith('npm ci')||s.name?.startsWith('Hosting contracts')||s.name?.startsWith('Typecheck'));
+  assert.equal(hostChecks.length,4);
+  assert(hostChecks.every(step=>step.if==="env.OCI_EVIDENCE != 'true'"));
+  const smokeSteps=job.steps.filter(s=>s.run?.includes('docker run'));
+  assert.equal(smokeSteps.length,3);
+  for(const step of smokeSteps)assert.match(step.run,/--network none.*OCI_RUNTIME_IMAGE/);
+  const scan=job.steps.find(s=>s.name?.startsWith('Fresh OS HIGH'));
+  assert.match(scan.run,/checkCandidateScan\(report, db, imageConfigDigest\)/);
+  assert.match(scan.run,/first-open-ecr-oci-evidence\.mjs inspect/);
+  assert.equal(scan.id,'os_scan');
+  assert.equal(scan['continue-on-error'],undefined);
+  const seal=job.steps.find(s=>s.name?.startsWith('Seal exact OCI manifest'));
+  assert.match(seal.run,/first-open-ecr-oci-evidence\.mjs record/);
+  assert.match(seal.run,/replayInputsSha256: createHash\('sha256'\)\.update\(replayInputs\)/);
+  assert.match(seal.if,/!cancelled\(\).*steps\.os_scan\.outcome == 'failure'/);
+  const upload=job.steps.find(s=>s.with?.name?.startsWith('platform-web-oci-evidence-'));
+  assert.equal(upload.if,"${{ !cancelled() && steps.oci_record.outcome == 'success' }}");
+  assert.equal(upload.with['if-no-files-found'],'error');
+  assert.deepEqual(upload.with.path.trim().split('\n').map(p=>p.split('/').at(-1)),[
+    'oci-manifest.json','oci-receipt.json','os-scan.json','os-scan-summary.json','self-check.json','replay-inputs.json',
+  ]);
+  assert(job.steps.indexOf(scan)<job.steps.indexOf(seal));
+  assert(job.steps.indexOf(seal)<job.steps.indexOf(upload));
+});
+
+test('materials-only dispatch verifies the same Git archive and carrier before producing one receipt',async()=>{
+  const w=load(await readFile(new URL('../.github/workflows/platform-hosting-candidate.yml',import.meta.url),'utf8'));
+  const job=w.jobs['replay-materials'];
+  assert.equal(job.if,"github.event_name == 'workflow_dispatch' && inputs.replay_materials_only && !inputs.oci_evidence");
+  assert.equal(job['runs-on'],'ubuntu-24.04');
+  assert.equal(job['timeout-minutes'],10);
+  assert.equal(job.environment,undefined);
+  assert.deepEqual(w.permissions,{contents:'read'});
+  const verify=job.steps.find(s=>s.name?.startsWith('Verify the exact'));
+  assert.match(verify.run,/git get-tar-commit-id/);
+  assert.match(verify.run,/replay_inputs="\$RUNNER_TEMP\/t42-replay-inputs"/);
+  const loadCarrier=verify.run.indexOf('t42-replay-carrier.mjs platform ops/platform-hosting-v1/t42-replay-carrier.json');
+  const verifyInputs=verify.run.indexOf('ops/platform-hosting-v1/replay-inputs.mjs');
+  assert(loadCarrier>=0&&loadCarrier<verifyInputs);
+  assert.match(verify.run,/intake\.materialsSha256, inputs\.materialsManifestSha256/);
+  assert.match(verify.run,/imageBuilds: 0,\s*osScans: 0/);
+  assert.doesNotMatch(job.steps.map(step=>step.run??'').join('\n'),/docker (?:build|run|load)|buildx (?:create|build)|\btrivy\b|configure-aws|secrets\./);
+  const uploads=job.steps.filter(step=>step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(uploads.length,1);
+  assert.equal(uploads[0].with.path,'${{ runner.temp }}/platform-replay-materials-proof/materials-preflight.json');
+});
+
+test('the fixed replay recipe refuses altered install points and absent runner inputs',async()=>{
+  const tracked=await readFile(new URL('../ops/platform-hosting-v1/Dockerfile',import.meta.url),'utf8');
+  const recipe=platformReplayDockerfile(tracked);
+  assert.equal(recipe.match(/apk --no-network --repositories-file/g)?.length,2);
+  assert.equal(recipe.match(/npm ci --offline --cache/g)?.length,2);
+  assert.match(recipe,/source=fonts,target=\/app\/\.vinext\/fonts,ro node/);
+  assert.match(recipe,/^ARG SOURCE_DATE_EPOCH$/m);
+  assert.match(recipe,/^CMD \["node", "ops\/platform-hosting-v1\/start\.mjs"\]$/m);
+  assert.doesNotMatch(recipe,/^RUN npm ci|apk --allow-untrusted|^#\s*syntax\s*=/m);
+  assert.throws(()=>platformReplayDockerfile(`${tracked}\nRUN apk upgrade --no-cache\n`),/REPLAY_DOCKERFILE_CONTRACT/);
+  const missing=await mkdtemp(path.join(tmpdir(),'platform-replay-missing-'));
+  try{
+    await assert.rejects(()=>preparePlatformReplay({sourcePath:fileURLToPath(new URL('../',import.meta.url)),stagingPath:missing,
+      outputPath:missing,sourceCommit:'1'.repeat(40),sourceDateEpoch:'1795878842',materialSha:'2'.repeat(64)}),/ENOENT/);
+  }finally{
+    await rmdir(missing);
+  }
 });
 
 function scanned(){return {report:{ArtifactName:inspect[0].Id,ArtifactType:'container_image',
