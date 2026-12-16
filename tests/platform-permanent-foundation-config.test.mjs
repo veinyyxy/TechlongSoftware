@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildPermanentFoundationConfig } from "../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs";
+import { readPermanentTarget, validateFoundationPrepareTarget } from "../ops/platform-hosting-deploy-v1/permanent-target.mjs";
 import { hash } from "../ops/temporary-idle/environment-cfn.mjs";
 
 const script = fileURLToPath(new URL("../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs", import.meta.url));
@@ -183,3 +184,59 @@ for (const [label, change, code] of rejectedInputs) {
     assert.throws(() => buildPermanentFoundationConfig(input, now), new RegExp(code + "$"));
   });
 }
+
+async function targetExample() {
+  return JSON.parse(await readFile(new URL("../ops/platform-hosting-deploy-v1/target.example.json", import.meta.url), "utf8"));
+}
+
+test("foundation preparation allows unpinned resources while foundation:config requires all resource pins", async () => {
+  const target = await targetExample();
+  const ready = readPermanentTarget(target);
+  for (const field of ["hostedZoneId", "certificateArn", "trustStoreArn"]) target.edge[field] = null;
+  Object.assign(target.rds.ca.pin, { arn: null, versionId: null });
+  target.rds.ca.sha256 = null;
+  const preparation = validateFoundationPrepareTarget(target);
+  assert.equal(preparation.owner, ready.owner);
+  assert.deepEqual(preparation.edge, target.edge);
+  assert.deepEqual(preparation.rds.ca, target.rds.ca);
+  assert.throws(() => readPermanentTarget(target), error => {
+    assert.equal(error.message, "PLATFORM_TARGET_DOMAIN_OR_EDGE");
+    assert.deepEqual(error.issues.map(item => item.field), ["edge.hostedZoneId", "edge.certificateArn",
+      "rds.ca.sha256", "rds.ca.pin.arn", "rds.ca.pin.versionId"]);
+    return true;
+  });
+});
+
+test("the configuration CLI reports separate actionable errors without exposing supplied data", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "techlong-foundation-target-diagnostics-"));
+  const targetFile = join(directory, "target.json");
+  t.after(async () => {
+    await rm(targetFile, { force: true });
+    await rmdir(directory);
+  });
+  const target = await targetExample();
+  target.edge.certificateArn = target.edge.certificateArn.replace(target.region, "us-east-1");
+  target.edge.domain = "PRIVATE_VALUE_MUST_NOT_BE_PRINTED";
+  target.rds.ca.pin.arn = target.rds.ca.pin.arn.replace(target.account, "000000000999");
+  target.rds.ca.pin.versionId = "short";
+  target.roles.webExecution = null;
+  target.network.publicSubnets[0].cidrBlock = target.network.databaseSubnets[0].cidrBlock;
+  const expectedFields = ["roles.webExecution", "edge.domain", "edge.certificateArn", "network.databaseSubnets.0.cidrBlock",
+    "rds.ca.pin.arn", "rds.ca.pin.versionId"];
+  assert.throws(() => validateFoundationPrepareTarget(target), error => {
+    assert.equal(error.message, "PLATFORM_TARGET_VALIDATION");
+    assert.deepEqual(error.issues.map(item => item.field), expectedFields);
+    return true;
+  });
+  await writeFile(targetFile, JSON.stringify(target));
+  await assert.rejects(exec(process.execPath, [script, directory]), error => {
+    const output = JSON.parse(error.stderr);
+    assert.equal(output.code, "PLATFORM_TARGET_ROLE_ARNS");
+    assert.equal(output.awsRequests, 0);
+    assert.deepEqual(output.issues.map(item => item.field), expectedFields);
+    assert.ok(output.issues.every(item => item.reason && item.fix));
+    assert.doesNotMatch(error.stderr, /PRIVATE_VALUE_MUST_NOT_BE_PRINTED/);
+    return true;
+  });
+  await assert.rejects(access(join(directory, "deploy.json")), { code: "ENOENT" });
+});

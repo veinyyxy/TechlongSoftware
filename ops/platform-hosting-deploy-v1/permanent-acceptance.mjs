@@ -1,9 +1,11 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs';
 import { assertWebCandidateSecretPin } from '../aws-sandbox/first-open-web-iam-candidate.mjs';
 import { hasSharedWebDatabaseLogins } from '../aws-sandbox/first-open-shared-install-candidate.mjs';
+import { bindPermanentFirstOpenEnvironment } from './permanent-first-open-environment.mjs';
 import { assertPlatformHealth, assertPlatformLogin } from '../platform-hosting-v1/smoke.mjs';
 import { platformPublicOrigin, PUBLIC_ORIGIN } from '../platform-hosting-v1/ingress.mjs';
 import { targetSecretPin, targetStackId } from './permanent-target.mjs';
+import { permanentPurchaseDigest } from './permanent-purchase.mjs';
 import { planFirstOpenRds0014 } from '../../scripts/apply-reviewed-first-open-rds-0014.ts';
 import {
   FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE, FIRST_OPEN_SHARED_RDS_ENGINE_VERSION, FIRST_OPEN_SHARED_RDS_INSTANCE_ID,
@@ -55,7 +57,9 @@ export function validateControlReceiptTarget(receipt, target, control) {
   const { scope } = target;
   requireEvidence(receipt.schema === CONTROL_RECEIPT_SCHEMA && hash(receipt.scope ?? null) === hash(controlReceiptScope(scope)) &&
     targetStackId(scope, scope.stackName, receipt.stackId) && (!target.stackIds || receipt.stackId === target.stackIds.platform) &&
-    receipt.instance?.identifier === target.rds.identifier && control && receipt.instance.host === control.host &&
+    receipt.instance?.identifier === target.rds.identifier && control &&
+    isFirstOpenSharedRdsEndpoint(receipt.instance.host, target.rds.identifier, scope.region) &&
+    (!control.host || receipt.instance.host === control.host) &&
     receipt.database === control.database && hash(receipt.logins ?? null) === hash(control.logins), 'CONTROL_RECEIPT_TARGET');
 }
 
@@ -76,9 +80,9 @@ export async function bindControlReceipt({ receipt, scope, environment, control,
     (target ? isFirstOpenSharedRdsEndpoint(host, identifier, region) : isFirstOpenSharedRdsEndpoint(host)) &&
     port === 5432 && engineVersion === FIRST_OPEN_SHARED_RDS_ENGINE_VERSION &&
     publiclyAccessible === false, 'CONTROL_INSTANCE_BINDING');
-  const logins = databaseLogins(scope, control, false, target);
+  const logins = databaseLogins(scope, control, Boolean(target?.firstOpen), target);
   const evidence = receipt.evidence;
-  requireEvidence(control.host === host && control.database === FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE &&
+  requireEvidence((control.host === host || target && control.host === undefined) && control.database === FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE &&
     receipt.database === control.database && hash(receipt.logins ?? null) === hash(logins) &&
     [evidence?.databaseSwitchSha256, evidence?.migration0014ReadbackSha256, evidence?.secretBindingsSha256]
       .every(value => typeof value === 'string' && digest.test(value)) && evidence.secretBindingsSha256 === hash(logins),
@@ -93,7 +97,29 @@ export async function bindControlReceipt({ receipt, scope, environment, control,
   requireEvidence(plan.engine === 160014 && plan.database === receipt.database && planSha256 === migration.planSha256 &&
     hash(migration.migration ?? null) === hash([plan.migration.filename, plan.migration.checksum]), 'CONTROL_MIGRATION_BINDING');
   const { databaseSwitchSha256, migration0014ReadbackSha256, secretBindingsSha256 } = evidence;
+  let firstOpenEnvironment;
+  let purchaseReady = false;
+  let lifecycleReady = false;
+  if (target?.firstOpen) {
+    const published = receipt.deploymentEnvironment;
+    firstOpenEnvironment = bindPermanentFirstOpenEnvironment(target, environment, published?.id);
+    requireEvidence(published?.key === scope.environment && published.status === 'active' &&
+      hash(published.firstOpenEnvironment ?? null) === hash(firstOpenEnvironment) &&
+      evidence.firstOpenEnvironmentSha256 === hash(firstOpenEnvironment), 'CONTROL_FIRST_OPEN_ENVIRONMENT');
+    if (target.firstOpen.stripe) {
+      requireEvidence(evidence.portablePurchaseSha256 === permanentPurchaseDigest(target, firstOpenEnvironment), 'CONTROL_PURCHASE_BINDING');
+      purchaseReady = true;
+    }
+    if (target.firstOpen.enabled === true) {
+      requireEvidence(evidence.firstOpenLifecycleSha256 === hash({ version: 'lifecycle/v2', environment: firstOpenEnvironment }),
+        'CONTROL_OPENING_LIFECYCLE_BINDING');
+      lifecycleReady = true;
+    }
+  }
   return { receiptSha256: hash(receipt), record: approvedRecord(receipt.record),
+    ...(firstOpenEnvironment && { firstOpenEnvironment }),
+    ...(purchaseReady && { purchaseReady }),
+    ...(lifecycleReady && { lifecycleReady }),
     evidence: { databaseSwitchSha256, migration0014ReadbackSha256, secretBindingsSha256 } };
 }
 

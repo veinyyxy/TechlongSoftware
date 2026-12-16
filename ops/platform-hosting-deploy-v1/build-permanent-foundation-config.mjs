@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { renderFirstOpenDedicatedNetwork } from "../aws-sandbox/first-open-shared-dedicated-network.mjs";
 import { hash } from "../temporary-idle/environment-cfn.mjs";
-import { readPermanentTarget, TARGET_SCHEMA, targetReleaseInputs } from "./permanent-target.mjs";
+import { readPermanentTarget, targetReleaseInputs } from "./permanent-target.mjs";
+import { checkFoundationPreparationReceipt, foundationPreparationReceipt } from "./foundation-prepare-receipt.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -53,7 +54,7 @@ function readTarget(target) {
   requireFact(resourceId("vpc", network?.vpcId) && resourceId("igw", network.internetGatewayId) &&
     resourceId("rtb", network.mainRouteTableId) && typeof network.vpcCidr === "string" &&
     Array.isArray(network.existingSubnets) && Array.isArray(network.publicSubnets) && Array.isArray(network.databaseSubnets), "NETWORK_TARGET");
-  requireFact(matches(certificatePattern, edge?.certificateArn) && matches(trustPattern, edge?.trustStoreArn) &&
+  requireFact(matches(certificatePattern, edge?.certificateArn) && (edge?.trustStoreArn == null || matches(trustPattern, edge.trustStoreArn)) &&
     matches(/^[A-Z0-9]{4,32}$/, edge?.hostedZoneId), "EDGE_TARGET");
   requireFact(matches(kmsPattern, databases?.kmsKeyArn), "KMS_TARGET");
   requireFact(matches(digestPattern, basisSha256?.platform) && matches(digestPattern, basisSha256?.cell), "ORIGINAL_DIGESTS");
@@ -78,7 +79,7 @@ function readScope({ network, edge, databases }) {
     ["gateways", "ec2", "describe-vpc-endpoints", { Filters: [vpcFilter, { Name: "vpc-endpoint-type", Values: ["Gateway"] },
       { Name: "service-name", Values: gatewayServices.map(gatewayName) }], MaxResults: 100 }],
     ["certificate", "acm", "describe-certificate", { CertificateArn: edge.certificateArn }],
-    ["trust", "elbv2", "describe-trust-stores", { TrustStoreArns: [edge.trustStoreArn] }],
+    ...(edge.trustStoreArn ? [["trust", "elbv2", "describe-trust-stores", { TrustStoreArns: [edge.trustStoreArn] }]] : []),
     ["zone", "route53", "get-hosted-zone", { Id: edge.hostedZoneId }],
     ["kms", "kms", "describe-key", { KeyId: databases.kmsKeyArn }],
   ].map(([key, service, action, input]) => ({ key, service, action, input }));
@@ -143,17 +144,17 @@ function checkedNetwork(target, results, observedAtUtc) {
 
 function checkedEdge(target, results, observedAtUtc, now) {
   const certificate = results.certificate.Certificate;
-  const trust = single(results.trust.TrustStores, "TRUST_STORE");
+  const trust = target.trustStoreArn && single(results.trust.TrustStores, "TRUST_STORE");
   const zone = results.zone.HostedZone;
   requireFact(certificate?.CertificateArn === target.certificateArn && certificate.Status === "ISSUED" &&
     Array.isArray(certificate.SubjectAlternativeNames) && certificate.SubjectAlternativeNames.includes("*." + hostedZoneName.slice(0, -1)) &&
     Date.parse(certificate.NotAfter) > now, "CERTIFICATE");
-  requireFact(trust?.TrustStoreArn === target.trustStoreArn && trust.Status === "ACTIVE" &&
+  requireFact(!target.trustStoreArn || trust?.TrustStoreArn === target.trustStoreArn && trust.Status === "ACTIVE" &&
     Number.isSafeInteger(trust.NumberOfCaCertificates) && trust.NumberOfCaCertificates > 0, "TRUST_STORE");
   requireFact(zone?.Id === "/hostedzone/" + target.hostedZoneId && zone.Name === hostedZoneName &&
     zone.Config?.PrivateZone === false, "HOSTED_ZONE");
   return { certificateArn: target.certificateArn, certificateStatus: certificate.Status,
-    certificateNames: certificate.SubjectAlternativeNames, trustStoreArn: target.trustStoreArn, hostedZoneId: target.hostedZoneId,
+    certificateNames: certificate.SubjectAlternativeNames, ...(target.trustStoreArn && { trustStoreArn: target.trustStoreArn }), hostedZoneId: target.hostedZoneId,
     evidenceSha256: hash({ observedAtUtc, certificate, trust, zone }) };
 }
 
@@ -177,13 +178,16 @@ function checkedBasis(basis, basisSha256) {
   }));
 }
 
-export function buildPermanentFoundationConfig({ target, observations, handoff, basis, controlReceipt }, now = Date.now()) {
-  if (target?.schema === TARGET_SCHEMA) {
+const isPortableTarget = target => target?.schema !== undefined || target?.mode !== undefined || target?.account !== undefined;
+
+export function buildPermanentFoundationConfig({ target, observations, handoff, basis, controlReceipt, foundationPreparation }, now = Date.now()) {
+  if (isPortableTarget(target)) {
     const reviewed = readPermanentTarget(target);
     targetReleaseInputs(target, reviewed);
     renderFirstOpenDedicatedNetwork({ ...reviewed.network, dnsSupport: true, dnsHostnames: true, existingSubnets: [] }, reviewed);
     return { target, scope: reviewed.scope, coordinationTableId: reviewed.coordinationTableId,
-      ...(controlReceipt && { controlReceipt }) };
+      ...(controlReceipt && { controlReceipt }),
+      ...(foundationPreparation && { foundationPreparation: checkFoundationPreparationReceipt(foundationPreparation, reviewed) }) };
   }
   const reviewed = readTarget(target);
   const { observedAtUtc, results } = observations ?? {};
@@ -229,7 +233,7 @@ const materialFiles = {
   "cell-original": "cell-original.json",
   out: "deploy.json",
 };
-const readJson = async path => JSON.parse(await readFile(path, "utf8"));
+const readJson = async path => JSON.parse((await readFile(path, "utf8")).replace(/^\uFEFF/, ""));
 
 async function main(args) {
   if (args.length === 1 && args[0] === "--help") return { usage, materialFiles, awsRequests: 0 };
@@ -247,7 +251,7 @@ async function main(args) {
   }
   requireFact(paths.target, "ARGUMENTS");
   const target = await readJson(paths.target);
-  if (target.schema === TARGET_SCHEMA) {
+  if (isPortableTarget(target)) {
     requireFact(!scopeOnly || values.out === undefined, "ARGUMENTS");
     const reviewed = readPermanentTarget(target);
     if (scopeOnly) return { account: reviewed.scope.account, region: reviewed.scope.region, names: reviewed.names,
@@ -257,7 +261,10 @@ async function main(args) {
     const controlReceipt = receiptPath ? await readJson(receiptPath).catch(error => {
       if (error.code !== "ENOENT" || paths["control-readiness"]) throw error;
     }) : undefined;
-    const config = buildPermanentFoundationConfig({ target, controlReceipt });
+    const foundationPreparation = directory === undefined ? undefined : await readJson(resolve(directory, foundationPreparationReceipt)).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    const config = buildPermanentFoundationConfig({ target, controlReceipt, foundationPreparation });
     await writeFile(paths.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: paths.out, awsRequests: 0 };
   }
@@ -286,7 +293,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       ({ ENOENT: "INPUT_OR_OUTPUT_PATH_MISSING", EEXIST: "OUTPUT_EXISTS", ERR_PARSE_ARGS_UNKNOWN_OPTION: "ARGUMENTS",
         ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL: "ARGUMENTS", ERR_PARSE_ARGS_INVALID_OPTION_VALUE: "ARGUMENTS" }[error?.code] ??
         (error instanceof SyntaxError ? "INVALID_JSON" : "BUILD_FAILED"));
-    console.error(JSON.stringify({ outcome: "FOUNDATION_CONFIG_REJECTED", code, awsRequests: 0 }));
+    console.error(JSON.stringify({ outcome: "FOUNDATION_CONFIG_REJECTED", code, awsRequests: 0,
+      ...(Array.isArray(error?.issues) && { issues: error.issues }) }));
     process.exitCode = 1;
   }
 }

@@ -11,31 +11,34 @@ import { clearFirstOwnerPassword } from "../../lib/deployments/execution/control
 import type { SaaSControlPayloadCompilerPort, SaaSControlPort, TenantExternalOperationFence } from "../../lib/deployments/execution/contracts.ts";
 import { deriveExpressFirstOwnerPassword } from "../../lib/deployments/execution/express-first-owner-derive.ts";
 import { canonicalJson, sha256Hex } from "../../lib/deployments/execution/hash.ts";
-import { tenantRuntimeSecretExactJsonKeys } from "../../lib/deployments/execution/tenant-aws-one-shot-adapters.ts";
+import { tenantRuntimeManagementSecretExactJsonKeys, tenantRuntimeSecretExactJsonKeys } from "../../lib/deployments/execution/tenant-aws-one-shot-adapters.ts";
 import { deriveTenantRuntimeSecretName } from "../../lib/deployments/execution/tenant-database.ts";
 import { validateConfigurationSchema, type TemplateConfiguration } from "../../lib/templates/validation.ts";
-import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, isFirstOpenRuntimeRole,
+import { FIRST_OPEN_TASK_ACCOUNT as legacyAccount, FIRST_OPEN_TASK_REGION as legacyRegion, isFirstOpenRuntimeRole,
   type FirstOpenRuntimeIdentity } from "./first-open-task-identity.ts";
 import { createFirstOpenHttpsHandler, isFirstOpenPrivateV4, type FirstOpenAwsRouting } from "./first-open-https-scope.ts";
 import { firstOpenSharedAlbDnsName, firstOpenTenantHostname as hostPattern, lookupFirstOpenV4, resolveFirstOpenSharedAlbV4,
   type FirstOpenAddressLookup as Resolve } from "./first-open-shared-alb.ts";
+import { createFirstOpenDirectControlTransport } from "./first-open-direct-control-transport.ts";
+import { isFirstOpenTenantHostname, type FirstOpenEnvironmentScope } from "./first-open-environment.ts";
+import tenantManagementTls from "./tenant-management-tls.cjs";
 
 type Task = Pick<FirstOpenRuntimeIdentity, "roleArn" | "credentials">;
 type SecretPin = { arn: string; versionId: string };
+export type FirstOpenApplicationSecretPin = SecretPin & { managementTlsFingerprintSha256?: string };
 export type FirstOpenRdsControlCredentialPin = SecretPin & {
   subject: string;
   signingPublicKeySha256: string;
-  clientCertificateSha256: string;
-  clientCaSha256: string;
+  clientCertificateSha256?: string;
+  clientCaSha256?: string;
 };
 type KeyMaterial = { signingPrivateKeyPem: string; signingPublicKeyPem: string; clientCertificatePem: string; clientPrivateKeyPem: string; clientCaPem: string };
 type ReadSecret = (request: GetSecretValueCommand, signal: AbortSignal) => Promise<GetSecretValueCommandOutput>;
 type Request = (options: RequestOptions, receive: (response: IncomingMessage) => void) => ClientRequest;
-const baseDomain = "sandbox.techlong.cloud";
+const legacyBaseDomain = "sandbox.techlong.cloud";
 const albPattern = /^internal-[a-z0-9-]{2,128}\.ca-central-1\.elb\.amazonaws\.com$/;
 const hash = /^[a-f0-9]{64}$/;
 const version = /^[A-Za-z0-9-]{32,64}$/;
-const secretPrefix = `arn:aws:secretsmanager:${region}:${account}:secret:`;
 const keyNames = ["clientCaPem", "clientCertificatePem", "clientPrivateKeyPem", "signingPrivateKeyPem", "signingPublicKeyPem"];
 const requestTimeoutMs = 8_000;
 
@@ -59,7 +62,7 @@ function createFirstOpenControlTransport({ hostname, albDnsName, clientCertifica
   if (!hostPattern.test(hostname) || !(shared ? firstOpenSharedAlbDnsName : albPattern).test(albDnsName)) fail("ENDPOINT_SCOPE");
   return Object.freeze<SaaSControlTransport>({ async send(input, { signal }) {
     signal.throwIfAborted();
-    const url = assertPrivateControlUrl(input.url, baseDomain);
+    const url = assertPrivateControlUrl(input.url, legacyBaseDomain);
     const path = input.method === "GET" ? "/api/saas/control" : "/api/saas/provision";
     if ((input.method !== "GET" && input.method !== "POST") || url.hostname !== hostname || url.pathname !== path || url.search ||
       (input.method === "POST") !== (typeof input.body === "string")) fail("ENDPOINT_SCOPE");
@@ -110,10 +113,10 @@ function createFirstOpenControlTransport({ hostname, albDnsName, clientCertifica
 export const createFirstOpenPrivateControlTransport = (input: TransportInput): SaaSControlTransport => createFirstOpenControlTransport(input, false);
 export const createFirstOpenSharedControlTransport = (input: TransportInput): SaaSControlTransport => createFirstOpenControlTransport(input, true);
 
-export function createFirstOpenPrivateSecretReader(identity: Task, routing: FirstOpenAwsRouting = "private"): ReadSecret {
+export function createFirstOpenPrivateSecretReader(identity: Task, routing: FirstOpenAwsRouting = "private", region = legacyRegion): ReadSecret {
   const endpoint = `https://secretsmanager.${region}.amazonaws.com`;
   const secrets = new SecretsManagerClient({ region, credentials: identity.credentials, endpoint,
-    maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint, routing) });
+    maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint, routing, region) });
   return (command, signal) => secrets.send(command, { abortSignal: signal });
 }
 
@@ -132,18 +135,37 @@ function exactStrings(value: Record<string, unknown>, names: readonly string[]) 
     typeof value[name] === "string" && value[name].length > 0 && value[name].length <= 12_288);
 }
 
-async function checkCredentials(value: Record<string, unknown>, pin: FirstOpenRdsControlCredentialPin, now: number, through: number) {
-  if (!exactStrings(value, keyNames)) fail("CREDENTIAL_MATERIAL");
+function verifyDirectApplicationMaterial(value: Record<string, unknown>, pin: FirstOpenApplicationSecretPin,
+  hostname: string, { now, through }: { now: number; through: number }) {
+  if (!exactStrings(value, tenantRuntimeManagementSecretExactJsonKeys) ||
+      !hash.test(pin.managementTlsFingerprintSha256 ?? "")) fail("SECRET_MATERIAL");
+  try {
+    tenantManagementTls.checkTenantManagementCertificate(value.management_tls_certificate as string, hostname,
+      { now, through, fingerprint: pin.managementTlsFingerprintSha256 });
+  } catch {
+    fail("SECRET_CERTIFICATE");
+  }
+  return value as Record<(typeof tenantRuntimeManagementSecretExactJsonKeys)[number], string>;
+}
+
+export function verifyFirstOpenDirectApplicationSecret(raw: string, pin: FirstOpenApplicationSecretPin,
+  hostname: string, window: { now: number; through: number }) {
+  return { databaseUrl: verifyDirectApplicationMaterial(decodeObject(raw, 65_536, "SECRET_MATERIAL"), pin, hostname, window).database_url };
+}
+
+async function checkCredentials(value: Record<string, unknown>, pin: FirstOpenRdsControlCredentialPin, now: number, through: number, direct: boolean) {
+  if (!exactStrings(value, direct ? ["signingPrivateKeyPem", "signingPublicKeyPem"] : keyNames)) fail("CREDENTIAL_MATERIAL");
   const keys = value as KeyMaterial;
-  if (await sha256Hex(keys.signingPublicKeyPem) !== pin.signingPublicKeySha256 ||
-    await sha256Hex(keys.clientCertificatePem) !== pin.clientCertificateSha256 ||
-    await sha256Hex(keys.clientCaPem) !== pin.clientCaSha256) fail("CREDENTIAL_MATERIAL");
+  if (await sha256Hex(keys.signingPublicKeyPem) !== pin.signingPublicKeySha256 || (!direct &&
+    (await sha256Hex(keys.clientCertificatePem) !== pin.clientCertificateSha256 ||
+      await sha256Hex(keys.clientCaPem) !== pin.clientCaSha256))) fail("CREDENTIAL_MATERIAL");
   try {
     const signer = createPrivateKey(keys.signingPrivateKeyPem), publicKey = createPublicKey(keys.signingPublicKeyPem);
-    const cert = new X509Certificate(keys.clientCertificatePem), ca = new X509Certificate(keys.clientCaPem);
     if (signer.asymmetricKeyType !== "rsa" || signer.asymmetricKeyDetails?.modulusLength !== 3072 ||
-      !createPublicKey(signer).export({ type: "spki", format: "der" }).equals(publicKey.export({ type: "spki", format: "der" })) ||
-      !ca.ca || !ca.checkIssued(ca) || !ca.verify(ca.publicKey) || cert.ca || !cert.checkIssued(ca) || !cert.verify(ca.publicKey) ||
+      !createPublicKey(signer).export({ type: "spki", format: "der" }).equals(publicKey.export({ type: "spki", format: "der" }))) fail("CREDENTIAL_MATERIAL");
+    if (direct) return keys;
+    const cert = new X509Certificate(keys.clientCertificatePem), ca = new X509Certificate(keys.clientCaPem);
+    if (!ca.ca || !ca.checkIssued(ca) || !ca.verify(ca.publicKey) || cert.ca || !cert.checkIssued(ca) || !cert.verify(ca.publicKey) ||
       !cert.checkPrivateKey(createPrivateKey(keys.clientPrivateKeyPem)) || canonicalJson(cert.keyUsage) !== canonicalJson(["1.3.6.1.5.5.7.3.2"]) ||
       [cert, ca].some(item => !(Date.parse(item.validFrom) <= now && Date.parse(item.validTo) > through))) fail("CREDENTIAL_MATERIAL");
   } catch { fail("CREDENTIAL_MATERIAL"); }
@@ -152,10 +174,12 @@ async function checkCredentials(value: Record<string, unknown>, pin: FirstOpenRd
 
 export function createFirstOpenRdsControl(input: {
   identity: Task;
+  environment?: FirstOpenEnvironmentScope;
   fence: TenantExternalOperationFence;
   hostname: string;
   albDnsName: string;
   sharedAlb?: boolean;
+  privateTarget?: Parameters<typeof createFirstOpenDirectControlTransport>[0]["resolve"];
   firstOpenExecutionId?: string;
   templateVersionId: string;
   configurationHash: string;
@@ -165,37 +189,53 @@ export function createFirstOpenRdsControl(input: {
   readDb: ApplicationDatabase;
   assertActive(fence: TenantExternalOperationFence, signal: AbortSignal): Promise<void>;
   credentials: FirstOpenRdsControlCredentialPin;
-  applicationSecret: SecretPin;
+  applicationSecret: FirstOpenApplicationSecretPin;
   now?: () => number;
-}, { readSecret: readSecretOverride, transport: transportOverride }:
-  { readSecret?: ReadSecret; transport?: typeof createFirstOpenPrivateControlTransport } = {}): {
+}, { readSecret: readSecretOverride, transport: transportOverride, directTransport = createFirstOpenDirectControlTransport }:
+  { readSecret?: ReadSecret; transport?: typeof createFirstOpenPrivateControlTransport;
+    directTransport?: typeof createFirstOpenDirectControlTransport } = {}): {
   controlClient: SaaSControlPort;
   controlPayloadCompiler: SaaSControlPayloadCompilerPort;
 } {
   const fence = structuredClone(input.fence), pin = { ...input.credentials }, appSecret = { ...input.applicationSecret };
-  const { identity, hostname, albDnsName, sharedAlb, firstOpenExecutionId, templateVersionId, configurationHash, artifactRef,
-    configurationSchemaSha256, readDb, writeBefore, assertActive, now = Date.now } = input;
+  const { identity, hostname, albDnsName, sharedAlb, privateTarget, firstOpenExecutionId, templateVersionId, configurationHash, artifactRef,
+    configurationSchemaSha256, readDb, writeBefore, assertActive, environment, now = Date.now } = input;
   const { resourceFence, ownerDeploymentId } = fence;
   const { appInstanceId, workspaceId, productId, environmentId, stableIdentityHash, cellKey } = resourceFence.identity;
+  const account = environment?.account ?? legacyAccount;
+  const region = environment?.region ?? legacyRegion;
+  const baseDomain = environment?.tenantDomain ?? legacyBaseDomain;
+  const issuer = environment ? `https://${environment.platformHost}` : "https://techlong.cloud";
+  const secretPrefix = `arn:aws:secretsmanager:${region}:${account}:secret:`;
+  const tenantRepository = environment?.tenantRepository ?? "402010193138.dkr.ecr.ca-central-1.amazonaws.com/techlong-sandbox-speedfeast";
+  const artifactPrefix = tenantRepository + "@sha256:";
+  const approvedEnvironment = environment ? privateTarget && identity.roleArn === environment.webRoleArn &&
+    isFirstOpenTenantHostname(hostname, baseDomain) && albDnsName === environment.ingress.dnsName &&
+    environmentId === environment.environmentId && cellKey === environment.cellKey :
+    isFirstOpenRuntimeRole(identity.roleArn) && hostPattern.test(hostname) &&
+    (sharedAlb ? firstOpenSharedAlbDnsName : albPattern).test(albDnsName) &&
+    environmentId === "env_aws_sandbox_ca_central_1" && cellKey === "cell-sandbox-1";
   const appArnPrefix = secretPrefix + deriveTenantRuntimeSecretName(resourceFence) + "-";
-  if (!isFirstOpenRuntimeRole(identity.roleArn) || typeof identity.credentials !== "function" || !hostPattern.test(hostname) ||
-    !(sharedAlb ? firstOpenSharedAlbDnsName : albPattern).test(albDnsName) ||
+  if (!approvedEnvironment || typeof identity.credentials !== "function" ||
     (sharedAlb ? !/^exec_[a-f0-9]{32}$/.test(firstOpenExecutionId ?? "") : firstOpenExecutionId !== undefined) ||
     !/^tplver_(?:restaurant_standard_v1|[a-f0-9]{32})$/.test(templateVersionId) || !hash.test(configurationHash) || !hash.test(configurationSchemaSha256) ||
-    !/^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$/.test(artifactRef) ||
+    !artifactRef.startsWith(artifactPrefix) || !hash.test(artifactRef.slice(artifactPrefix.length)) ||
+    (environment && artifactRef !== environment.tenantImage) ||
     !Number.isSafeInteger(writeBefore) || writeBefore <= now() || writeBefore > now() + 3_600_000 ||
     fence.schemaVersion !== 1 || fence.state !== "active" || fence.intent !== "provision" || fence.epoch !== 1 ||
     resourceFence.generation !== 1 || fence.ownerDeploymentId !== resourceFence.ownerDeploymentId ||
-    fence.provisionPredecessor !== undefined || environmentId !== "env_aws_sandbox_ca_central_1" || cellKey !== "cell-sandbox-1" ||
+    fence.provisionPredecessor !== undefined ||
     !hash.test(fence.operationHash) ||
     fence.marker !== `tl_epoch_${stableIdentityHash.slice(0, 24)}_g1_e1` ||
     !appSecret.arn.startsWith(appArnPrefix) || !/^[A-Za-z0-9]{6}$/.test(appSecret.arn.slice(appArnPrefix.length)) ||
     !pin.arn.startsWith(secretPrefix) || !/^[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$/.test(pin.arn.slice(secretPrefix.length)) ||
     pin.arn === appSecret.arn || !version.test(pin.versionId) || !version.test(appSecret.versionId) ||
     !/^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,255}$/.test(pin.subject) ||
-    ![pin.signingPublicKeySha256, pin.clientCertificateSha256, pin.clientCaSha256].every(value => hash.test(value))) fail("SCOPE");
+    !hash.test(pin.signingPublicKeySha256) || (privateTarget ? !sharedAlb || !hash.test(appSecret.managementTlsFingerprintSha256 ?? "") ||
+      pin.clientCertificateSha256 !== undefined || pin.clientCaSha256 !== undefined :
+      ![pin.clientCertificateSha256, pin.clientCaSha256].every(value => hash.test(value ?? "")))) fail("SCOPE");
 
-  const readSecret = readSecretOverride ?? createFirstOpenPrivateSecretReader(identity, sharedAlb ? "official" : "private");
+  const readSecret = readSecretOverride ?? createFirstOpenPrivateSecretReader(identity, sharedAlb ? "official" : "private", region);
   const transport = transportOverride ?? (sharedAlb ? createFirstOpenSharedControlTransport : createFirstOpenPrivateControlTransport);
   const checkWindow = (signal: AbortSignal) => {
     signal.throwIfAborted();
@@ -254,7 +294,8 @@ export function createFirstOpenRdsControl(input: {
       if (request.appInstanceId !== appInstanceId || request.templateVersionId !== templateVersionId) fail("OWNER_SCOPE");
       await checkFence(fence, request.signal);
       const material = await loadSecret(appSecret, request.signal);
-      if (!exactStrings(material, tenantRuntimeSecretExactJsonKeys) || !/^[A-Za-z0-9_-]{43}$/.test(material.hmac_secret_key as string)) fail("OWNER_MATERIAL");
+      if (!exactStrings(material, privateTarget ? tenantRuntimeManagementSecretExactJsonKeys : tenantRuntimeSecretExactJsonKeys) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(material.hmac_secret_key as string)) fail("OWNER_MATERIAL");
       const key = Buffer.from(material.hmac_secret_key as string, "base64url");
       let password: Buffer | undefined;
       try {
@@ -276,12 +317,21 @@ export function createFirstOpenRdsControl(input: {
     if (request.appInstanceId !== appInstanceId || request.hostname !== hostname) fail("ENDPOINT_SCOPE");
     await checkFence(request.externalFence, request.signal);
     opened ??= (async () => {
-      const keys = await checkCredentials(await loadSecret(pin, request.signal), pin, now(), writeBefore);
+      const keys = await checkCredentials(await loadSecret(pin, request.signal), pin, now(), writeBefore, Boolean(privateTarget));
       checkWindow(request.signal);
-      return new MtlsSaaSControlClient(transport({ hostname, albDnsName, clientCertificatePem: keys.clientCertificatePem,
-        clientPrivateKeyPem: keys.clientPrivateKeyPem }), new Rs256SaaSControlTokenProvider({ issuer: "https://techlong.cloud",
+      let controlTransport: SaaSControlTransport;
+      if (privateTarget) {
+        const runtime = await loadSecret(appSecret, request.signal);
+        const material = verifyDirectApplicationMaterial(runtime, appSecret, hostname, { now: now(), through: writeBefore });
+        controlTransport = directTransport({ hostname, certificatePem: material.management_tls_certificate,
+          certificateFingerprintSha256: appSecret.managementTlsFingerprintSha256!, resolve: privateTarget, now });
+      } else {
+        controlTransport = transport({ hostname, albDnsName, clientCertificatePem: keys.clientCertificatePem, clientPrivateKeyPem: keys.clientPrivateKeyPem });
+      }
+      return new MtlsSaaSControlClient(controlTransport, new Rs256SaaSControlTokenProvider({ issuer,
         subject: pin.subject, keyId: `first-open-${pin.signingPublicKeySha256.slice(0, 24)}`, lifetimeSeconds: 60,
-        privateKeyPem: keys.signingPrivateKeyPem, now, firstOpenExecutionId }), { baseDomain, firstOpenExecutionId });
+        privateKeyPem: keys.signingPrivateKeyPem, now, firstOpenExecutionId }), { baseDomain, firstOpenExecutionId,
+        ...(privateTarget && { privateControlPort: 9443, privateFirstOpenImageDigest: artifactRef.split("@")[1] }) });
     })();
     const client = await opened;
     checkWindow(request.signal);

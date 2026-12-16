@@ -12,7 +12,8 @@ import {
   FIRST_OPEN_SHARED_ALB_ARN_OUTPUT, FIRST_OPEN_SHARED_ALB_DNS_OUTPUT, FIRST_OPEN_SHARED_ALB_SECURITY_GROUP_OUTPUT,
   FIRST_OPEN_SHARED_ALB_ZONE_OUTPUT, FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT,
   FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT, FIRST_OPEN_SHARED_WEB_TARGET_GROUP_OUTPUT,
-  FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT, isFirstOpenSharedIngress,
+  FIRST_OPEN_SHARED_CONTROL_PORT_OUTPUT, FIRST_OPEN_SHARED_WEB_SECURITY_GROUP_OUTPUT, FIRST_OPEN_DIRECT_CONTROL_PORT,
+  FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT, isFirstOpenDirectIngress, isFirstOpenSharedIngress,
 } from "../../lib/deployments/execution/first-open-tenant-network.ts";
 import {
   FIRST_OPEN_TASK_CLUSTER, FIRST_OPEN_WEB_CHILD_CONTAINER, FIRST_OPEN_WEB_CHILD_FAMILY, FIRST_OPEN_WEB_CHILD_ROLE,
@@ -25,6 +26,7 @@ import { renderFirstOpenSharedRdsCandidate } from "./first-open-rds-candidate.mj
 import { renderFirstOpenDedicatedNetwork } from "./first-open-shared-dedicated-network.mjs";
 import { resolveFirstOpenSharedTrialTiming } from "./first-open-shared-trial-timing.mjs";
 import { readFirstOpenSharedPlatformTrialReview } from "./first-open-shared-platform-trial-review.mjs";
+import { platformStripeMode } from "../platform-hosting-deploy-v1/permanent-target.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -50,7 +52,9 @@ const webTarget = "FirstOpenSharedWebTargetGroup";
 const webRule = "FirstOpenSharedWebListenerRule";
 const webDns = "FirstOpenSharedWebDns";
 const sharedVpcOutput = "FirstOpenSharedVpcId";
-const webGroupOutput = "FirstOpenPlatformWebSecurityGroupId";
+const webGroupOutput = FIRST_OPEN_SHARED_WEB_SECURITY_GROUP_OUTPUT;
+const webToTenantControl = "FirstOpenWebToTenantControl";
+const tenantControlFromWeb = "FirstOpenTenantControlFromWeb";
 const originalDigests = {
   platform: "c57316d6e584fd1a6e31e6f21fe0ddd5b920ec30e4e98324a70d7521ab0a1c27",
   cell: "42fc857cbbce881c411ff03997805e2d38635bd498f5d2c6ba695fc884a1e355",
@@ -100,10 +104,10 @@ function stage(side, name, template, comparison) {
     runtimeTemplateSha256: sha256(canonicalJson(template)), differences: changes(comparison, template), installationAuthorized: false };
 }
 
-function checkedEdge(edge) {
+function checkedEdge(edge, direct = false) {
   const acm = /^arn:aws:acm:ca-central-1:402010193138:certificate\/[a-f0-9-]{36}$/;
   const trust = /^arn:aws:elasticloadbalancing:ca-central-1:402010193138:truststore\/[A-Za-z0-9-]+\/[a-f0-9]{16}$/;
-  requireScope(edge && isDigest(edge.evidenceSha256) && acm.test(edge.certificateArn) && trust.test(edge.trustStoreArn) &&
+  requireScope(edge && isDigest(edge.evidenceSha256) && acm.test(edge.certificateArn) && (direct || trust.test(edge.trustStoreArn)) &&
     edge.certificateStatus === "ISSUED" && Array.isArray(edge.certificateNames) &&
     edge.certificateNames.includes("*.sandbox.techlong.cloud") &&
     /^[A-Z0-9]{4,32}$/.test(edge.hostedZoneId), "EDGE_IDENTITIES");
@@ -157,7 +161,7 @@ function addGateways(platform, network, applicationRouteTable, environmentTrial,
   }
 }
 
-const sharedOutputValues = (vpcId, publicSubnets) => ({
+const sharedOutputValues = (vpcId, publicSubnets, direct = false) => ({
   [sharedVpcOutput]: vpcId,
   [FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT]: { "Fn::Join": [",", publicSubnets] },
   [FIRST_OPEN_SHARED_ALB_ARN_OUTPUT]: ref(alb),
@@ -165,7 +169,8 @@ const sharedOutputValues = (vpcId, publicSubnets) => ({
   [FIRST_OPEN_SHARED_ALB_ZONE_OUTPUT]: get(alb, "CanonicalHostedZoneID"),
   [FIRST_OPEN_SHARED_ALB_SECURITY_GROUP_OUTPUT]: get(albGroup, "GroupId"),
   [FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT]: ref(businessListener),
-  [FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT]: ref(controlListener),
+  ...(direct ? { [FIRST_OPEN_SHARED_CONTROL_PORT_OUTPUT]: String(FIRST_OPEN_DIRECT_CONTROL_PORT) } :
+    { [FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT]: ref(controlListener) }),
   [FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT]: get(tenantGroup, "GroupId"),
   [FIRST_OPEN_SHARED_WEB_TARGET_GROUP_OUTPUT]: ref(webTarget),
   [webGroupOutput]: get(webGroup, "GroupId"),
@@ -175,7 +180,8 @@ const sharedDbOutputs = ["FirstOpenPostgresHost", "FirstOpenPostgresResourceId",
 const platformDbOutputs = sharedTenantStorage => sharedTenantStorage ? sharedDbOutputs.slice(0, -1) : sharedDbOutputs;
 const exportName = output => "TechlongSandboxPlatformFirstOpenSharedV1-" + output;
 
-function preparePlatform(original, network, dedicated, edge, databases, environmentTrial, sharedTenantStorage, deploymentTarget) {
+function preparePlatform(original, network, dedicated, edge, databases, environmentTrial, sharedTenantStorage, deploymentTarget,
+  direct = Boolean(deploymentTarget)) {
   const platform = structuredClone(original);
   const { vpcId } = network;
   const { publicSubnets, databaseSubnets, applicationRouteTable, publicRouteDependencies, privateRouteDependencies } = dedicated;
@@ -188,8 +194,9 @@ function preparePlatform(original, network, dedicated, edge, databases, environm
   const securityGroup = (description, ingress, egress) => ({ Type: "AWS::EC2::SecurityGroup", Properties: {
     GroupDescription: description, VpcId: vpcId, SecurityGroupIngress: ingress, SecurityGroupEgress: egress, Tags: tags,
   } });
-  platform.Resources[albGroup] = securityGroup("Shared ALB HTTPS and mTLS ingress", [open(443), open(8443)], absentEgress);
-  for (const [caller, label, egress] of [[webGroup, "Web", [open(443), open(8443)]], [tenantGroup, "TenantApi", [open(443)]]]) {
+  // Keep the physical groups on update. GroupDescription changes replace them.
+  platform.Resources[albGroup] = securityGroup("Shared ALB HTTPS and mTLS ingress", direct ? [open(443)] : [open(443), open(8443)], absentEgress);
+  for (const [caller, label, egress] of [[webGroup, "Web", direct ? [open(443)] : [open(443), open(8443)]], [tenantGroup, "TenantApi", [open(443)]]]) {
     platform.Resources[caller] = retained(securityGroup(`Shared ${label} task ingress from ALB only`,
       [{ ...tcp(3000), SourceSecurityGroupId: get(albGroup, "GroupId") }], egress));
     platform.Resources[`FirstOpenSharedAlbTo${label}`] = { Type: "AWS::EC2::SecurityGroupEgress", Properties: {
@@ -197,6 +204,15 @@ function preparePlatform(original, network, dedicated, edge, databases, environm
     } };
     platform.Resources[`FirstOpenShared${label}ToRds`] = { Type: "AWS::EC2::SecurityGroupEgress", Properties: {
       GroupId: get(caller, "GroupId"), DestinationSecurityGroupId: get(rdsGroup, "GroupId"), ...tcp(5432),
+    } };
+  }
+  if (direct) {
+    const port = tcp(FIRST_OPEN_DIRECT_CONTROL_PORT);
+    platform.Resources[webToTenantControl] = { Type: "AWS::EC2::SecurityGroupEgress", Properties: {
+      GroupId: get(webGroup, "GroupId"), DestinationSecurityGroupId: get(tenantGroup, "GroupId"), ...port,
+    } };
+    platform.Resources[tenantControlFromWeb] = { Type: "AWS::EC2::SecurityGroupIngress", Properties: {
+      GroupId: get(tenantGroup, "GroupId"), SourceSecurityGroupId: get(webGroup, "GroupId"), ...port,
     } };
   }
   platform.Resources[alb] = { Type: "AWS::ElasticLoadBalancingV2::LoadBalancer", DependsOn: publicRouteDependencies, Properties: {
@@ -208,7 +224,7 @@ function preparePlatform(original, network, dedicated, edge, databases, environm
       { Key: "routing.http.desync_mitigation_mode", Value: "strictest" },
     ],
   } };
-  for (const [logicalId, port] of [[businessListener, 443], [controlListener, 8443]]) {
+  for (const [logicalId, port] of direct ? [[businessListener, 443]] : [[businessListener, 443], [controlListener, 8443]]) {
     platform.Resources[logicalId] = { Type: "AWS::ElasticLoadBalancingV2::Listener", Properties: {
       LoadBalancerArn: ref(alb), Port: port, Protocol: "HTTPS", Certificates: [{ CertificateArn: certificateArn }],
       SslPolicy: "ELBSecurityPolicy-TLS13-1-2-2021-06",
@@ -238,7 +254,7 @@ function preparePlatform(original, network, dedicated, edge, databases, environm
   rds.platform.Resources.FirstOpenPostgresSubnetGroup.DependsOn = privateRouteDependencies;
   Object.assign(platform.Resources, rds.platform.Resources);
   Object.assign(platform.Outputs, rds.platform.Outputs);
-  for (const [name, Value] of Object.entries(sharedOutputValues(vpcId, publicSubnets))) {
+  for (const [name, Value] of Object.entries(sharedOutputValues(vpcId, publicSubnets, direct))) {
     platform.Outputs[name] = { Value, Export: { Name: sharedExport(name) } };
   }
   for (const name of platformDbOutputs(sharedTenantStorage)) platform.Outputs[name].Export = { Name: sharedExport(name) };
@@ -258,20 +274,25 @@ export function renderPermanentSharedEnvironment(target, network) {
   platform.Outputs.TenantDomainSuffix = { Value: target.edge.tenantDomain };
   const cell = baseline("CellCluster", target.names.cellCluster);
   const imported = source => ({ Value: { "Fn::ImportValue": target.names.exports + source } });
-  for (const source of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets)), ...platformDbOutputs(true)]) {
-    cell.Outputs[source] = imported(source);
+  for (const source of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets, true)), ...platformDbOutputs(true)]) {
+    cell.Outputs[source] = source === FIRST_OPEN_SHARED_CONTROL_PORT_OUTPUT ? { Value: String(FIRST_OPEN_DIRECT_CONTROL_PORT) } : imported(source);
   }
   Object.assign(cell.Outputs, {
     VpcId: imported(sharedVpcOutput), SubnetIds: imported(FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT),
     TaskSecurityGroupId: imported(FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT),
-    HttpsListenerArn: imported(FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT), ControlListenerArn: imported(FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT),
+    HttpsListenerArn: imported(FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT), ControlPort: { Value: String(FIRST_OPEN_DIRECT_CONTROL_PORT) },
+    PlatformWebSecurityGroupId: imported(webGroupOutput),
     TenantDomainSuffix: { Value: target.edge.tenantDomain },
   });
   return { platform, cell, publicSubnets: dedicated.publicSubnets };
 }
 
-export function renderPermanentSharedWeb(target, environment, { platform, publicSubnets }, release, control) {
+export function renderPermanentSharedWeb(target, environment, { platform, publicSubnets }, release, control, firstOpenEnvironment,
+  { purchaseReady = false, openingVariables } = {}) {
   const web = structuredClone(platform);
+  const hasOpeningBinding = Boolean(firstOpenEnvironment);
+  requireScope(hasOpeningBinding === Boolean(target.firstOpen) && hasSharedWebDatabaseLogins(control.logins, hasOpeningBinding),
+    "PERMANENT_OPENING_BINDING");
   const env = { NODE_ENV: "production", PORT: "3000", AWS_REGION: target.scope.region,
     TECHLONG_PLATFORM_INGRESS: "alb-https-v1", TECHLONG_PLATFORM_PUBLIC_ORIGIN: `https://${target.edge.domain}`,
     TECHLONG_PLATFORM_HOSTED_SOURCE_COMMIT: release.sourceCommit, TECHLONG_SAAS_CONTROL_DATABASE_MODE: "rds-postgresql",
@@ -279,9 +300,34 @@ export function renderPermanentSharedWeb(target, environment, { platform, public
     TECHLONG_PLATFORM_RDS_CA_SHA256: target.rds.ca.sha256, TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED: "false" };
   const pins = { [webDbLogins.web[1]]: control.logins.web,
     TECHLONG_PLATFORM_RDS_CA_PEM: target.rds.ca.pin };
+  if (hasOpeningBinding) Object.assign(env, fixedInput("TECHLONG_FIRST_OPEN_ENVIRONMENT", firstOpenEnvironment));
+  const stripe = target.firstOpen?.stripe;
+  requireScope(!stripe || hasOpeningBinding && purchaseReady, "PERMANENT_PURCHASE_BINDING");
+  if (stripe) {
+    env.TECHLONG_PLATFORM_FIRST_PURCHASE = "enabled-v1";
+    env.TECHLONG_PLATFORM_STRIPE_MODE = platformStripeMode(target);
+    pins.STRIPE_SECRET_KEY = stripe.secretKey;
+    pins.STRIPE_WEBHOOK_SECRET = stripe.webhookSecret;
+    pins[webDbLogins.stripe[1]] = control.logins.stripe;
+  }
+  const active = Boolean(openingVariables);
+  requireScope(active === (target.firstOpen?.enabled === true) &&
+    (!active || purchaseReady && stripe && target.firstOpen?.installation), "PERMANENT_OPENING_INSTALLATION");
+  if (active) {
+    env.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED = "true";
+    Object.assign(env, openingVariables, fixedInput("TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING", {
+      version: "techlong/web-child-host/v1", clusterArn: firstOpenEnvironment.webClusterArn, family: firstOpenEnvironment.webTaskFamily,
+      containerName: FIRST_OPEN_WEB_CHILD_CONTAINER, taskRoleArn: firstOpenEnvironment.webRoleArn, image: release.image,
+      controlHost: control.host ?? environment.rds.host, controlDatabase: control.database,
+      writeDbRole: webDbLogins.writer[0], readDbRole: webDbLogins.reader[0],
+    }));
+    readFirstOpenWebChildBinding(env);
+    for (const name of ["writer", "reader"]) pins[webDbLogins[name][1]] = control.logins[name];
+  }
   web.Resources.TaskDefinition = { Type: "AWS::ECS::TaskDefinition", DeletionPolicy: "Retain", Properties: {
     Family: target.names.taskFamily, Cpu: "512", Memory: "1024", NetworkMode: "awsvpc", RequiresCompatibilities: ["FARGATE"],
     RuntimePlatform: { CpuArchitecture: "X86_64", OperatingSystemFamily: "LINUX" }, ExecutionRoleArn: target.roles.webExecution,
+    ...(active && { TaskRoleArn: firstOpenEnvironment.webRoleArn }),
     ContainerDefinitions: [{ Name: "web", Image: release.image, Command: ["node", "ops/platform-hosting-v1/start.mjs"],
       Essential: true, PortMappings: [{ ContainerPort: 3000, Protocol: "tcp" }],
       Environment: Object.entries(env).map(([Name, Value]) => ({ Name, Value })),
@@ -303,7 +349,7 @@ export function renderPermanentSharedWeb(target, environment, { platform, public
   return web;
 }
 
-function prepareCell(original, network, dedicated, handoff, sharedTenantStorage) {
+function prepareCell(original, network, dedicated, handoff, sharedTenantStorage, direct) {
   requireScope(handoff && handoff.ownersAndDependentsReviewed === true && isDigest(handoff.evidenceSha256),
     "CELL_OUTPUT_HANDOFF_SCOPE");
   requireScope(!sharedTenantStorage || isDigest(handoff.previousGenerationRetirementSha256),
@@ -321,13 +367,15 @@ function prepareCell(original, network, dedicated, handoff, sharedTenantStorage)
     delete cell.Outputs.CellExpiresAt;
   }
   const imported = source => ({ Value: { "Fn::ImportValue": exportName(source) } });
-  for (const name of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets)), ...platformDbOutputs(sharedTenantStorage)]) {
-    cell.Outputs[name] = imported(name);
+  for (const name of [...Object.keys(sharedOutputValues(network.vpcId, dedicated.publicSubnets, direct)), ...platformDbOutputs(sharedTenantStorage)]) {
+    cell.Outputs[name] = name === FIRST_OPEN_SHARED_CONTROL_PORT_OUTPUT ? { Value: String(FIRST_OPEN_DIRECT_CONTROL_PORT) } : imported(name);
   }
   Object.assign(cell.Outputs, {
     VpcId: imported(sharedVpcOutput), SubnetIds: imported(FIRST_OPEN_TENANT_PUBLIC_SUBNET_OUTPUT),
     TaskSecurityGroupId: imported(FIRST_OPEN_SHARED_TENANT_SECURITY_GROUP_OUTPUT),
-    HttpsListenerArn: imported(FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT), ControlListenerArn: imported(FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT),
+    HttpsListenerArn: imported(FIRST_OPEN_SHARED_HTTPS_LISTENER_OUTPUT),
+    ...(direct ? { ControlPort: { Value: String(FIRST_OPEN_DIRECT_CONTROL_PORT) }, PlatformWebSecurityGroupId: imported(webGroupOutput) } :
+      { ControlListenerArn: imported(FIRST_OPEN_SHARED_CONTROL_LISTENER_OUTPUT) }),
   });
   return cell;
 }
@@ -456,11 +504,11 @@ function prepareNativeWeb(prerequisite, cell, network, publicSubnets, edge, nati
   return { platform, iam };
 }
 
-function renderPlatformStage(original, { network, networkEvidenceSha256, edge, databases, sharedTenantStorage = false }, environmentTrial) {
+function renderPlatformStage(original, { network, networkEvidenceSha256, edge, databases, sharedTenantStorage = false, direct = false }, environmentTrial) {
   requireScope(network && isDigest(networkEvidenceSha256) && hash(network) === networkEvidenceSha256, "NETWORK_BINDING");
   const dedicated = renderFirstOpenDedicatedNetwork(network);
-  checkedEdge(edge);
-  const { platform, rds } = preparePlatform(original, network, dedicated, edge, databases, environmentTrial, sharedTenantStorage);
+  checkedEdge(edge, direct);
+  const { platform, rds } = preparePlatform(original, network, dedicated, edge, databases, environmentTrial, sharedTenantStorage, undefined, direct);
   return { dedicated, databasePlan: rds.databasePlan, prerequisite: stage("platform", "shared-platform-environment", platform, original) };
 }
 
@@ -484,7 +532,9 @@ export function renderFirstOpenSharedTrialPlatformPreview(inputs = {}) {
 export function renderFirstOpenSharedInstallCandidate({ basis, network, networkEvidenceSha256, edge, databases, handoff, native,
   trialScopeSha256, platformOnlyReviewSha256, trialTiming, sharedTenantStorage = false } = {}) {
   const environmentTrial = trialScopeSha256 !== undefined;
+  const direct = isFirstOpenDirectIngress(native?.reviewed?.ingress);
   requireScope(typeof sharedTenantStorage === "boolean" && (!sharedTenantStorage || !environmentTrial), "SHARED_TENANT_STORAGE_MODE");
+  requireScope(!direct || sharedTenantStorage, "DIRECT_CONTROL_SHARED_STORAGE_REQUIRED");
   const trialWindow = environmentTrial ? resolveFirstOpenSharedTrialTiming(trialScopeSha256, trialTiming) : null;
   const parentTrialScopeSha256 = trialWindow?.parentTrialScopeSha256 ?? trialScopeSha256;
   const platformOnly = platformOnlyReviewSha256 === undefined ? null :
@@ -496,7 +546,7 @@ export function renderFirstOpenSharedInstallCandidate({ basis, network, networkE
   }
   const originals = { platform: loadOriginal(basis, "platform"), cell: loadOriginal(basis, "cell") };
   const { dedicated, databasePlan, prerequisite } = renderPlatformStage(originals.platform,
-    { network, networkEvidenceSha256, edge, databases, sharedTenantStorage }, environmentTrial);
+    { network, networkEvidenceSha256, edge, databases, sharedTenantStorage, direct }, environmentTrial);
   const stages = [prerequisite];
   let iam = null;
   if (platformOnly) {
@@ -504,7 +554,7 @@ export function renderFirstOpenSharedInstallCandidate({ basis, network, networkE
       platformOnly.platform.originalSha256 === originalDigests.platform && platformOnly.cell.originalSha256 === originalDigests.cell &&
       platformOnly.platform.plannedEnvironmentTemplateSha256 === prerequisite.templateSha256, "PLATFORM_ONLY_TRIAL_BINDING");
   } else {
-    const cellTemplate = prepareCell(originals.cell, network, dedicated, handoff, sharedTenantStorage);
+    const cellTemplate = prepareCell(originals.cell, network, dedicated, handoff, sharedTenantStorage, direct);
     const cell = stage("cell", "shared-cell-output-binding", cellTemplate, originals.cell);
     stages.push(cell);
     if (native) {
@@ -515,7 +565,7 @@ export function renderFirstOpenSharedInstallCandidate({ basis, network, networkE
   }
   return { topology, installationAuthorized: false, stages, databasePlan, iam,
     ...(platformOnly ? { platformOnlyReviewSha256, originalSha256: { ...originalDigests }, cellDisposition: platformOnly.cell.mode } : {}),
-    tenantListenerSlots: { 443: [100, 101], 8443: [100] },
+    tenantListenerSlots: direct ? { 443: [100, 101] } : { 443: [100, 101], 8443: [100] },
     tenantDnsHandoff: native?.enableOpening === true ? structuredClone(native.reviewed.tenantAlias) : null,
     networkEvidenceSha256, gatewayModes: Object.fromEntries(Object.entries(network.gatewayEndpoints).map(([key, row]) => [key, row.mode])),
     counts: { vpcsInUse: 1, publicAlbs: 1, databaseInstances: 1, logicalDatabases: databasePlan.tenant ? 2 : 1,
@@ -546,6 +596,8 @@ export function renderFirstOpenSharedWithdrawal({ inputs, actual, drained, tenan
   if (tenant) {
     const target = candidate.databasePlan.tenant;
     if (!target) return response("STOP_TENANT_BINDING");
+    const workloadIds = Object.hasOwn(candidate.tenantListenerSlots, 8443) ? tenantWorkloadIds :
+      tenantWorkloadIds.filter(id => id !== "TenantControlListenerRule");
     const tenantStackName = typeof inputs.databases?.tenantIdentity?.appInstanceId === "string"
       ? awsSandboxTenantStackName(inputs.databases.tenantIdentity.appInstanceId) : null;
     const stackPrefix = `arn:aws:cloudformation:${region}:${account}:stack/${tenantStackName}/`;
@@ -553,10 +605,10 @@ export function renderFirstOpenSharedWithdrawal({ inputs, actual, drained, tenan
       !tenant.stackId.startsWith(stackPrefix) || !/^[a-f0-9-]{36}$/.test(tenant.stackId.slice(stackPrefix.length)) ||
       !["CREATE_COMPLETE", "UPDATE_COMPLETE"].includes(tenant.stackStatus) || tenant.state !== "confirmed" ||
       !isDigest(tenant.templateSha256) || tenant.templateSha256 !== tenant.reviewedTemplateSha256 || !isDigest(tenant.readbackSha256) ||
-      !Array.isArray(tenant.logicalResources) || hash([...tenant.logicalResources].sort()) !== hash(tenantWorkloadIds) ||
+      !Array.isArray(tenant.logicalResources) || hash([...tenant.logicalResources].sort()) !== hash(workloadIds) ||
       tenant.database !== target.database || tenant.role !== candidate.databasePlan.applicationRole) return response("STOP_UNCONFIRMED_TENANT");
     return response("REVIEW_TENANT_ONLY_WITHDRAWAL", { tenant: {
-      stackId: tenant.stackId, reviewedTemplateSha256: tenant.templateSha256, logicalResources: [...tenantWorkloadIds],
+      stackId: tenant.stackId, reviewedTemplateSha256: tenant.templateSha256, logicalResources: [...workloadIds],
       database: target.database, role: candidate.databasePlan.applicationRole, action: "withdraw-reviewed-tenant-workload-and-revoke-tenant-login-only",
     }, retain: ["platform-stack", "cell-stack", "shared-alb", "shared-rds-instance", "techlong_control", target.database] });
   }

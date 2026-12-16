@@ -1,4 +1,5 @@
 import { isFirstOpenExecutionId } from "./ecs-first-open.ts";
+import { isFirstOpenTenantHostname, type FirstOpenEnvironmentScope } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
 
 export interface FirstOpenDispatchSelection {
   readonly jobId: string;
@@ -18,7 +19,7 @@ const selectionPatterns: Record<keyof FirstOpenDispatchSelection, RegExp> = {
   hostname: /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sandbox\.techlong\.cloud$/,
 };
 
-export function isFirstOpenDispatchSelection(value: unknown): value is FirstOpenDispatchSelection {
+export function isFirstOpenDispatchSelection(value: unknown, environment?: FirstOpenEnvironmentScope): value is FirstOpenDispatchSelection {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const fields = value as Record<string, unknown>;
   const patterns = Object.entries(selectionPatterns);
@@ -26,7 +27,8 @@ export function isFirstOpenDispatchSelection(value: unknown): value is FirstOpen
     patterns.every(([field, pattern]) => {
       const item = Object.getOwnPropertyDescriptor(fields, field);
       return item?.enumerable === true && typeof item.value === "string" &&
-        item.value.trim() === item.value && pattern.test(item.value);
+        item.value.trim() === item.value && (field === "hostname" && environment ?
+          item.value !== environment.platformHost && isFirstOpenTenantHostname(item.value, environment.tenantDomain) : pattern.test(item.value));
     });
 }
 

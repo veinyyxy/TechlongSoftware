@@ -31,6 +31,7 @@ export interface AwsSdkDynamoDbEpochAuthorityDependencies {
 
 export interface AwsSdkDynamoDbEpochAuthorityConfig {
   tableArn: string;
+  environment?: { account: string; region: string; ownershipTableArn: string };
 }
 
 const tableArnPattern =
@@ -409,11 +410,14 @@ export class AwsSdkDynamoDbEpochAuthority
     config: AwsSdkDynamoDbEpochAuthorityConfig,
     sdk: AwsSdkDynamoDbEpochAuthorityDependencies,
   ) {
-    const match = tableArnPattern.exec(config.tableArn);
+    const { environment } = config;
+    const tablePrefix = environment && `arn:aws:dynamodb:${environment.region}:${environment.account}:table/`;
+    const match = environment ? config.tableArn === environment.ownershipTableArn && config.tableArn.startsWith(tablePrefix!) &&
+      /^[A-Za-z0-9_.-]{3,255}$/.test(config.tableArn.slice(tablePrefix!.length)) : tableArnPattern.exec(config.tableArn);
     if (!match) {
       fail(
         "TENANT_EXTERNAL_EPOCH_AUTHORITY_CONFIG_INVALID",
-        "DynamoDB authority requires an exact sandbox table ARN.",
+        "DynamoDB authority requires the exact environment table ARN.",
       );
     }
     // Keep the complete ARN. GetItem and PutItem both accept a table ARN;

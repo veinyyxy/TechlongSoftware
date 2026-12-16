@@ -144,6 +144,7 @@ export async function createPreparedDeploymentWorkerRuntime(
     provider,
     expectedAccountId: secretConfig.expectedAccountId,
     expectedRegion: secretConfig.expectedRegion,
+    managementTls: input.materialConfig.managementHostname !== undefined,
   });
   const secrets = generator.bindSecretStore(exactSecrets);
   const lifecycle = new EcsOneShotTenantDatabaseLifecycleAdapter({

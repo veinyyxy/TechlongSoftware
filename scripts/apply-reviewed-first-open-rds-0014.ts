@@ -99,8 +99,9 @@ export async function planFirstOpenRds0014(input?: unknown, portable?: PortableT
   return { plan, planSha256 };
 }
 
-export async function verifyFirstOpenRds0014Catalog(client: Client) {
-  if (!await checkLedger(client)) fail("LEDGER");
+export async function verifyFirstOpenRds0014Catalog(client: Client,
+  later: readonly { filename: string; checksum: string }[] = []) {
+  if (!await checkLedger(client, later)) fail("LEDGER");
   await checkStructure(client, true);
 }
 
@@ -138,11 +139,13 @@ async function checkIdentity(client: Client, binding: Binding, readOnly: boolean
     row.readOnly !== (readOnly ? "on" : "off")) fail("SESSION");
 }
 
-async function checkLedger(client: Client) {
+async function checkLedger(client: Client, later: readonly { filename: string; checksum: string }[] = []) {
   const { rows } = await client.query(ledgerRead);
-  if (![catalog.length - 1, catalog.length].includes(rows.length) ||
-    rows.some((row, index) => row.filename !== catalog[index][0] || row.checksum !== catalog[index][1])) fail("LEDGER");
-  return rows.length === catalog.length;
+  const expected = [...catalog, ...later.map(row => [row.filename, row.checksum])];
+  const counts = later.length ? [expected.length] : [catalog.length - 1, catalog.length];
+  if (!counts.includes(rows.length) ||
+    rows.some((row, index) => row.filename !== expected[index][0] || row.checksum !== expected[index][1])) fail("LEDGER");
+  return rows.length === expected.length;
 }
 
 async function checkStructure(client: Client, upgraded: boolean) {

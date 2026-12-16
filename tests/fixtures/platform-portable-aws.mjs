@@ -4,6 +4,11 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { hash, references } from '../../ops/temporary-idle/environment-cfn.mjs'
 import { checkIngress, ingressPolicy } from '../../ops/platform-hosting-v1/ingress.mjs'
 import { readPermanentTarget, sides } from '../../ops/platform-hosting-deploy-v1/permanent-target.mjs'
+import { FIRST_OPEN_BASELINE_OBJECTS } from '../../lib/deployments/execution/first-onboarding-baseline-versions.ts'
+import { firstOpenMediaBoundaryPolicy } from '../../lib/deployments/execution/first-open-shared-media-access.ts'
+import { firstOpenTenantExecutionBoundaryPolicy } from '../../ops/platform-hosting-v1/first-open-tenant-media.ts'
+import { portableWebInjectedSecrets } from './platform-portable-web-secrets.mjs'
+import { migrationChecksum } from '../../scripts/migration-checksum.mjs'
 
 export const cookie = 'saas_session=' + '5'.repeat(64)
 export const at = '2026-01-01T12:00:00.000Z'
@@ -22,7 +27,8 @@ export async function createOfflineTransport({ config, scope, operation }) {
   const sha256 = value => createHash('sha256').update(value).digest('hex')
   assert.ok(current, scope.stackName)
   const { account, region } = scope
-  const { edge, names, rds, roles, network, repository } = target
+  const { edge, names, rds, roles, network, repository, firstOpen } = target
+  const opening = firstOpen?.installation
   const { host, dbi, physical, stackIds } = current
   const readArn = (service, value) => `arn:aws:${service}:${region}:${account}:${value}`
   const alb = readArn('elasticloadbalancing', `loadbalancer/app/${names.alb}/1111111111111111`)
@@ -30,6 +36,9 @@ export async function createOfflineTransport({ config, scope, operation }) {
   const ruleArn = listener(443).replace(':listener/', ':listener-rule/') + '/0000000000000001'
   const albDns = `${names.alb}-100.${region}.elb.amazonaws.com`
   const zone = { Id: '/hostedzone/' + edge.hostedZoneId, Name: edge.zoneName + '.', Config: { PrivateZone: false }, CallerReference: 'zone-fixture' }
+  const prepared = current.preparedFoundation
+  const preparedTags = owner => [{ Key: 'techlong:foundation-owner', Value: owner }]
+  const preparedZone = prepared ? { ...zone, CallerReference: 'techlong-foundation-' + prepared.owner } : zone
   const tg = readArn('elasticloadbalancing', `targetgroup/${names.alb}/1111111111111111`)
   const cluster = name => readArn('ecs', `cluster/${name}`)
   const svc = readArn('ecs', `service/${names.cluster}/${names.service}`)
@@ -43,6 +52,8 @@ export async function createOfflineTransport({ config, scope, operation }) {
     FirstOpenSharedAlbCanonicalHostedZoneId: 'ZALBFIXTURE', FirstOpenSharedAlbSecurityGroupId: physical.FirstOpenSharedAlbSecurityGroup,
     FirstOpenSharedTenantSecurityGroupId: physical.FirstOpenSharedTenantSecurityGroup,
     FirstOpenPlatformWebSecurityGroupId: physical.FirstOpenPlatformWebSecurityGroup,
+    PlatformWebSecurityGroupId: physical.FirstOpenPlatformWebSecurityGroup,
+    FirstOpenSharedControlPort: '9443', ControlPort: '9443',
     FirstOpenSharedHttpsListenerArn: listener(443), HttpsListenerArn: listener(443),
     FirstOpenSharedControlListenerArn: listener(8443), ControlListenerArn: listener(8443), FirstOpenSharedWebTargetGroupArn: tg,
     FirstOpenSharedTenantFilesBucket: names.mediaBucket, FirstOpenSharedTenantMediaUrl: `https://d${dbi.toLowerCase().slice(3)}.cloudfront.net`,
@@ -95,7 +106,10 @@ export async function createOfflineTransport({ config, scope, operation }) {
       DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup },
     VpcSecurityGroups: [{ VpcSecurityGroupId: physical.FirstOpenPostgresSecurityGroup, Status: 'active' }] })
   const repo = { registryId: account, repositoryName: repository, repositoryArn: readArn('ecr', 'repository/' + repository), createdAt: at }
-  const secrets = [rds.ca.pin, ...Object.values(config.target.control?.logins ?? {})]
+  const secrets = [rds.ca.pin, ...(firstOpen ? [firstOpen.controlPublicKey] : []), ...Object.values(firstOpen?.stripe ?? {}),
+    ...(opening ? [opening.control.credentials, opening.bootstrapLogin, opening.bootstrapSeed,
+      ...(opening.tenantPayment.mode === 'test' ? [opening.tenantPayment.pin] : [])] : []),
+    ...Object.values(config.target.control?.logins ?? {})]
   const serviceRow = () => ({ serviceArn: svc, serviceName: names.service, clusterArn: cluster(names.cluster), status: 'ACTIVE',
     launchType: 'FARGATE', enableExecuteCommand: false, desiredCount: current.scaled ?? 1, runningCount: current.scaled ?? 1,
     pendingCount: 0, platformVersion: '1.4.0', taskDefinition: bindings('TaskDefinition'), deployments: [{ rolloutState: 'COMPLETED' }],
@@ -123,9 +137,18 @@ export async function createOfflineTransport({ config, scope, operation }) {
   }
 
   function cfn(action, input) {
+    const dynamicStacks = current.dynamicTenantStacks ?? []
+    if (action === 'list-stacks') {
+      return { StackSummaries: dynamicStacks.map(({ StackId, StackName, StackStatus }) => ({ StackId, StackName, StackStatus })) }
+    }
+    if (action === 'describe-stacks') {
+      const tenant = dynamicStacks.find(({ StackId }) => StackId === input.StackName)
+      if (tenant) return { Stacks: [tenant] }
+    }
     if (action === 'list-imports') {
       const cell = current.stacks.cell
-      return { Imports: cell && Object.values(cell.template.Outputs).some(row => row.Value?.['Fn::ImportValue'] === input.ExportName) ? [names.cell] : [] }
+      return { Imports: [...(cell && Object.values(cell.template.Outputs).some(row => row.Value?.['Fn::ImportValue'] === input.ExportName) ?
+        [names.cell] : []), ...(current.foreignManagementImporter ? [current.foreignManagementImporter] : [])] }
     }
     const side = sides.find(key => names[key] === input.StackName || stackIds[key] === input.StackName)
     assert.ok(side, `unexpected stack ${input.StackName}`)
@@ -197,6 +220,10 @@ export async function createOfflineTransport({ config, scope, operation }) {
     if (service === 'sts') return { Account: current.fault === 'identity' ? '999999999999' : account,
       Arn: scope.principalArn, UserId: scope.principalId ?? 'AIDAEXAMPLEPLATFORM1' }
     if (service === 'dynamodb') {
+      if (action === 'describe-table' && firstOpen && input.TableName === firstOpen.ownershipTableArn) {
+        return { Table: { TableArn: firstOpen.ownershipTableArn, TableId: 'first-open-authority-table', TableStatus: 'ACTIVE',
+          KeySchema: [{ AttributeName: 'authority_key', KeyType: 'HASH' }] } }
+      }
       assert.equal(input.TableName, names.coordination)
       if (action === 'describe-table') return { Table: { TableName: names.coordination, TableArn: readArn('dynamodb', 'table/' + names.coordination),
         TableId: target.coordinationTableId, TableStatus: 'ACTIVE', KeySchema: [{ AttributeName: 'operationKey', KeyType: 'HASH' }] } }
@@ -255,23 +282,69 @@ export async function createOfflineTransport({ config, scope, operation }) {
       }
       if (action === 'describe-network-interfaces') return { NetworkInterfaces: [] }
     }
-    if (service === 'acm') return { Certificate: { CertificateArn: edge.certificateArn, Status: 'ISSUED', NotAfter: '2099-01-01T00:00:00Z',
-      DomainName: edge.domain, SubjectAlternativeNames: ['*.' + edge.tenantDomain] } }
+    if (service === 'acm') {
+      if (prepared?.certificateDeleted) throw providerError('ResourceNotFoundException')
+      if (prepared && action === 'list-tags-for-certificate') return { Tags: preparedTags(prepared.owner) }
+      if (prepared && action === 'delete-certificate') { prepared.certificateDeleted = true; return {} }
+      return { Certificate: { CertificateArn: edge.certificateArn, Status: 'ISSUED', NotAfter: '2099-01-01T00:00:00Z',
+        DomainName: edge.domain, SubjectAlternativeNames: ['*.' + edge.tenantDomain], ...(prepared && {
+          InUseBy: live('FirstOpenSharedAlb') ? [alb] : [], DomainValidationOptions: prepared.records.map(record =>
+            ({ ResourceRecord: { Name: record.Name, Type: record.Type, Value: record.ResourceRecords[0].Value } })),
+        }) } }
+    }
     if (service === 'route53') {
-      if (action === 'get-hosted-zone') return { HostedZone: zone }
+      if (prepared?.zoneDeleted) throw providerError('NoSuchHostedZone')
+      if (action === 'get-hosted-zone') return { HostedZone: preparedZone }
+      if (prepared && action === 'list-tags-for-resource') return { ResourceTagSet: { ResourceId: input.ResourceId, Tags: preparedTags(prepared.owner) } }
+      if (prepared && action === 'change-resource-record-sets') {
+        const [change] = input.ChangeBatch.Changes
+        assert.equal(change.Action, 'DELETE')
+        const index = prepared.records.findIndex(record => hash(record) === hash(change.ResourceRecordSet))
+        assert.notEqual(index, -1)
+        prepared.records.splice(index, 1)
+        return {}
+      }
+      if (prepared && action === 'delete-hosted-zone') { prepared.zoneDeleted = true; return {} }
       if (action === 'list-resource-record-sets') return { IsTruncated: false, ResourceRecordSets: input.MaxItems === '1' ? [alias] :
-        [...(live('FirstOpenSharedWebDns') || current.fault === 'dns-collision' ? [alias] : []), ...(input.StartRecordName ? [] : all.shared.records)] }
+        [...(live('FirstOpenSharedWebDns') || current.fault === 'dns-collision' ? [alias] : []),
+          ...(input.StartRecordName ? [] : (prepared?.records ?? all.shared.records))] }
     }
     if (service === 'kms') return { KeyMetadata: { Arn: rds.kmsKeyArn, KeyId: rds.kmsKeyArn.split('/').at(-1), AWSAccountId: account,
       Enabled: true, KeyState: 'Enabled', KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: 'CUSTOMER' } }
     if (service === 'iam') {
-      if (action === 'get-role') return { Role: { Arn: Object.values(roles).find(arn => arn.endsWith('/' + input.RoleName)), RoleId: 'AROAEXAMPLE' + input.RoleName } }
+      if (opening && [opening.mediaRoleBoundaryArn, opening.tenantExecutionRoleBoundaryArn].includes(input.PolicyArn) && input.PolicyArn) {
+        if (action === 'get-policy') return { Policy: { Arn: input.PolicyArn, DefaultVersionId: 'v1', IsAttachable: true } }
+        const render = input.PolicyArn === opening.mediaRoleBoundaryArn ? firstOpenMediaBoundaryPolicy : firstOpenTenantExecutionBoundaryPolicy
+        if (action === 'get-policy-version') return { PolicyVersion: { VersionId: 'v1', IsDefaultVersion: true,
+          Document: render(Object.values(current.controlSim.opening)[0]) } }
+      }
+      const observed = current.openingIam?.find(item => item.roleArn.endsWith('/' + input.RoleName))
+      const managed = current.openingIam?.flatMap(item => item.managedPolicies ?? []).find(item => item.arn === input.PolicyArn)
+      if (managed && action === 'get-policy') return { Policy: { Arn: managed.arn, DefaultVersionId: 'v1', IsAttachable: true } }
+      if (managed && action === 'get-policy-version') return { PolicyVersion: { VersionId: 'v1', IsDefaultVersion: true,
+        Document: current.fault === 'foreign-opening-iam' ? {} : managed.policyDocument } }
+      if (action === 'get-role') return { Role: { Arn: [...Object.values(roles), ...Object.values(firstOpen ?? {}).filter(value =>
+        typeof value === 'string' && value.startsWith('arn:aws:iam::'))].find(arn => arn.endsWith('/' + input.RoleName)),
+      RoleName: input.RoleName, RoleId: 'AROA' + hash(input.RoleName).slice(0, 20).toUpperCase(),
+      AssumeRolePolicyDocument: observed?.trustDocument } }
+      if (action === 'get-role-policy') return { ...input, PolicyDocument: current.fault === 'foreign-opening-iam' ? {} :
+        observed?.policyName === input.PolicyName ? observed.policyDocument ?? observed.policySupplement : {} }
+      if (action === 'list-role-policies') return { IsTruncated: false, PolicyNames: observed?.policyName ? [observed.policyName] : [] }
+      if (action === 'list-attached-role-policies') return { IsTruncated: false,
+        AttachedPolicies: (observed?.managedPolicies ?? []).map(({ arn: PolicyArn }) => ({ PolicyArn })) }
       if (action === 'simulate-principal-policy') return { EvaluationResults: input.ActionNames.map(EvalActionName => ({
         EvalActionName, EvalResourceName: input.ResourceArns[0], EvalDecision: current.fault === 'deny' ? 'explicitDeny' : 'allowed' })) }
     }
     if (service === 'ecr') {
       if (action === 'describe-repositories') return { repositories: current.fault === 'no-repository' ? [] : [repo] }
-      if (action === 'describe-images') return { imageDetails: [{ ...repo, imageDigest: input.imageIds[0].imageDigest }] }
+      if (action === 'describe-images') {
+        const tenantRepository = firstOpen?.tenantImage.split('/').slice(1).join('/').split('@')[0]
+        if (input.repositoryName === tenantRepository) {
+          return { imageDetails: [{ ...repo, repositoryName: tenantRepository, imageDigest: current.fault === 'wrong-tenant-image'
+            ? 'sha256:' + '0'.repeat(64) : input.imageIds[0].imageDigest }] }
+        }
+        return { imageDetails: [{ ...repo, imageDigest: input.imageIds[0].imageDigest }] }
+      }
     }
     if (service === 'secretsmanager' && action === 'describe-secret') {
       const pin = secrets.find(pin => pin.arn === input.SecretId)
@@ -310,7 +383,16 @@ export async function createOfflineTransport({ config, scope, operation }) {
     if (service === 'backup' && action === 'list-recovery-points-by-resource') return { RecoveryPoints: [] }
     if (service === 'application-autoscaling' && action === 'describe-scalable-targets') return { ScalableTargets: [] }
     if (service === 'elbv2') {
-      if (action === 'describe-trust-stores') return { TrustStores: [{ TrustStoreArn: edge.trustStoreArn, Status: 'ACTIVE', NumberOfCaCertificates: 1 }] }
+      if (action === 'describe-trust-stores') {
+        if (prepared?.trustDeleted) throw providerError('TrustStoreNotFound')
+        return { TrustStores: [{ TrustStoreArn: edge.trustStoreArn, Status: 'ACTIVE', NumberOfCaCertificates: 1 }] }
+      }
+      if (prepared && action === 'describe-tags') return { TagDescriptions: [{ ResourceArn: input.ResourceArns[0], Tags: preparedTags(prepared.owner) }] }
+      if (prepared && action === 'describe-trust-store-associations') return { TrustStoreAssociations: [
+        ...(live('FirstOpenSharedControlListener') ? [{ ResourceArn: listener(8443) }] : []),
+        ...(prepared.foreignListener ? [{ ResourceArn: prepared.foreignListener }] : []),
+      ] }
+      if (prepared && action === 'delete-trust-store') { prepared.trustDeleted = true; return {} }
       if (action === 'describe-load-balancers') {
         if (!live('FirstOpenSharedAlb')) throw providerError('LoadBalancerNotFound')
         return { LoadBalancers: [{ LoadBalancerArn: alb, Type: 'application', Scheme: 'internet-facing', IpAddressType: 'ipv4',
@@ -320,8 +402,9 @@ export async function createOfflineTransport({ config, scope, operation }) {
       }
       if (action === 'describe-listeners') {
         if (!live('FirstOpenSharedAlb')) throw providerError('ListenerNotFound')
-        return { Listeners: [443, 8443].filter(port => !input.ListenerArns || input.ListenerArns.includes(listener(port))).map(port =>
-          ({ ListenerArn: listener(port), LoadBalancerArn: alb, Port: port, DefaultActions: fixedResponse })) }
+        const ports = [443, ...(live('FirstOpenSharedControlListener') ? [8443] : [])]
+        return { Listeners: ports.filter(port => !input.ListenerArns || input.ListenerArns.includes(listener(port))).map(port =>
+          ({ ListenerArn: listener(port), LoadBalancerArn: alb, Port: port, Protocol: 'HTTPS', DefaultActions: fixedResponse })) }
       }
       if (action === 'describe-target-groups') {
         if (!live('FirstOpenSharedWebTargetGroup')) throw providerError('TargetGroupNotFound')
@@ -331,12 +414,22 @@ export async function createOfflineTransport({ config, scope, operation }) {
       if (action === 'describe-rules') {
         if (!live('FirstOpenSharedWebListenerRule') && input.RuleArns) throw providerError('RuleNotFound')
         const conditions = platform().FirstOpenSharedWebListenerRule?.Properties.Conditions
+        if (input.ListenerArn === listener(8443)) return { Rules: [
+          { RuleArn: listener(8443).replace(':listener/', ':listener-rule/') + '/0000000000000001', IsDefault: true },
+          ...(current.foreignManagementRule ? [{ RuleArn: current.foreignManagementRule, IsDefault: false }] : []),
+        ] }
         return { Rules: conditions && input.ListenerArn !== listener(8443) ? [{ RuleArn: ruleArn, Conditions: conditions,
           Actions: current.rule ?? [{ Type: 'forward', TargetGroupArn: tg }] }] : [] }
       }
       if (action === 'modify-rule') { current.rule = input.Actions; return {} }
     }
     if (service === 's3api') {
+      if (action === 'head-object' && input.Bucket === firstOpen?.baselineBucket) {
+        const [kind, object] = Object.entries(FIRST_OPEN_BASELINE_OBJECTS).find(([, object]) => object.key === input.Key)
+        assert.equal(input.ExpectedBucketOwner, account)
+        assert.equal(input.VersionId, opening.baselineVersions[kind])
+        return { ContentLength: object.bytes, VersionId: current.fault === 'wrong-baseline-version' ? 'other' : input.VersionId }
+      }
       if (action === 'list-buckets') return { Buckets: live('FirstOpenSharedTenantFiles') ? [{ Name: names.mediaBucket, CreationDate: at }] : [] }
       if (!live('FirstOpenSharedTenantFiles')) throw providerError('NoSuchBucket')
       if (action === 'get-bucket-location') return { LocationConstraint: region === 'us-east-1' ? null : region }
@@ -376,7 +469,7 @@ export async function createOfflineTransport({ config, scope, operation }) {
         if (!props) throw providerError('ClientException', 'Unable to describe task definition.')
         const container = props.ContainerDefinitions[0]
         return { taskDefinition: { taskDefinitionArn: bindings('TaskDefinition'), family: props.Family, status: current.taskStatus ?? 'ACTIVE', networkMode: props.NetworkMode,
-          executionRoleArn: props.ExecutionRoleArn, requiresCompatibilities: props.RequiresCompatibilities, cpu: props.Cpu, memory: props.Memory,
+          executionRoleArn: props.ExecutionRoleArn, taskRoleArn: props.TaskRoleArn, requiresCompatibilities: props.RequiresCompatibilities, cpu: props.Cpu, memory: props.Memory,
           containerDefinitions: [{ name: 'web', image: container.Image, command: container.Command,
             environment: container.Environment.map(({ Name: name, Value: value }) => ({ name, value })),
             secrets: container.Secrets.map(({ Name: name, ValueFrom: valueFrom }) => ({ name, valueFrom })) }] } }
@@ -420,6 +513,7 @@ export async function createOfflineTransport({ config, scope, operation }) {
   }
   const fetch = async (url, options) => {
     const env = Object.fromEntries(web().Environment.map(({ Name, Value }) => [Name, Value]))
+    Object.assign(env, portableWebInjectedSecrets(env, web().Secrets.map(({ Name }) => Name)))
     const policy = ingressPolicy(env, { host: '0.0.0.0', port: 3000 })
     const headers = { host: url.host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443' }
     const status = checkIngress({ headers, rawHeaders: Object.entries(headers).flat(), method: options.method, url: url.pathname }, policy)
@@ -472,11 +566,30 @@ export async function createOfflineTransport({ config, scope, operation }) {
         }
         if (sql.startsWith('SELECT current_database() AS db')) return { rows: [{ db: 'techlong_control', login: role, role, version: '160014',
           port: 5432, tls: true, recovery: false, read_only: readOnly ? 'on' : 'off', db_oid: '16414' }] }
-        if (sql.startsWith('SELECT to_regclass')) return { rows: [{ has_ledger: Boolean(tx.ledger), schemas: '0',
+        if (sql.startsWith("SELECT to_regclass('public.schema_migrations')")) return { rows: [{ has_ledger: Boolean(tx.ledger), schemas: '0',
           public_objects: tx.ledger ? '42' : current.fault === 'nonempty' ? '1' : '0' }] }
-        if (sql.startsWith('SELECT rolname')) return { rows: tx.roles }
+        if (sql.startsWith('SELECT rolname')) return { rows: tx.roles.filter(row => args[0].includes(row.name)) }
         if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] }
         if (sql.startsWith('SELECT filename, checksum')) return { rows: tx.ledger }
+        if (sql.startsWith('SELECT NOT EXISTS (') && sql.includes('public.first_open_executions e')) {
+          return { rows: [{ ready: current.fault !== 'unresolved-legacy-execution' }] }
+        }
+        if (sql.includes('AS snapshots,') && sql.includes('deployment_tenant_payment_bindings')) {
+          return { rows: [{ snapshots: tx.approvalSnapshot ? 5 : 0, immutable: Boolean(tx.approvalSnapshot),
+            paymentRead: Boolean(tx.tenantPaymentBindings), paymentWrite: false }] }
+        }
+        if (sql.startsWith('WITH routines AS (') && sql.includes('public.register_tenant_payment_authorization')) {
+          return { rows: [{ routines: tx.tenantPaymentAuthorization ? 2 : 0, secured: true, scoped: true, webNoDirectWrite: true,
+            exactBodies: current.fault !== 'tampered-payment-authorization' &&
+              tx.tenantPaymentAuthorization?.every((checksum, index) => checksum === args[index + 4]) === true }] }
+        }
+        if (sql.includes("to_regclass('public.deployment_tenant_retirements') IS NOT NULL AS present")) {
+          return { rows: [{ present: Boolean(tx.tenantRetirements), fences: tx.tenantRetirements ? 3 : 0, noRuntimeWrite: true }] }
+        }
+        if (sql.includes("to_regclass('public.deployment_failed_tenant_retirements') IS NOT NULL AS present")) {
+          return { rows: [{ present: Boolean(tx.failedTenantRetirementGuard), fences: tx.failedTenantRetirementGuard ? 6 : 0,
+            noRuntimeWrite: true, exactGuard: tx.failedTenantRetirementGuard === args[2] }] }
+        }
         if (sql.startsWith('SELECT attname AS name')) return { rows: args[0].map(name => ({ name, optional: true,
           type: /_pid$|_code$/.test(name) ? 'integer' : /_at$/.test(name) ? 'bigint' : 'text' })) }
         if (sql.startsWith('SELECT t.relname AS relation')) return { rows: args[0].map(name => ({ name, validated: true,
@@ -504,6 +617,50 @@ export async function createOfflineTransport({ config, scope, operation }) {
           if (session) assert.deepEqual([session.id, session.user], [id, user])
           return { rows: [{ expiresAt: session ? String(session.expiresAt) : null,
             issuedAt: session ? String(session.issuedAt) : null, tokenMatches: session?.tokenHash === tokenHash }] }
+        }
+        if (sql.startsWith("SELECT policy::jsonb->'firstOpenEnvironment'")) {
+          const row = tx.environments.find(row => row.id === args[0] && row.status === 'active')
+          return { rows: row ? [{ binding: tx.opening?.[row.id] }] : [] }
+        }
+        if (sql.startsWith('SELECT worker_role_arn AS "workerRoleArn"')) return { rows: tx.cellBinding ? [tx.cellBinding] : [] }
+        if (sql.includes("to_regclass('public.deployment_first_open_resource_bindings') IS NOT NULL AS present")) {
+          return { rows: [{ present: Boolean(tx.resourceMigration), readable: Boolean(tx.resourceMigration), writable: false,
+            writerCallable: Boolean(tx.resourceBindingRoutine), readerCallable: false, writerDirectWrite: false }] }
+        }
+        if (sql.startsWith('SELECT pg_catalog.to_regnamespace')) {
+          return { rows: [{ schema_exists: Boolean(tx.purchase?.schema), owner_exists: Boolean(tx.purchase?.owner) }] }
+        }
+        if (sql.startsWith('SELECT pg_catalog.pg_get_userbyid(n.nspowner)')) {
+          const { purchase } = tx
+          assert.ok(purchase.schema && purchase.table)
+          return { rows: [{ schema_owner: purchase.owner, table_owner: purchase.owner, relkind: 'r', owner_restricted: true,
+            runtime_usage: true, runtime_schema_write: false, schema_acl_drift: false, table_acl_drift: false, runtime_private_access: false }] }
+        }
+        if (sql.startsWith('SELECT a.attname AS name, a.atttypid')) {
+          assert.deepEqual(args, ['platform_first_purchase.order_scope'])
+          const columns = ['order_id', 'environment_id', 'release_id']
+          if (tx.purchase.recoveryColumn) columns.push('checkout_request_sha256')
+          return { rows: columns.map((name, index) => ({ name, plain_text: true, required: index < 3,
+            has_default: false, identity: '', generated: '' })) }
+        }
+        if (sql.startsWith('SELECT c.conname AS name, c.contype')) {
+          assert.deepEqual(args, ['platform_first_purchase.order_scope'])
+          const constraints = [{ name: 'order_scope_pkey', kind: 'p', validated: true, definition: 'PRIMARY KEY (order_id)' }]
+          if (tx.purchase.recoveryColumn && !tx.purchase.missingRecoveryConstraint) {
+            constraints.push({ name: 'order_scope_checkout_request_sha256_check', kind: 'c', validated: true,
+              no_inherit: false, expression: "(checkout_request_sha256 ~ '^[a-f0-9]{64}$'::text)" })
+          }
+          return { rows: constraints }
+        }
+        if (sql.startsWith('SELECT p.proname AS name FROM pg_catalog.pg_proc')) {
+          assert.deepEqual(args, ['platform_first_purchase'])
+          return { rows: Object.keys(tx.purchase.routines).map(name => name.split('.')[1]).sort().map(name => ({ name })) }
+        }
+        if (sql.startsWith('SELECT p.prosrc AS source')) {
+          const [signature, role, other] = args
+          const routine = tx.purchase?.routines?.[signature.split('(')[0]]
+          return { rows: routine ? [{ ...routine, owner: tx.purchase.owner, allowed: routine.role === role,
+            other_allowed: routine.role === other, routine_acl_drift: !routine.revoked || Boolean(routine.foreignGrant) }] : [] }
         }
         assert.equal(readOnly, false, 'unexpected SQL in READ ONLY')
         if (sql === 'COMMIT') {
@@ -533,6 +690,18 @@ export async function createOfflineTransport({ config, scope, operation }) {
           row.platformDomain = args[1]
           return { rowCount: 1 }
         }
+        if (sql.includes("SET policy = jsonb_set(policy::jsonb, '{firstOpenEnvironment}'")) {
+          const row = tx.environments.find(row => row.id === args[0] && row.status === 'active')
+          if (!row) return { rowCount: 0 }
+          tx.opening ??= {}
+          tx.opening[row.id] = JSON.parse(args[1])
+          return { rowCount: 1 }
+        }
+        if (sql.startsWith('INSERT INTO public.deployment_environment_bindings')) {
+          assert.ok(tx.opening?.[args[0]])
+          tx.cellBinding = { workerRoleArn: args[1], cloudFormationRoleArn: args[2], parameters: JSON.parse(args[3]), status: 'active' }
+          return { rowCount: 1 }
+        }
         if (sql.startsWith('INSERT INTO public.deployment_environments')) {
           const [id, key, account, region, cellKey, tenantDomain, platformDomain, , seedId] = args
           assert.ok(tx.environments.some(row => row.id === seedId && row.status === 'inactive'))
@@ -543,14 +712,62 @@ export async function createOfflineTransport({ config, scope, operation }) {
         }
         if (sql.startsWith('INSERT INTO public.schema_migrations SELECT')) tx.ledger = args[0].map((filename, index) =>
           ({ filename, checksum: args[1][index] }))
+        if (sql.startsWith('INSERT INTO public.schema_migrations(filename, checksum, applied_at) VALUES')) {
+          assert.ok(!tx.ledger.some(row => row.filename === args[0]))
+          tx.ledger.push({ filename: args[0], checksum: args[1] })
+        }
         if (sql.startsWith('CREATE ROLE "techlong_saas_control_migrator"')) tx.roles = [
           { name: 'techlong_saas_control_migrator', login: false, oid: '17734' },
           { name: 'techlong_platform_web_acceptance_v1', login: true, oid: '17808' },
           { name: 'techlong_sandbox_first_purchase_webhook', login: true, oid: '17809' },
         ]
+        if (sql.startsWith('CREATE TABLE public.deployment_first_open_resource_bindings')) tx.resourceMigration = true
+        if (sql.startsWith('CREATE FUNCTION public.persist_first_open_resource_binding')) tx.resourceBindingRoutine = true
+        if (sql.includes('CREATE TRIGGER first_open_execution_approval_snapshot_immutable')) tx.approvalSnapshot = true
+        if (sql.includes('CREATE TABLE public.deployment_tenant_payment_bindings')) tx.tenantPaymentBindings = true
+        if (sql.includes('CREATE FUNCTION public.register_tenant_payment_authorization')) {
+          tx.tenantPaymentAuthorization = ['$register$', '$current$'].map(delimiter => migrationChecksum(sql.split(delimiter)[1]))
+        }
+        if (sql.includes('CREATE TABLE public.deployment_tenant_retirements')) tx.tenantRetirements = true
+        if (sql.includes('CREATE TABLE public.deployment_failed_tenant_retirements')) {
+          tx.failedTenantRetirementGuard = migrationChecksum(sql.split('$failed_tenant_guard$')[1])
+        }
+        if (sql.startsWith('CREATE ROLE techlong_platform_first_purchase_definer')) {
+          assert.ok(!tx.purchase?.owner)
+          tx.purchase = { owner: 'techlong_platform_first_purchase_definer', routines: {} }
+        }
+        if (sql.startsWith('CREATE SCHEMA platform_first_purchase')) tx.purchase.schema = true
+        if (sql.startsWith('CREATE TABLE platform_first_purchase.order_scope ')) {
+          tx.purchase.table = true
+          tx.purchase.recoveryColumn = sql.includes('checkout_request_sha256 text')
+          if (tx.purchase.recoveryColumn) assert.match(sql, /CONSTRAINT order_scope_checkout_request_sha256_check/)
+        }
+        if (sql.startsWith('ALTER TABLE platform_first_purchase.order_scope ')) {
+          assert.ok(tx.purchase.table && !tx.purchase.recoveryColumn)
+          assert.match(sql, /ADD COLUMN checkout_request_sha256 text/)
+          assert.match(sql, /CONSTRAINT order_scope_checkout_request_sha256_check/)
+          tx.purchase.recoveryColumn = true
+        }
+        if (sql.startsWith('CREATE FUNCTION platform_first_purchase.')) {
+          const name = sql.slice('CREATE FUNCTION '.length).split('(')[0]
+          tx.purchase.routines[name] = { source: sql.split('$purchase$')[1], definer: sql.includes('SECURITY DEFINER'),
+            config: sql.includes('SET search_path TO pg_catalog, public, pg_temp') ? ['search_path=pg_catalog, public, pg_temp'] : [] }
+        }
+        if (sql.includes('REVOKE ALL ON FUNCTION platform_first_purchase.')) {
+          const name = sql.match(/REVOKE ALL ON FUNCTION (platform_first_purchase\.[a-z_]+)\(/)?.[1]
+          const role = sql.match(/GRANT EXECUTE ON FUNCTION platform_first_purchase\.[a-z_]+\([^)]*\) TO (\w+)/)?.[1]
+          assert.ok(name && role)
+          Object.assign(tx.purchase.routines[name], { revoked: true, role })
+        }
+        if (sql.startsWith('CREATE ROLE "techlong_saas_first_open_')) {
+          const name = sql.split('"')[1]
+          tx.roles.push({ name, login: false, oid: String(17900 + tx.roles.length) })
+        }
         if (sql.startsWith('ALTER ROLE') && sql.includes('PASSWORD')) {
           assert.match(sql, /SCRAM-SHA-256\$4096:/)
           assert.doesNotMatch(sql, /synthetic-fixture-only-password/)
+          const actor = tx.roles.find(candidate => candidate.name === sql.split('"')[1])
+          if (actor) actor.login = true
         }
         if (sql.startsWith('INSERT INTO public.users')) tx.user = { id: args[0], email: args[1] }
         if (sql.startsWith('INSERT INTO public.subscription_purchase_orders')) {

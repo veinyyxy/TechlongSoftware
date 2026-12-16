@@ -185,6 +185,29 @@ test("shared role catalog requires connection to the exact tenant and denies the
   }
 });
 
+test("a second RDS environment enforces the same cross-database isolation before restore", async () => {
+  const target = { ...sharedTarget, host: "stage-control.hash22.eu-west-1.rds.amazonaws.com",
+    dbInstanceIdentifier: "stage-control", dbiResourceId: "db-STAGECONTROL74" };
+  const environment = { account: "112233445566", region: "eu-west-1",
+    rds: { identifier: target.dbInstanceIdentifier, host: target.host, resourceId: target.dbiResourceId } };
+  const sharedIsolation = [sharedNames.managementRole, sharedNames.applicationRole, sharedNames.inspectorRole].map(username =>
+    ({ username, isolatedLogin: true, tenantConnect: true, controlConnect: username === sharedNames.applicationRole, otherTenantConnect: false }));
+  const result = sharedFixture(target, { sharedIsolation });
+  const adapter = createTenantPostgresAdapter({ target, environment, databaseUrl: sharedUrl(target),
+    ca: rootCertificates[0], createClient: result.createClient });
+  await assert.rejects(adapter.inspect(), { code: "TENANT_POSTGRES_SHARED_ISOLATION" });
+  assert.deepEqual(result.calls.slice(-2), ["ROLLBACK", "end"]);
+  for (const bad of [{ ...target, database: "techlong_control" }, { ...target, dbiResourceId: "db-FOREIGN6789" }]) {
+    assert.throws(() => createTenantPostgresAdapter({ target: bad, environment, databaseUrl: sharedUrl(bad),
+      ca: rootCertificates[0], createClient: result.createClient }), { code: "TENANT_POSTGRES_SHARED_TARGET" });
+  }
+  const arn = "arn:aws:secretsmanager:eu-west-1:112233445566:secret:techlong/stage/tenant/demo/runtime/g1-abcdef";
+  assert.throws(() => tenantRdsApplicationConfiguration({ target, environment,
+    runtimeSecretArn: arn.replace(environment.account, "998877665544"), versionId: "a".repeat(32) }),
+  { code: "TENANT_POSTGRES_APPLICATION_BINDING" });
+  assert.equal(result.configs.length, 1);
+});
+
 test("shared first-open rejects occupied, wrong owner, public RDS, or mismatched marker before any restore", async () => {
   const { BASELINE_CATALOG_PINS: pins } = await loadFirstOpenTenantPostgresPrograms(backendDirectory);
   for (const [observed, code] of [[{}, "TENANT_POSTGRES_NOT_EMPTY"],

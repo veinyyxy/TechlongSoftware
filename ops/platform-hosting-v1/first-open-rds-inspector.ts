@@ -5,20 +5,23 @@ import type { EcsFirstOpenApproval } from "../../lib/deployments/execution/ecs-f
 import { firstOpenControlAudience } from "../../lib/deployments/execution/control-jwt.ts";
 import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT,
   FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT, isFirstOpenPublicSubnetIds, isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds,
-  isFirstOpenSharedIngress, type FirstOpenRdsIngress, type FirstOpenSharedIngress } from "../../lib/deployments/execution/first-open-tenant-network.ts";
+  isFirstOpenDirectIngress, isFirstOpenSharedIngress, type FirstOpenRdsIngress, type FirstOpenSharedIngress } from "../../lib/deployments/execution/first-open-tenant-network.ts";
 import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, isFirstOpenSharedRdsEndpoint, sharedRdsTenantNamesFromMarker } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
 import type { FirstOnboardingRuntimeReader } from "../../lib/deployments/execution/first-onboarding-inspection.ts";
 import { canonicalJson } from "../../lib/deployments/execution/hash.ts";
 import { bindSharedTenantMediaAccess } from "../../lib/deployments/execution/first-open-shared-media-access.ts";
+import { assertFirstOpenRdsTaskDefinition } from "../../lib/deployments/execution/single-tenant-workload-strategy.ts";
 import type { InstanceBinding, SoftwareRelease } from "../../lib/deployments/releases/contract.ts";
-import { FIRST_OPEN_RDS_INGRESS_RULES, FIRST_OPEN_RDS_TARGET_GROUPS, FIRST_OPEN_SHARED_INGRESS_RULES, sampleInstanceRelease,
+import { FIRST_OPEN_DIRECT_INGRESS_RULES, FIRST_OPEN_RDS_INGRESS_RULES, FIRST_OPEN_RDS_TARGET_GROUPS, FIRST_OPEN_SHARED_INGRESS_RULES, sampleInstanceRelease,
   type ReleaseMetadataApi, type ReleaseSamplingBinding } from "../../lib/deployments/releases/sampling.ts";
-import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, isFirstOpenRuntimeRole,
+import { FIRST_OPEN_TASK_ACCOUNT, FIRST_OPEN_TASK_REGION, isFirstOpenRuntimeRole,
   isFirstOpenRuntimeSession, type FirstOpenRuntimeIdentity } from "./first-open-task-identity.ts";
+import { firstOpenTenantStackName, isFirstOpenTenantHostname, type FirstOpenEnvironmentScope } from "./first-open-environment.ts";
 import { createTenantPostgresAdapter } from "./first-open-tenant-postgres.mjs";
 import { createFirstOpenInspectorSdk, isFirstOpenRoute53Endpoint, readFirstOpenBuyerTechnical, readFirstOpenPrivateTechnical } from "./first-open-inspector-sdk.ts";
 import { FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT } from "./first-open-https-scope.ts";
-import { assertFirstOpenSharedStackOutputs, sharedCellOutputParameters } from "./first-open-rds-cell.ts";
+import { assertFirstOpenSharedStackOutputs, directCellOutputParameters, sharedCellOutputParameters } from "./first-open-rds-cell.ts";
+import { firstOpenTenantExecutionRoleName } from "./first-open-tenant-media.ts";
 
 type Approval = Pick<EcsFirstOpenApproval, "instanceId" | "workspaceId" | "hostname" | "baselineDigest" | "databaseSchemaVersion" | "dnsTarget" | "writeBefore"> &
   Partial<Pick<EcsFirstOpenApproval, "executionId">>;
@@ -33,7 +36,8 @@ export interface FirstOpenRdsInspectorMaterial {
   publicSubnetIds?: readonly string[];
   route53Endpoint: string;
   ingress: FirstOpenRdsIngress | FirstOpenSharedIngress;
-  trustStoreArn: string;
+  trustStoreArn?: string;
+  tenantExecutionRoleArn?: string;
   tenant: {
     host: string;
     dbInstanceIdentifier: string;
@@ -53,17 +57,12 @@ type Scope = { productId: string; environmentId: string };
 type InspectorOptions = {
   approval: Approval; scope: Scope; release: SoftwareRelease; identity: Task;
   material(signal: AbortSignal): FirstOpenRdsInspectorMaterial | Promise<FirstOpenRdsInspectorMaterial>;
-  now?: () => number;
+  now?: () => number; environment?: FirstOpenEnvironmentScope; readCa?: () => Promise<string>;
 };
 
 const sha = /^[a-f0-9]{64}$/;
 const digest = /^sha256:[a-f0-9]{64}$/;
 const name = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
-const cfArn = `arn:aws:cloudformation:${region}:${account}:stack/`;
-const ecsArn = `arn:aws:ecs:${region}:${account}:`;
-const elbArn = `arn:aws:elasticloadbalancing:${region}:${account}:`;
-const secretArn = `arn:aws:secretsmanager:${region}:${account}:secret:`;
-const ecrRepositoryPrefix = `${account}.dkr.ecr.${region}.amazonaws.com/`;
 const tenantNetworkScope = "ECS_FIRST_OPEN_INSPECTOR_TENANT_NETWORK_SCOPE";
 
 function requireScope(assertion: unknown, code = "ECS_FIRST_OPEN_INSPECTOR_SCOPE"): asserts assertion {
@@ -74,18 +73,29 @@ function same(input: unknown, expected: unknown) {
   return canonicalJson(input) === canonicalJson(expected);
 }
 
-function scopedStack(stackId: string, name: string) {
-  const prefix = `${cfArn}${name}/`;
+function scopedStack(stackId: string, name: string, environment?: FirstOpenEnvironmentScope) {
+  const { account = FIRST_OPEN_TASK_ACCOUNT, region = FIRST_OPEN_TASK_REGION } = environment ?? {};
+  const prefix = `arn:aws:cloudformation:${region}:${account}:stack/${name}/`;
   return stackId.startsWith(prefix) && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(stackId.slice(prefix.length));
 }
 
-async function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: Approval, stackId: string, databaseName: Database) {
-  const { stackName, sampling, mediaPublicBaseUrl, privateSubnetIds, publicSubnetIds, route53Endpoint, ingress, trustStoreArn, tenant } = structuredClone(material);
-  requireScope(stackName === awsSandboxTenantStackName(approval.instanceId) && scopedStack(stackId, stackName));
+async function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: Approval, stackId: string, databaseName: Database, environment?: FirstOpenEnvironmentScope) {
+  const { stackName, sampling, mediaPublicBaseUrl, privateSubnetIds, publicSubnetIds, route53Endpoint, ingress, trustStoreArn, tenant,
+    tenantExecutionRoleArn } = structuredClone(material);
+  const { account = FIRST_OPEN_TASK_ACCOUNT, region = FIRST_OPEN_TASK_REGION } = environment ?? {};
+  const secretArn = `arn:aws:secretsmanager:${region}:${account}:secret:`;
+  const expectedName = environment ? firstOpenTenantStackName(environment, approval.instanceId) : awsSandboxTenantStackName(approval.instanceId);
+  requireScope(stackName === expectedName && scopedStack(stackId, stackName, environment));
   const shared = isFirstOpenSharedIngress(ingress) ? ingress : undefined;
+  const direct = isFirstOpenDirectIngress(ingress);
   const legacy = isFirstOpenRdsIngress(ingress) ? ingress : undefined;
-  requireScope(shared || legacy);
-  const sharedMedia = await bindSharedTenantMediaAccess(sampling.persistence, approval.instanceId);
+  requireScope(environment ? direct && same(ingress, environment.ingress) : shared || legacy);
+  if (tenantExecutionRoleArn !== undefined) {
+    requireScope(environment && direct && tenantExecutionRoleArn !== environment.tenantExecutionRoleArn &&
+      tenantExecutionRoleArn === `arn:aws:iam::${account}:role/${firstOpenTenantExecutionRoleName(environment, approval.instanceId)}`,
+    "ECS_FIRST_OPEN_INSPECTOR_TASK_SECRET_BINDING");
+  }
+  const sharedMedia = await bindSharedTenantMediaAccess(sampling.persistence, approval.instanceId, environment);
   requireScope(!sharedMedia || shared, "FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
   requireScope(!sharedMedia || typeof mediaPublicBaseUrl === "string" && /^https:\/\/[a-z0-9]+\.cloudfront\.net$/.test(mediaPublicBaseUrl),
     "FIRST_OPEN_MEDIA_PUBLIC_URL_SCOPE");
@@ -94,13 +104,14 @@ async function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: A
   requireScope(shared ? isFirstOpenPublicSubnetIds(publicSubnetIds) && privateSubnetIds === undefined :
     publicSubnetIds === undefined && isFirstOpenRdsPrivateSubnetIds(privateSubnetIds) &&
     sampling.cellOutputParameters?.SubnetIds === FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT, tenantNetworkScope);
-  requireScope(shared ? same(sampling.cellOutputParameters, sharedCellOutputParameters) :
+  requireScope(shared ? same(sampling.cellOutputParameters, direct ? directCellOutputParameters : sharedCellOutputParameters) :
     sampling.cellOutputParameters.HttpsListenerArn === "HttpsListenerArn" &&
     sampling.cellOutputParameters[FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT] === FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT &&
     sampling.cellOutputParameters[FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT] === FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT &&
     sampling.cellOutputParameters.ClusterName === "ClusterName" && !Object.hasOwn(sampling.cellOutputParameters, "ControlListenerArn"));
-  requireScope(scopedStack(sampling.cellStackId, "techlong-sandbox-cell-sandbox-1") &&
-    scopedStack(sampling.platformStackId, "techlong-sandbox-platform-hosting-v1") &&
+  requireScope((environment ? sampling.cellStackId === environment.cellStackId && sampling.platformStackId === environment.platformStackId &&
+    sampling.hostedZoneId === environment.hostedZoneId : scopedStack(sampling.cellStackId, "techlong-sandbox-cell-sandbox-1") &&
+    scopedStack(sampling.platformStackId, "techlong-sandbox-platform-hosting-v1")) &&
     sampling.apiHostname === approval.hostname && /^[A-Z0-9]{4,32}$/.test(sampling.hostedZoneId) &&
     sampling.database.kind === "instance" && sampling.database.profile === "full_password" &&
     sampling.database.schemaVersion === approval.databaseSchemaVersion && sampling.database.identifier === tenant.dbInstanceIdentifier &&
@@ -114,55 +125,65 @@ async function bindMaterial(material: FirstOpenRdsInspectorMaterial, approval: A
     sampling.secrets.every(secret => secret.arn.startsWith(secretArn) &&
       /^[A-Za-z0-9/_+=.@-]{1,512}$/.test(secret.arn.slice(secretArn.length)) && /^[A-Za-z0-9-]{32,64}$/.test(secret.versionId)) &&
     sampling.secrets.some(secret => secret.arn === tenant.runtimeSecretArn));
-  const trustStorePrefix = elbArn + "truststore/";
+  const trustStorePrefix = `arn:aws:elasticloadbalancing:${region}:${account}:truststore/`;
   requireScope([publicIngress.dnsName, "dualstack." + publicIngress.dnsName].includes(approval.dnsTarget) &&
-    typeof trustStoreArn === "string" && trustStoreArn.startsWith(trustStorePrefix) &&
-    /^[A-Za-z0-9-]{1,32}\/[a-f0-9]{16}$/.test(trustStoreArn.slice(trustStorePrefix.length)));
+    (direct ? trustStoreArn === undefined : typeof trustStoreArn === "string" && trustStoreArn.startsWith(trustStorePrefix) &&
+      /^[A-Za-z0-9-]{1,32}\/[a-f0-9]{16}$/.test(trustStoreArn.slice(trustStorePrefix.length))));
   requireScope(tenant.database === databaseName && /^tenant_[a-z0-9]{1,16}_db$/.test(tenant.database) &&
     /^[a-z][a-z0-9-]{0,62}$/.test(tenant.dbInstanceIdentifier) &&
-    tenant.host.startsWith(tenant.dbInstanceIdentifier + ".") && /^[a-z0-9.-]+\.ca-central-1\.rds\.amazonaws\.com$/.test(tenant.host) &&
+    (environment ? tenant.host === environment.rds.host && tenant.dbInstanceIdentifier === environment.rds.identifier &&
+      tenant.dbiResourceId === environment.rds.resourceId :
+      tenant.host.startsWith(tenant.dbInstanceIdentifier + ".") && /^[a-z0-9.-]+\.ca-central-1\.rds\.amazonaws\.com$/.test(tenant.host)) &&
     /^db-[A-Z0-9]{10,64}$/.test(tenant.dbiResourceId) && /^[1-9][0-9]{0,9}$/.test(tenant.databaseOid) &&
     [tenant.owner, tenant.username, tenant.applicationRole].every(role => name.test(role)) &&
     new Set([tenant.owner, tenant.username, tenant.applicationRole]).size === 3 &&
     /^tl_owner_[a-f0-9]{32}_g1$/.test(tenant.ownershipMarker));
   if (shared) {
     const names = sharedRdsTenantNamesFromMarker(tenant.ownershipMarker);
-    requireScope(isFirstOpenSharedRdsEndpoint(tenant.host) && tenant.dbInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID &&
+    requireScope((environment || isFirstOpenSharedRdsEndpoint(tenant.host) && tenant.dbInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID) &&
       tenant.database === names.database && tenant.owner === names.managementRole && tenant.username === names.inspectorRole &&
       tenant.applicationRole === names.applicationRole, "ECS_FIRST_OPEN_INSPECTOR_RDS_SCOPE");
     requireScope(/^exec_[a-f0-9]{32}$/.test(approval.executionId ?? ""));
   }
   return { sampling, media, subnets: (shared ? publicSubnetIds : privateSubnetIds)!, shared, publicIngress, ingress,
-    trustStoreArn, tenant, route53Endpoint };
+    trustStoreArn, tenant, route53Endpoint, tenantExecutionRoleArn };
 }
 
 type BoundMaterial = Awaited<ReturnType<typeof bindMaterial>>;
 type Cloud = ReturnType<typeof createFirstOpenInspectorSdk>;
 type Technical = typeof readFirstOpenPrivateTechnical;
-type DatabaseReader = (input: { tenant: BoundMaterial["tenant"]; baselineDigest: string; signal: AbortSignal }) => Promise<DatabaseObservation>;
+type DatabaseReader = (input: { tenant: BoundMaterial["tenant"]; baselineDigest: string; signal: AbortSignal;
+  readCa?: () => Promise<string>; environment?: FirstOpenEnvironmentScope }) => Promise<DatabaseObservation>;
 type ResourceRow = { LogicalResourceId?: string; PhysicalResourceId?: string; ResourceType?: string; ResourceStatus?: string };
 
-function readTenantDatabase({ tenant, baselineDigest, signal }: Parameters<DatabaseReader>[0]) {
+async function readTenantDatabase({ tenant, baselineDigest, signal, readCa, environment }: Parameters<DatabaseReader>[0]) {
   const { databaseUrl, applicationRole, ...approved } = tenant;
   return createTenantPostgresAdapter({ target: { ...approved, kind: "rds", engine: "postgres", port: 5432 },
-    localPassword: undefined, localSsl: undefined, databaseUrl, ca: readFileSync("/app/certs/amazon-rds.pem", "utf8") })
+    localPassword: undefined, localSsl: undefined, databaseUrl, environment, ca: readCa ? await readCa() : readFileSync("/app/certs/amazon-rds.pem", "utf8") })
     .inspectFirstOpen({ applicationRole, baselineDigest, signal });
 }
 
 function makeReadBoundary(input: {
   bound: BoundMaterial; approval: Approval; stackId: string; release: SoftwareRelease; cloud: Cloud;
-  technical: Technical; signal: AbortSignal; now: () => number;
+  technical: Technical; signal: AbortSignal; now: () => number; environment?: FirstOpenEnvironmentScope;
 }) {
-  const { bound: { sampling, media, subnets, shared, publicIngress, ingress, tenant }, approval, stackId, release, cloud, technical, signal, now } = input;
+  const { bound: { sampling, media, subnets, shared, publicIngress, ingress, tenant, tenantExecutionRoleArn },
+    approval, stackId, release, cloud, technical, signal, now, environment } = input;
+  const { account = FIRST_OPEN_TASK_ACCOUNT, region = FIRST_OPEN_TASK_REGION } = environment ?? {};
+  const ecsArn = `arn:aws:ecs:${region}:${account}:`;
+  const elbArn = `arn:aws:elasticloadbalancing:${region}:${account}:`;
+  const ecrRepositoryPrefix = `${account}.dkr.ecr.${region}.amazonaws.com/`;
   const cluster = ingress.clusterArn.slice((ecsArn + "cluster/").length);
   let resources: ResourceRow[] = [], taskArns: string[] = [], observedDns: string | undefined, reads = 0;
   let targetHealthReads = 0;
   const lbArns = shared ? [shared.albArn] : [publicIngress.albArn, ingress.albArn];
-  const listenerArns = shared ? [shared.httpsListenerArn, shared.controlListenerArn] :
+  const direct = isFirstOpenDirectIngress(ingress);
+  const listenerArns = direct ? [ingress.httpsListenerArn] : shared ? [shared.httpsListenerArn, shared.controlListenerArn!] :
     [publicIngress.httpsListenerArn, ingress.httpsListenerArn, ingress.controlListenerArn];
-  const ruleListeners = shared ? [shared.httpsListenerArn, shared.httpsListenerArn, shared.controlListenerArn] :
+  const ruleListeners = direct ? [ingress.httpsListenerArn, ingress.httpsListenerArn] :
+    shared ? [shared.httpsListenerArn, shared.httpsListenerArn, shared.controlListenerArn!] :
     [publicIngress.httpsListenerArn, publicIngress.httpsListenerArn, ingress.httpsListenerArn, ingress.controlListenerArn];
-  const ruleLogicalIds = shared ? FIRST_OPEN_SHARED_INGRESS_RULES : FIRST_OPEN_RDS_INGRESS_RULES;
+  const ruleLogicalIds = direct ? FIRST_OPEN_DIRECT_INGRESS_RULES : shared ? FIRST_OPEN_SHARED_INGRESS_RULES : FIRST_OPEN_RDS_INGRESS_RULES;
   const targetLogicalIds = shared ? ["TenantTargetGroup"] : FIRST_OPEN_RDS_TARGET_GROUPS;
   const checkWindow = () => {
     signal.throwIfAborted();
@@ -199,7 +220,7 @@ function makeReadBoundary(input: {
         case "ecs:describe-tasks":
           requireScope(taskArns.length > 0);
           exact(args, { cluster: ingress.clusterArn, tasks: taskArns }); break;
-        case "elbv2:describe-listeners": exact(args, { ListenerArns: listenerArns }); break;
+        case "elbv2:describe-listeners": exact(args, direct ? { LoadBalancerArn: ingress.albArn } : { ListenerArns: listenerArns }); break;
         case "elbv2:describe-load-balancers": exact(args, { LoadBalancerArns: lbArns }); break;
         case "elbv2:describe-target-groups":
           requireScope(targetGroupArns().every(Boolean));
@@ -234,12 +255,17 @@ function makeReadBoundary(input: {
       checkWindow();
       if (shared && action === "cloudformation:describe-stacks" && (args.StackName === sampling.cellStackId || args.StackName === sampling.platformStackId)) {
         assertFirstOpenSharedStackOutputs(result as Parameters<typeof assertFirstOpenSharedStackOutputs>[0], args.StackName,
-          args.StackName === sampling.cellStackId ? "cell" : "platform", shared, subnets, tenant, media);
+          args.StackName === sampling.cellStackId ? "cell" : "platform", shared, subnets, tenant, media, environment);
       }
       if (shared && action === "cloudformation:describe-stacks" && args.StackName === stackId) {
-        const { Stacks, NextToken } = result as { Stacks?: { Parameters?: { ParameterKey?: string; ParameterValue?: string }[] }[]; NextToken?: string };
+        const { Stacks, NextToken } = result as { Stacks?: { RoleARN?: string; Tags?: { Key?: string; Value?: string }[];
+          Parameters?: { ParameterKey?: string; ParameterValue?: string }[] }[]; NextToken?: string };
         const executionPin = Stacks?.[0]?.Parameters?.filter(parameter => parameter.ParameterKey === "FirstOpenExecutionId");
-        requireScope(!NextToken && executionPin?.length === 1 && executionPin[0].ParameterValue === approval.executionId,
+        requireScope(!NextToken && executionPin?.length === 1 && executionPin[0].ParameterValue === approval.executionId &&
+          (!environment || Stacks?.[0]?.RoleARN === environment.cloudFormationRoleArn &&
+            Object.entries({ Environment: environment.environmentKey, AppInstanceId: approval.instanceId, WorkspaceId: approval.workspaceId,
+              ProductId: release.productId, CellId: environment.cellKey }).every(([key, value]) =>
+              same(Stacks?.[0]?.Tags?.filter(tag => tag.Key === key).map(tag => tag.Value), [value]))),
           "ECS_FIRST_OPEN_INSPECTOR_EXECUTION_SCOPE");
       }
       if (!shared && action === "cloudformation:describe-stacks" && args.StackName === sampling.cellStackId) {
@@ -253,7 +279,7 @@ function makeReadBoundary(input: {
           hasOutput(FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT, subnets.join(",")), tenantNetworkScope);
         requireScope(hasOutput("HttpsListenerArn", publicIngress.httpsListenerArn) &&
           hasOutput(FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT, ingress.httpsListenerArn) &&
-          hasOutput(FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, ingress.controlListenerArn), "ECS_FIRST_OPEN_INSPECTOR_LISTENER_SCOPE");
+          hasOutput(FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, ingress.controlListenerArn!), "ECS_FIRST_OPEN_INSPECTOR_LISTENER_SCOPE");
       }
       if (action === "cloudformation:list-stack-resources") {
         const page = result as { StackResourceSummaries?: ResourceRow[]; NextToken?: string };
@@ -301,12 +327,25 @@ function makeReadBoundary(input: {
         const entries = container?.[0]?.environment ?? [];
         const exactControl = { SAAS_JWT_AUDIENCE: firstOpenControlAudience(approval.instanceId, approval.executionId),
           SAAS_LICENSE_AUDIENCE: firstOpenControlAudience(approval.instanceId),
-          SAAS_INSTANCE_ID: approval.instanceId, SAAS_REQUIRE_INSTANCE_CLAIM: "true", SAAS_REQUIRE_MTLS: "true",
-          SAAS_TRUST_PROXY_MTLS_HEADER: "true", SAAS_MTLS_PROXY_MODE: "aws_alb_verify",
+          SAAS_INSTANCE_ID: approval.instanceId, SAAS_REQUIRE_INSTANCE_CLAIM: "true",
+          ...(environment && { SAAS_JWT_ISSUER: `https://${environment.platformHost}` }),
+          ...(direct ? { TECHLONG_SAAS_CONTROL_TLS_NAME: approval.hostname, TECHLONG_SAAS_CONTROL_TLS_PORT: "9443" } :
+            { SAAS_REQUIRE_MTLS: "true", SAAS_TRUST_PROXY_MTLS_HEADER: "true", SAAS_MTLS_PROXY_MODE: "aws_alb_verify" }),
           ...(media ? { IMAGE_STORAGE_PROVIDER: "s3", IMAGE_S3_BUCKET: media.bucket, IMAGE_S3_KEY_PREFIX: media.keyPrefix,
-            IMAGE_PUBLIC_BASE_URL: media.publicBaseUrl } : {}) };
+            IMAGE_PUBLIC_BASE_URL: media.publicBaseUrl, ...(environment && { IMAGE_STORAGE_MODE: "shared-tenant-prefix-v1" }) } : {}) };
+        if (environment) {
+          const runtime = sampling.secrets.find(secret => secret.arn === tenant.runtimeSecretArn)!;
+          requireScope(taskDefinition?.executionRoleArn === (tenantExecutionRoleArn ?? environment.tenantExecutionRoleArn) && media,
+            "ECS_FIRST_OPEN_INSPECTOR_TASK_SECRET_BINDING");
+          assertFirstOpenRdsTaskDefinition({ application: runtime, control: environment.controlPublicKey,
+            publicSubnetIds: subnets, ingress: shared, persistence: { ...sampling.persistence, providerVariable: "IMAGE_STORAGE_PROVIDER",
+              bucketVariable: "IMAGE_S3_BUCKET", mediaPublicBaseUrl: media.publicBaseUrl } }, taskDefinition);
+        }
         requireScope(taskDefinition?.taskDefinitionArn === resource("TenantTaskDefinition") && container?.length === 1 &&
-          !container[0].logConfiguration && (!media || taskDefinition?.taskRoleArn === media.access.roleArn) && Object.entries(exactControl).every(([key, value]) =>
+          !container[0].logConfiguration && (!media || taskDefinition?.taskRoleArn === media.access.roleArn) &&
+          (!direct || (container[0].portMappings?.some(port => port.containerPort === 9443 && (port.protocol ?? "tcp") === "tcp") &&
+            !entries.some(row => ["SAAS_REQUIRE_MTLS", "SAAS_TRUST_PROXY_MTLS_HEADER", "SAAS_MTLS_PROXY_MODE"].includes(row.name ?? "")))) &&
+          Object.entries(exactControl).every(([key, value]) =>
           same(entries.filter(row => row.name === key).map(row => row.value), [value])), "ECS_FIRST_OPEN_INSPECTOR_EXECUTION_SCOPE");
       }
       if (action === "ecs:describe-tasks") {
@@ -381,13 +420,19 @@ function makeReadBoundary(input: {
 
 /** Production-shaped read-only adapter. No stack mutation, role assumption,
  * Secret value retrieval, database writes or public health fallback are exposed. */
-export function createFirstOpenRdsInspector({ approval: raw, scope: rawScope, release: rawRelease, identity, material, now = Date.now }: InspectorOptions, {
+export function createFirstOpenRdsInspector({ approval: raw, scope: rawScope, release: rawRelease, identity, material, environment, readCa,
+  now = Date.now }: InspectorOptions, {
   openCloud = createFirstOpenInspectorSdk, technical, database = readTenantDatabase,
 }: { openCloud?: typeof createFirstOpenInspectorSdk; technical?: Technical; database?: DatabaseReader } = {}): FirstOnboardingRuntimeReader {
   const approval = structuredClone(raw), scope = structuredClone(rawScope), release = structuredClone(rawRelease);
-  requireScope(isFirstOpenRuntimeRole(identity.roleArn) && typeof identity.credentials === "function" &&
+  const { account = FIRST_OPEN_TASK_ACCOUNT, region = FIRST_OPEN_TASK_REGION } = environment ?? {};
+  const ecrRepositoryPrefix = `${account}.dkr.ecr.${region}.amazonaws.com/`;
+  requireScope(isFirstOpenRuntimeRole(identity.roleArn, environment) && typeof identity.credentials === "function" &&
     typeof material === "function" && Number.isSafeInteger(approval.writeBefore) && approval.writeBefore > now() &&
-    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sandbox\.techlong\.cloud$/.test(approval.hostname) && sha.test(approval.baselineDigest) &&
+    (environment ? scope.environmentId === environment.environmentId && approval.hostname !== environment.platformHost &&
+      isFirstOpenTenantHostname(approval.hostname, environment.tenantDomain) &&
+      `${release.image.repository}@${release.image.manifestDigest}` === environment.tenantImage :
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sandbox\.techlong\.cloud$/.test(approval.hostname)) && sha.test(approval.baselineDigest) &&
     release.status === "ecr_verified" && release.component === "tenant_api" && release.productId === scope.productId &&
     release.compatibility.applicationPort === 3000 && release.compatibility.databaseProfiles.includes("full_password") &&
     release.compatibility.schemaVersions.includes(approval.databaseSchemaVersion) && release.compatibility.clientApiVersions.length > 0 &&
@@ -399,12 +444,13 @@ export function createFirstOpenRdsInspector({ approval: raw, scope: rawScope, re
     requireScope(!captured && hostname === approval.hostname && now() < approval.writeBefore);
     captured = true;
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(approval.writeBefore - now())]);
-    const bound = await bindMaterial(await material(bounded), approval, stackId, databaseName);
-    const cloud = openCloud(identity.credentials, bound.route53Endpoint, bound.shared ? "official" : "private");
+    const bound = await bindMaterial(await material(bounded), approval, stackId, databaseName, environment);
+    const cloud = openCloud(identity.credentials, bound.route53Endpoint, bound.shared ? "official" : "private", region);
     const caller = await cloud.caller(bounded);
-    requireScope(caller.Account === account && isFirstOpenRuntimeSession(caller.Arn, identity.roleArn, 128), "ECS_FIRST_OPEN_INSPECTOR_ROLE_SCOPE");
+    requireScope(caller.Account === account && isFirstOpenRuntimeSession(caller.Arn, identity.roleArn, 128, environment), "ECS_FIRST_OPEN_INSPECTOR_ROLE_SCOPE");
     const reader = makeReadBoundary({ bound, approval, stackId, release, cloud,
-      technical: technical ?? (bound.shared ? readFirstOpenBuyerTechnical : readFirstOpenPrivateTechnical), signal: bounded, now });
+      technical: technical ?? (bound.shared ? input => readFirstOpenBuyerTechnical(input, { environment }) : readFirstOpenPrivateTechnical),
+      signal: bounded, now, environment });
     const binding: InstanceBinding & { sampling: ReleaseSamplingBinding } = {
       instanceId: approval.instanceId, workspaceId: approval.workspaceId, productId: scope.productId, environmentId: scope.environmentId,
       accountId: account, region, stackId, initialized: false, status: "pending", sourceRepository: release.source.repository,
@@ -412,11 +458,12 @@ export function createFirstOpenRdsInspector({ approval: raw, scope: rawScope, re
       desiredCount: 1, templateSha256: "", configurationSha256: "", stateRevision: 0, currentRelease: null, sampling: bound.sampling,
     };
     const facts = await sampleInstanceRelease(binding, release, reader.api, now, undefined,
-      { ingress: bound.ingress, trustStoreArn: bound.trustStoreArn, publicDnsTarget: approval.dnsTarget });
+      { ingress: bound.ingress, trustStoreArn: bound.trustStoreArn, publicDnsTarget: approval.dnsTarget, environment });
     reader.checkWindow();
     requireScope(facts.databaseAvailable && facts.albPresent && facts.persistentUploadsReady && reader.dnsTarget() === approval.dnsTarget,
       "ECS_FIRST_OPEN_INSPECTOR_PROVIDER_UNVERIFIED");
-    const observation = await database({ tenant: bound.tenant, baselineDigest: approval.baselineDigest, signal: bounded });
+    const observation = await database({ tenant: bound.tenant, baselineDigest: approval.baselineDigest, signal: bounded,
+      ...(readCa && { readCa }), ...(environment && { environment }) });
     reader.checkWindow();
     requireScope(same(observation, { name: bound.tenant.database, roleName: bound.tenant.applicationRole,
       ownershipMarker: bound.tenant.ownershipMarker, baselineDigest: approval.baselineDigest }), "ECS_FIRST_OPEN_INSPECTOR_DATABASE_UNVERIFIED");

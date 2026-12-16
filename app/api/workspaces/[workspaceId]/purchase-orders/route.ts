@@ -13,6 +13,8 @@ import { validateCustomerPurchaseInput } from "@/lib/purchases/validation";
 import { readSandboxPurchaseOrder, sandboxFirstPurchaseConfig, sandboxFirstPurchaseSelected,
   sandboxPurchaseCheckout } from "@/lib/purchases/sandbox-first-purchase-runtime";
 import { SANDBOX_PURCHASE_ORIGIN } from "@/lib/purchases/sandbox-first-purchase-config";
+import { portableFirstPurchaseConfig, portableFirstPurchaseSelected, portablePurchaseCheckout,
+  readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
 import {
   hasStripePaymentConfiguration,
   StripeGatewayError,
@@ -36,6 +38,10 @@ export async function GET(_request: Request, context: RouteContext) {
       apiError("WORKSPACE_FORBIDDEN", "不能查看其他工作区的购买订单。"),
       { status: 403 },
     );
+  }
+  if (portableFirstPurchaseSelected()) {
+    const order = await readPortablePurchaseOrder(workspaceId, account.user.id);
+    return Response.json(apiSuccess(order ? [order] : []), { headers: { "cache-control": "no-store" } });
   }
   if (sandboxFirstPurchaseSelected()) {
     const order = await readSandboxPurchaseOrder(workspaceId, account.user.id);
@@ -69,11 +75,20 @@ export async function POST(request: Request, context: RouteContext) {
     );
   }
   const sandbox = sandboxFirstPurchaseSelected();
+  const portable = portableFirstPurchaseSelected();
+  if (portable) {
+    const config = portableFirstPurchaseConfig();
+    if (!config) return Response.json(apiError("STRIPE_NOT_CONFIGURED", "在线支付尚未配置，请联系平台管理员。"), { status: 503 });
+    const origin = `https://${config.environment.platformHost}`;
+    if (new URL(request.url).origin !== origin || request.headers.get("origin") !== origin) {
+      return Response.json(apiError("INVALID_CHECKOUT_ORIGIN", "在线付款必须从平台发起。"), { status: 403 });
+    }
+  }
   if (sandbox && (sandboxFirstPurchaseConfig()?.workspaceId !== workspaceId ||
       new URL(request.url).origin !== SANDBOX_PURCHASE_ORIGIN)) {
     return Response.json(apiError("SANDBOX_PURCHASE_SCOPE", "不在本次 Sandbox 测试购买范围内。"), { status: 403 });
   }
-  if (!sandbox && !hasStripePaymentConfiguration()) {
+  if (!portable && !sandbox && !hasStripePaymentConfiguration()) {
     return Response.json(
       apiError(
         "STRIPE_NOT_CONFIGURED",
@@ -93,13 +108,16 @@ export async function POST(request: Request, context: RouteContext) {
         { status: 400 },
       );
     }
-    if (sandbox) {
-      const checkout = await sandboxPurchaseCheckout({
+    if (portable || sandbox) {
+      const start = portable ? portablePurchaseCheckout : sandboxPurchaseCheckout;
+      const checkout = await start({
         workspaceId, actor: account.user.id, customerEmail: account.user.email, purchase: result.data,
       });
       return checkout
         ? Response.json(apiSuccess(checkout), { status: checkout.reused ? 200 : 201, headers: { "cache-control": "no-store" } })
-        : Response.json(apiError("SANDBOX_PURCHASE_UNAVAILABLE", "本次 Sandbox 购买不可开始，请先核对原订单。"), { status: 409 });
+        : Response.json(portable
+          ? apiError("FIRST_PURCHASE_UNAVAILABLE", "首单购买不可开始，请先核对已有订单。")
+          : apiError("SANDBOX_PURCHASE_UNAVAILABLE", "本次 Sandbox 购买不可开始，请先核对原订单。"), { status: 409 });
     }
     const checkout = await createCustomerPurchaseCheckout({
       workspaceId,

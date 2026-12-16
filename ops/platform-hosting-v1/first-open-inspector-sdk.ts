@@ -10,10 +10,12 @@ import { Route53Client, ListResourceRecordSetsCommand } from "@aws-sdk/client-ro
 import { S3Client, HeadBucketCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { SecretsManagerClient, DescribeSecretCommand } from "@aws-sdk/client-secrets-manager";
 import { STSClient, GetCallerIdentityCommand } from "@aws-sdk/client-sts";
+import { IAMClient, SimulatePrincipalPolicyCommand } from "@aws-sdk/client-iam";
 import { FIRST_OPEN_TASK_REGION, type attestFirstOpenTask } from "./first-open-task-identity.ts";
 import { createFirstOpenHttpsHandler, firstOpenPrivateLookup, FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT,
   isFirstOpenPrivateV4, isFirstOpenRoute53Endpoint, type FirstOpenAwsRouting } from "./first-open-https-scope.ts";
 import { resolveFirstOpenSharedAlbV4, type FirstOpenAddressLookup } from "./first-open-shared-alb.ts";
+import { createFirstOpenEc2PrivateReader } from "./first-open-ec2-eni.ts";
 
 export { isFirstOpenRoute53Endpoint } from "./first-open-https-scope.ts";
 
@@ -21,25 +23,30 @@ type Credentials = Awaited<ReturnType<typeof attestFirstOpenTask>>["credentials"
 type RoleObservation = { Account?: string; Arn?: string };
 export type InspectorRead = (service: string, operation: string, input: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
 
-export function createFirstOpenInspectorSdk(credentials: Credentials, route53Endpoint: string, routing: FirstOpenAwsRouting = "private") {
+export function createFirstOpenInspectorSdk(credentials: Credentials, route53Endpoint: string, routing: FirstOpenAwsRouting = "private",
+  region: string = FIRST_OPEN_TASK_REGION) {
   if ((routing === "private" ? !isFirstOpenRoute53Endpoint(route53Endpoint) : route53Endpoint !== FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT) ||
     typeof credentials !== "function") {
     throw Error("ECS_FIRST_OPEN_INSPECTOR_SCOPE");
   }
-  const sdk = { region: FIRST_OPEN_TASK_REGION, maxAttempts: 1, credentials, useFipsEndpoint: false, useDualstackEndpoint: false };
+  const sdk = { region, maxAttempts: 1, credentials, useFipsEndpoint: false, useDualstackEndpoint: false };
   const optionsFor = (service: string) => {
-    const endpoint = `https://${service}.${FIRST_OPEN_TASK_REGION}.amazonaws.com`;
-    return { ...sdk, endpoint, requestHandler: createFirstOpenHttpsHandler(endpoint, routing) };
+    const endpoint = `https://${service}.${region}.amazonaws.com`;
+    return { ...sdk, endpoint, requestHandler: createFirstOpenHttpsHandler(endpoint, routing, region) };
   };
   const sts = new STSClient(optionsFor("sts"));
   const cfn = new CloudFormationClient(optionsFor("cloudformation"));
   const ecs = new ECSClient(optionsFor("ecs"));
+  const privateNetwork = createFirstOpenEc2PrivateReader(credentials, region, routing);
   const ecRegistry = new ECRClient(optionsFor("api.ecr"));
   const loadBalancing = new ElasticLoadBalancingV2Client(optionsFor("elasticloadbalancing"));
   const rds = new RDSClient(optionsFor("rds"));
-  const dns = new Route53Client({ ...sdk, region: "us-east-1", endpoint: route53Endpoint, requestHandler: createFirstOpenHttpsHandler(route53Endpoint, routing) });
+  const dns = new Route53Client({ ...sdk, region: "us-east-1", endpoint: route53Endpoint, requestHandler: createFirstOpenHttpsHandler(route53Endpoint, routing, region) });
   const secrets = new SecretsManagerClient(optionsFor("secretsmanager"));
   const s3 = new S3Client({ ...optionsFor("s3"), forcePathStyle: true, followRegionRedirects: false });
+  const iamEndpoint = "https://iam.amazonaws.com";
+  const iam = routing === "official" && new IAMClient({ ...sdk, region: "us-east-1", endpoint: iamEndpoint,
+    requestHandler: createFirstOpenHttpsHandler(iamEndpoint, routing, region) });
 
   const read: InspectorRead = async (service, operation, input, signal) => {
     signal.throwIfAborted();
@@ -55,6 +62,8 @@ export function createFirstOpenInspectorSdk(credentials: Credentials, route53End
       case "ecs:describe-task-definition": return ecs.send(new DescribeTaskDefinitionCommand(exact), options);
       case "ecs:list-tasks": return ecs.send(new ListTasksCommand(exact), options);
       case "ecs:describe-tasks": return ecs.send(new DescribeTasksCommand(exact), options);
+      case "ec2:describe-network-interfaces":
+      case "ec2:describe-security-groups": return privateNetwork(service, operation, input, signal);
       case "ecr:batch-get-image": return ecRegistry.send(new BatchGetImageCommand(exact), options);
       case "elbv2:describe-listeners": return loadBalancing.send(new DescribeListenersCommand(exact), options);
       case "elbv2:describe-load-balancers": return loadBalancing.send(new DescribeLoadBalancersCommand(exact), options);
@@ -64,6 +73,9 @@ export function createFirstOpenInspectorSdk(credentials: Credentials, route53End
       case "rds:describe-db-instances": return rds.send(new DescribeDBInstancesCommand(exact), options);
       case "route53:list-resource-record-sets": return dns.send(new ListResourceRecordSetsCommand(exact), options);
       case "secretsmanager:describe-secret": return secrets.send(new DescribeSecretCommand(exact), options);
+      case "iam:simulate-principal-policy":
+        if (iam) return iam.send(new SimulatePrincipalPolicyCommand(exact), options);
+        throw Error("ECS_FIRST_OPEN_INSPECTOR_OPERATION");
       case "s3api:head-bucket": return s3.send(new HeadBucketCommand(exact), options);
       case "s3api:list-objects-v2": return s3.send(new ListObjectsV2Command(exact), options);
       default: throw Error("ECS_FIRST_OPEN_INSPECTOR_OPERATION");
@@ -76,12 +88,13 @@ type TechnicalInput = Parameters<typeof readFirstOpenPrivateTechnical>[0];
 
 /** Follow the buyer's DNS, Host and TLS identity for the two health checks. */
 export async function readFirstOpenBuyerTechnical({ path, hostname, albDnsName, signal, now }: TechnicalInput, {
-  lookup, getResponse = get,
-}: { lookup?: FirstOpenAddressLookup; getResponse?: typeof get } = {}): ReturnType<typeof readFirstOpenPrivateTechnical> {
+  lookup, getResponse = get, environment,
+}: { lookup?: FirstOpenAddressLookup; getResponse?: typeof get; environment?: import("./first-open-environment.ts").FirstOpenEnvironmentScope } = {}):
+  ReturnType<typeof readFirstOpenPrivateTechnical> {
   if (path !== "/health" && path !== "/ready") throw Error("ECS_FIRST_OPEN_INSPECTOR_HTTP_SCOPE");
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(7_000)]);
   bounded.throwIfAborted();
-  const address = await resolveFirstOpenSharedAlbV4(hostname, albDnsName, lookup);
+  const address = await resolveFirstOpenSharedAlbV4(hostname, albDnsName, lookup, environment);
   bounded.throwIfAborted();
   return new Promise((resolve, reject) => {
     const fail = () => reject(Error("ECS_FIRST_OPEN_INSPECTOR_HTTP_UNVERIFIED"));

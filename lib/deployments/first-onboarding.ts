@@ -3,6 +3,7 @@ import { canonicalJson, sha256Hex } from "./execution/hash.ts";
 import type { SoftwareRelease } from "./releases/contract.ts";
 import type { DeploymentEnvironment } from "./environment.ts";
 import { verifyFirstOpenTaskRelease, type FirstOpenTaskRelease } from "./execution/first-onboarding-version.ts";
+import type { FirstOpenEnvironmentScope } from "../../ops/platform-hosting-v1/first-open-environment.ts";
 
 export const FIRST_ONBOARDING_PREFIX = "first-onboarding:v1:";
 export const FIRST_ONBOARDING_HOLD_AT = Number.MAX_SAFE_INTEGER;
@@ -25,9 +26,14 @@ export async function firstOnboardingExpressNames(scope: {
   return { stableIdentity, databaseName: `${prefix}_db`, roleName: `${prefix}_role` };
 }
 
-export function isFirstOnboardingScope(environment: Pick<DeploymentEnvironment, "key" | "kind" | "region" | "cellKey">, product: string, profile: string) {
-  return environment.key === environmentKey && environment.kind === "aws_sandbox" && environment.region === "ca-central-1" &&
-    environment.cellKey === "cell-sandbox-1" && product === productId && profile === "standard-v1";
+export { matchesFirstOpenEnvironment } from "../../ops/platform-hosting-v1/first-open-environment.ts";
+
+export function isFirstOnboardingScope(environment: Pick<DeploymentEnvironment, "key" | "kind" | "region" | "cellKey">, product: string, profile: string,
+  scope?: FirstOpenEnvironmentScope) {
+  return product === productId && profile === "standard-v1" && (scope
+    ? environment.key === scope.environmentKey && environment.region === scope.region && environment.cellKey === scope.cellKey
+    : environment.key === environmentKey && environment.kind === "aws_sandbox" && environment.region === "ca-central-1" &&
+      environment.cellKey === "cell-sandbox-1");
 }
 
 /** A held outbox row is tied to the first generation of one instance, not to
@@ -35,11 +41,16 @@ export function isFirstOnboardingScope(environment: Pick<DeploymentEnvironment, 
 export async function buildFirstOnboardingJob(input: {
   appInstanceId: string; workspaceId: string; subscriptionId: string; environmentId: string;
   planId: string; templateVersionId: string; tenantKey: string; planHash: string; configurationHash: string;
-  releaseId: string; artifactRef: string | null; accountId: string;
+  releaseId: string; artifactRef: string | null; accountId: string; environment?: FirstOpenEnvironmentScope;
 }) {
   const { accountId, ...scope } = input;
+  const environment = input.environment;
+  const repository = environment?.tenantRepository ?? `${accountId}.dkr.ecr.ca-central-1.amazonaws.com/techlong-sandbox-speedfeast`;
+  const prefix = repository + "@sha256:";
   const image = typeof input.artifactRef === "string" && /^\d{12}$/.test(accountId) &&
-    new RegExp(`^${accountId}\\.dkr\\.ecr\\.ca-central-1\\.amazonaws\\.com/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$`).test(input.artifactRef);
+    input.artifactRef.startsWith(prefix) && digest.test(input.artifactRef.slice(prefix.length)) &&
+    (!environment || (environment.account === accountId && environment.environmentId === input.environmentId &&
+      environment.tenantImage === input.artifactRef));
   if (!image || ![scope.appInstanceId, scope.workspaceId, scope.subscriptionId, scope.environmentId, scope.planId,
     scope.templateVersionId, scope.tenantKey].every(value => id.test(value)) || !digest.test(scope.planHash) ||
     !digest.test(scope.configurationHash) || !releaseIdPattern.test(scope.releaseId)) return null;
@@ -52,6 +63,15 @@ export async function buildFirstOnboardingJob(input: {
 
 type HeldJob = NonNullable<Awaited<ReturnType<typeof buildFirstOnboardingJob>>>;
 
+// Both new and archived authorizations remain bound to the exact environment.
+export const eligibleFirstOpenEnvironment = (stored: string) => `e.status='active' AND e.apply_enabled=0 AND (
+    (${stored} IS NOT NULL AND e.policy::jsonb->'firstOpenEnvironment'=${stored}
+      AND e.id=${stored}->>'environmentId' AND e.key=${stored}->>'environmentKey'
+      AND e.region=${stored}->>'region' AND e.cell_key=${stored}->>'cellKey'
+      AND e.base_domain=${stored}->>'tenantDomain' AND e.expected_account_id=${stored}->>'account')
+    OR (${stored} IS NULL AND e.policy::jsonb->'firstOpenEnvironment' IS NULL
+      AND e.key='${environmentKey}' AND e.kind='aws_sandbox' AND e.region='ca-central-1' AND e.cell_key='cell-sandbox-1'))`;
+
 /** One statement: no new deployment unless the original payment-created
  * instance/subscription still match; a conflict does not insert a sibling job. */
 export const INSERT_FIRST_ONBOARDING = `WITH input AS MATERIALIZED (
@@ -63,7 +83,7 @@ export const INSERT_FIRST_ONBOARDING = `WITH input AS MATERIALIZED (
     $16::text AS job_id, $17::text AS dedupe_key, $18::text AS payload, $19::bigint AS hold_at,
     $20::text AS account_id, (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms
 ), eligible AS MATERIALIZED (
-  SELECT i.* FROM input i
+  SELECT i.*,e.cell_key,e.kind FROM input i
   JOIN app_instances a ON a.id=i.instance_id AND a.workspace_id=i.workspace_id AND a.subscription_id=i.subscription_id
   JOIN subscriptions s ON s.id=a.subscription_id AND s.workspace_id=a.workspace_id AND s.product_id=a.product_id
   JOIN workspaces w ON w.id=a.workspace_id AND w.status='active'
@@ -74,8 +94,8 @@ export const INSERT_FIRST_ONBOARDING = `WITH input AS MATERIALIZED (
     AND s.status='active' AND s.current_period_start<=i.now_ms AND s.current_period_end>i.now_ms
     AND s.plan_id=i.plan_id AND s.template_version_id=i.template_version_id
     AND s.deployment_profile_key='standard-v1' AND s.instance_configuration::jsonb=i.configuration::jsonb
-    AND e.key='${environmentKey}' AND e.kind='aws_sandbox' AND e.status='active' AND e.apply_enabled=0
-    AND e.expected_account_id=i.account_id AND e.region='ca-central-1' AND e.cell_key='cell-sandbox-1'
+    AND ${eligibleFirstOpenEnvironment("(i.payload::jsonb#>'{scope,environment}')")}
+    AND e.expected_account_id=i.account_id
     AND NOT EXISTS (SELECT 1 FROM app_instance_deployments d WHERE d.app_instance_id=a.id)
     AND NOT EXISTS (SELECT 1 FROM deployment_tenant_resources r WHERE r.app_instance_id=a.id)
   FOR UPDATE OF a,s
@@ -83,8 +103,8 @@ export const INSERT_FIRST_ONBOARDING = `WITH input AS MATERIALIZED (
   INSERT INTO app_instance_deployments (
     id,app_instance_id,subscription_id,purchase_order_id,environment_id,driver,workflow_version,cell_key,
     deployment_profile_key,mode,status,desired_plan,plan_hash,configuration_hash,idempotency_key,artifact_ref,created_at,updated_at
-  ) SELECT deployment_id,instance_id,subscription_id,purchase_order_id,environment_id,'aws_ecs_cell','v1','cell-sandbox-1',
-    'standard-v1','aws_sandbox','planned',desired_plan,plan_hash,configuration_hash,idempotency_key,artifact_ref,now_ms,now_ms
+  ) SELECT deployment_id,instance_id,subscription_id,purchase_order_id,environment_id,'aws_ecs_cell','v1',cell_key,
+    'standard-v1',kind,'planned',desired_plan,plan_hash,configuration_hash,idempotency_key,artifact_ref,now_ms,now_ms
     FROM eligible ON CONFLICT (idempotency_key) DO NOTHING RETURNING id
 )
 INSERT INTO deployment_jobs (id,deployment_id,job_type,dedupe_key,status,payload,attempts,max_attempts,available_at,created_at,updated_at)
@@ -146,13 +166,13 @@ export const SELECT_FIRST_ONBOARDING = `SELECT
   a.id AS "appInstanceId", a.workspace_id AS "workspaceId", a.tenant_key AS "tenantKey", a.configuration_snapshot::jsonb AS configuration,
   a.slug AS slug, s.current_period_end AS "subscriptionEnd",
   s.id AS "subscriptionId", s.plan_id AS "planId", s.template_version_id AS "templateVersionId", e.id AS "environmentId", e.expected_account_id AS "accountId",
+  e.policy::jsonb->'firstOpenEnvironment' AS "environment",
   (a.status='pending' AND a.provisioned_at IS NULL AND a.provisioning_source='payment_success' AND a.access_url='') AS "instancePendingFirstOpen",
   (d.subscription_id IS NOT DISTINCT FROM s.id AND a.template_version_id IS NOT DISTINCT FROM s.template_version_id AND s.status='active'
     AND s.current_period_start<=clock.now_ms AND s.current_period_end>clock.now_ms AND s.instance_configuration::jsonb=a.configuration_snapshot::jsonb) AS "subscriptionActiveAndCurrent",
   (a.product_id='${productId}' AND w.status='active' AND s.deployment_profile_key='standard-v1' AND d.deployment_profile_key='standard-v1'
-    AND d.mode='aws_sandbox' AND d.driver='aws_ecs_cell' AND d.workflow_version='v1' AND d.cell_key='cell-sandbox-1'
-    AND e.key='${environmentKey}' AND e.kind='aws_sandbox' AND e.status='active' AND e.apply_enabled=0
-    AND e.region='ca-central-1' AND e.cell_key='cell-sandbox-1') AS "scopeStillEligible",
+    AND d.mode=e.kind AND d.driver='aws_ecs_cell' AND d.workflow_version='v1' AND d.cell_key=e.cell_key
+    AND ${eligibleFirstOpenEnvironment("(j.payload::jsonb#>'{scope,environment}')")}) AS "scopeStillEligible",
   (NOT EXISTS(SELECT 1 FROM app_instance_deployments other WHERE other.app_instance_id=a.id AND other.id<>d.id)
     AND NOT EXISTS(SELECT 1 FROM deployment_jobs sibling WHERE sibling.deployment_id=d.id AND sibling.id<>j.id)
     AND NOT EXISTS(SELECT 1 FROM deployment_tenant_resources resource WHERE resource.app_instance_id=a.id)) AS "noOtherDeploymentOrTenantGeneration",
@@ -178,6 +198,7 @@ export async function loadFirstOnboardingReview(jobId: string, ports: {
   readOne: (sql: string, parameters: [string]) => Promise<FirstOnboardingReviewRow | null>;
   readRelease: (id: string) => Promise<SoftwareRelease | null>;
   databaseProfile?: SoftwareRelease["compatibility"]["databaseProfiles"][number];
+  environment?: FirstOpenEnvironmentScope;
 }) {
   if (!/^job_[a-f0-9]{24}$/.test(jobId)) return null;
   const row = await ports.readOne(SELECT_FIRST_ONBOARDING, [jobId]);
@@ -185,7 +206,9 @@ export async function loadFirstOnboardingReview(jobId: string, ports: {
   const { appInstanceId, workspaceId, tenantKey, subscriptionId, planId, templateVersionId, environmentId, accountId, job } = row;
   const releaseId = (job.payload as { scope?: { releaseId?: unknown } } | null)?.scope?.releaseId;
   if (typeof releaseId !== "string" || !releaseIdPattern.test(releaseId)) return null;
+  if (canonicalJson(row.environment ?? null) !== canonicalJson(ports.environment ?? null)) return null;
   const scope = { appInstanceId, workspaceId, tenantKey, subscriptionId, planId, templateVersionId, environmentId, accountId,
+    ...(ports.environment && { environment: ports.environment }),
     releaseId, artifactRef: row.deployment.artifactRef, configurationHash: await sha256Hex(row.configuration), planHash: await sha256Hex(row.desiredPlan) };
   // Do not load catalog evidence for unrelated, stale or already consumed jobs.
   const expected = await buildFirstOnboardingJob(scope);

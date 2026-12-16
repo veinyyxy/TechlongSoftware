@@ -593,6 +593,7 @@ export interface TenantSecretReceipt {
   externalFence: TenantExternalOperationFence;
   outcome: "created" | "already_exists";
   secretRef: string;
+  managementTlsFingerprintSha256?: string;
   ownershipMarker: string;
   versionRef: string;
 }

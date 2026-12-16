@@ -20,24 +20,27 @@ import {
   reconcileWorkspaceExpiredSubscriptions,
 } from "@/lib/purchases/management";
 import { readSandboxPurchaseBillingOrder, sandboxFirstPurchaseSelected } from "@/lib/purchases/sandbox-first-purchase-runtime";
+import { portableFirstPurchaseSelected, readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
 
 export const metadata: Metadata = { title: "订阅与账单" };
 export const dynamic = "force-dynamic";
 
 export default async function BillingPage() {
   const account = await getDashboardAccount();
-  if (sandboxFirstPurchaseSelected()) {
+  const portable = portableFirstPurchaseSelected();
+  if (portable || sandboxFirstPurchaseSelected()) {
+    const readOrder = portable ? readPortablePurchaseOrder : readSandboxPurchaseBillingOrder;
     const order = account.membership.role === "owner" && !account.user.isPlatformAdmin
-      ? await readSandboxPurchaseBillingOrder(account.workspace.id, account.user.id)
+      ? await readOrder(account.workspace.id, account.user.id)
       : null;
     return (
       <>
         <header className="page-header">
           <h1>订阅与账单</h1>
-          <p>Sandbox 验收只使用已有订单，不会重新发起购买。</p>
+          <p>{portable ? "查看首单付款情况，或返回套餐列表发起购买。" : "Sandbox 验收只使用已有订单，不会重新发起购买。"}</p>
         </header>
         <section className="data-panel">
-          <h2>Sandbox 测试订单</h2>
+          <h2>{portable ? "首单购买" : "Sandbox 测试订单"}</h2>
           {order ? (
             <>
               <p>{formatMoney(order.amount, order.currency)} · {order.status === "paid" ? "已付款" : "尚未确认付款"}</p>
@@ -45,13 +48,19 @@ export default async function BillingPage() {
                 <a className="button button-dark button-small" href={order.checkoutUrl} rel="noreferrer">
                   继续 Stripe 付款
                 </a>
+              ) : portable && order.status === "draft" ? (
+                <>
+                  <p>付款会话未确认。若刚才付款中断，请在原下单后的 10 分钟内用原套餐和原配置重试。提示需要核对时，请联系平台管理员。</p>
+                  <Link className="button button-ghost button-small" href="/dashboard/plans">返回套餐页</Link>
+                </>
               ) : (
                 <p>这笔订单没有可继续使用的付款链接，请勿重新下单。</p>
               )}
             </>
           ) : (
-            <p>当前账号没有可继续的 Sandbox 订单。</p>
+            <p>{portable ? "当前账号没有首单购买记录。" : "当前账号没有可继续的 Sandbox 订单。"}</p>
           )}
+          {portable && !order && <Link href="/dashboard/plans">选择套餐</Link>}
         </section>
       </>
     );

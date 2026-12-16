@@ -15,11 +15,16 @@ import { FIRST_OPEN_SHARED_TENANT_BUCKET } from "./first-open-shared-media.mjs";
 import { bindSharedTenantMediaAccess, checkedSharedTenantMediaInputs,
   type SharedTenantMediaInputs } from "./first-open-shared-media-access.ts";
 import { FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT, FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT, FIRST_OPEN_SHARED_CONTROL_PATH_REGEX,
+  FIRST_OPEN_DIRECT_CONTROL_PORT, isFirstOpenDirectIngress,
   isFirstOpenPublicSubnetIds, isFirstOpenRdsIngress, isFirstOpenRdsPrivateSubnetIds, isFirstOpenSharedIngress,
   type FirstOpenRdsIngress, type FirstOpenSharedIngress } from "./first-open-tenant-network.ts";
 import { FIRST_OPEN_CELL_STACK, FIRST_OPEN_CLEANUP_RESERVE_MS, FIRST_OPEN_TTL_SECONDS, type FirstOpenExecutionWindow } from "./first-onboarding-window.ts";
 import { assertFirstOpenSecondSlot, FIRST_OPEN_SECOND_SLOT, matchesFirstOpenSecondSlotEnvironment,
   type FirstOpenSecondSlotApproval } from "./first-open-second-slot.ts";
+import { isFirstOpenTenantHostname, matchesFirstOpenEnvironment,
+  type FirstOpenEnvironmentScope } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
+import { portableTenantListenerPriority } from "./first-open-listener-priority.ts";
+import { firstOpenTenantExecutionRoleName } from "../../../ops/platform-hosting-v1/first-open-tenant-media.ts";
 
 type Rendered = Awaited<ReturnType<typeof renderSingleTenantAcceptanceWorkload>>;
 export interface SupervisedTenantStack extends Omit<Rendered, "safety"> {
@@ -37,6 +42,7 @@ export interface SupervisedWorkloadAwsPort extends AwsDeploymentPort {
  * Metadata validation here does not itself prove permissions or human approval.
  */
 export interface SupervisedCleanupReadinessPort {
+  permanent?: true;
   verify(input: { scope: SingleDeploymentClaimScope; context: DeploymentExecutionContext; signal: AbortSignal }): Promise<{
     scopeSha256: string;
     reviewSha256: string;
@@ -44,7 +50,8 @@ export interface SupervisedCleanupReadinessPort {
     cellStackId: string;
     verifiedAt: number;
     expiresAt: number;
-    responsibleCallerArn: "arn:aws:iam::402010193138:user/techlong-sandbox-dev";
+    mode?: "failed-only/v1";
+    responsibleCallerArn: string;
     order: "workload_database_role_generation_secret_then_cell" | "workload_tenant_login_then_retain_shared";
   }>;
   /** Fixed first-open review only: uses the held scope, not a claimed context. */
@@ -65,6 +72,7 @@ export async function assertFirstOpenCleanupReadiness(observed: SupervisedCleanu
     observed.expiresAt <= checkedAt + FIRST_OPEN_CLEANUP_RESERVE_MS) fail("SUPERVISED_CLEANUP_READINESS_UNPROVED");
 }
 export interface TenantWorkloadExecutionStrategy {
+  permanent?: true;
   readonly mode: "single-tenant-supervised";
   assertScope(context: DeploymentExecutionContext): void;
   ensureCleanup(input: { context: DeploymentExecutionContext; signal: AbortSignal; now: number }): Promise<string>;
@@ -83,6 +91,11 @@ const externalNames = ["ClusterName", "VpcId", "SubnetIds", "TaskSecurityGroupId
   "ControlIssuer", "CorsAllowedOrigins", "StripePublishableKey", "StripeSuccessUrl", "StripeCancelUrl"];
 const scopedNames = externalNames.filter(k => k !== "OneShotTaskSecurityGroupId" && k !== "TaskRoleArn");
 const sharedNames = externalNames.filter(k => k !== "OneShotTaskSecurityGroupId");
+const directNames = sharedNames.filter(k => k !== "ControlListenerArn");
+const portableDynamicNames = ["TaskRoleArn", "CorsAllowedOrigins", "StripeSuccessUrl", "StripeCancelUrl"];
+const portableBaseNames = directNames.filter(name => !portableDynamicNames.includes(name));
+const legacyProvisionerRole = "arn:aws:iam::402010193138:role/TechlongSandboxProvisionerRole";
+const legacyCloudFormationRole = "arn:aws:iam::402010193138:role/TechlongSandboxCloudFormationExecutionRole";
 const scopedBindings = new WeakMap<DeploymentExecutionBinding, string>();
 type ExpressBinding = Pick<FirstOnboardingExpressComposition, "controlRef" | "applicationRoleArn">;
 export type FirstOpenRdsSecretVersion = Readonly<{ arn: string; versionId: string }>;
@@ -97,6 +110,8 @@ export type FirstOpenRdsWorkload = Readonly<{
   application: FirstOpenRdsSecretVersion;
   control: FirstOpenRdsControlPublicKey;
   persistence: FirstOpenRdsPersistence;
+  executionRoleArn?: string;
+  permanent?: true;
 }> & (Readonly<{ privateSubnetIds: readonly string[]; ingress: FirstOpenRdsIngress }> |
   Readonly<{ publicSubnetIds: readonly string[]; ingress: FirstOpenSharedIngress }>);
 const secretVersionId = /^[A-Za-z0-9-]{32,64}$/;
@@ -106,9 +121,9 @@ const secretJsonKey = /^[A-Za-z0-9_.-]{1,128}$/;
 function bindRdsWorkload(application: FirstOpenRdsSecretVersion | undefined, control: FirstOpenRdsControlPublicKey | undefined,
   persistence: FirstOpenRdsPersistence | undefined, privateSubnetIds: readonly string[] | undefined,
   publicSubnetIds: readonly string[] | undefined, ingress: FirstOpenRdsIngress | FirstOpenSharedIngress | undefined,
-  instanceId: string): FirstOpenRdsWorkload {
+  instanceId: string, environment?: FirstOpenEnvironmentScope, executionRoleArn?: string): FirstOpenRdsWorkload {
   if (!application || !control || typeof application.arn !== "string" || typeof application.versionId !== "string" ||
-      !secretVersionId.test(application.versionId) || typeof control.arn !== "string" || !controlSecretArn.test(control.arn) ||
+      !secretVersionId.test(application.versionId) || typeof control.arn !== "string" ||
       typeof control.versionId !== "string" || !secretVersionId.test(control.versionId) || application.arn === control.arn ||
       (control.jsonKey !== undefined && (typeof control.jsonKey !== "string" || !secretJsonKey.test(control.jsonKey)))) {
     fail("ECS_FIRST_OPEN_RDS_SECRET_VERSION_REQUIRED");
@@ -119,8 +134,9 @@ function bindRdsWorkload(application: FirstOpenRdsSecretVersion | undefined, con
       typeof persistence.mediaPublicBaseUrl !== "string" || !/^https:\/\/[a-z0-9]+\.cloudfront\.net$/.test(persistence.mediaPublicBaseUrl)) {
     fail("ECS_FIRST_OPEN_RDS_PERSISTENCE_REQUIRED");
   }
-  const material = { application: { ...application }, control: { ...control }, persistence: structuredClone(persistence) };
-  const sharedMedia = checkedSharedTenantMediaInputs(persistence, instanceId);
+  const material = { application: { ...application }, control: { ...control }, persistence: structuredClone(persistence),
+    ...(executionRoleArn !== undefined && { executionRoleArn }) };
+  const sharedMedia = checkedSharedTenantMediaInputs(persistence, instanceId, environment);
   if (isFirstOpenSharedIngress(ingress)) {
     if (privateSubnetIds !== undefined || !isFirstOpenPublicSubnetIds(publicSubnetIds)) fail("ECS_FIRST_OPEN_SHARED_PUBLIC_SUBNETS_REQUIRED");
     return freeze({ ...material, publicSubnetIds: [...publicSubnetIds], ingress: structuredClone(ingress) });
@@ -143,11 +159,17 @@ const rdsSecretKeys = {
   STRIPE_SECRET_KEY: tenantRuntimeSecretJsonKeys.stripeSecretKey,
   STRIPE_WEBHOOK_SECRET: tenantRuntimeSecretJsonKeys.stripeWebhookSecret,
 };
-const rdsWorkloadEnvironment = (persistence: FirstOpenRdsPersistence) => ({
+const directTlsSecretKeys = {
+  TECHLONG_SAAS_CONTROL_TLS_CERTIFICATE: "management_tls_certificate",
+  TECHLONG_SAAS_CONTROL_TLS_PRIVATE_KEY: "management_tls_private_key",
+};
+const legacyMtlsEnvironment = new Set(["SAAS_REQUIRE_MTLS", "SAAS_TRUST_PROXY_MTLS_HEADER", "SAAS_MTLS_PROXY_MODE"]);
+const rdsWorkloadEnvironment = (persistence: FirstOpenRdsPersistence, direct: boolean) => ({
   PG_DATABASE_PROFILE: "full_password",
   IMAGE_STORAGE_PROVIDER: "s3",
   IMAGE_S3_BUCKET: persistence.bucket,
-  ...(persistence.keyPrefix === undefined ? {} : { IMAGE_S3_KEY_PREFIX: persistence.keyPrefix }),
+  ...(persistence.keyPrefix === undefined ? {} : { IMAGE_S3_KEY_PREFIX: persistence.keyPrefix,
+    ...(direct && { IMAGE_STORAGE_MODE: "shared-tenant-prefix-v1" }) }),
   IMAGE_PUBLIC_BASE_URL: persistence.mediaPublicBaseUrl,
   ALLOW_EPHEMERAL_IMAGE_STORAGE: "false",
 });
@@ -157,13 +179,28 @@ const rdsWorkloadEnvironment = (persistence: FirstOpenRdsPersistence) => ({
 export function assertFirstOpenRdsTaskDefinition(pins: FirstOpenRdsWorkload, task: TaskDefinition) {
   const containers = task.containerDefinitions;
   const app = containers?.length === 1 ? containers[0] : undefined;
-  const requiredEnvironment = { ...rdsTlsEnvironment, ...rdsWorkloadEnvironment(pins.persistence) };
+  const direct = isFirstOpenDirectIngress(pins.ingress);
+  const requiredEnvironment = { ...rdsTlsEnvironment, ...rdsWorkloadEnvironment(pins.persistence, direct) };
   const expected = Object.entries(rdsSecretKeys).map(([name, key]) => ({ name,
     valueFrom: `${pins.application.arn}:${key}::${pins.application.versionId}` }));
+  if (direct) {
+    expected.push(...Object.entries(directTlsSecretKeys).map(([name, key]) => ({ name,
+      valueFrom: `${pins.application.arn}:${key}::${pins.application.versionId}` })));
+  }
   expected.push({ name: "SAAS_CONTROL_PUBLIC_KEY", valueFrom: `${pins.control.arn}:${pins.control.jsonKey ?? ""}::${pins.control.versionId}` });
   const byName = (a: { name?: string }, b: { name?: string }) => (a.name ?? "").localeCompare(b.name ?? "");
+  const managementEnvironment = app?.environment?.filter(row => row.name === "TECHLONG_SAAS_CONTROL_TLS_PORT" ||
+    row.name === "TECHLONG_SAAS_CONTROL_TLS_NAME") ?? [];
+  const portMappings = app?.portMappings ?? [];
   if (app?.name !== "speedfeast-backend" || app.logConfiguration !== undefined || app.firelensConfiguration !== undefined || !app.environment ||
-    (pins.persistence.bucket === FIRST_OPEN_SHARED_TENANT_BUCKET &&
+    (pins.executionRoleArn !== undefined && task.executionRoleArn !== pins.executionRoleArn) ||
+    (direct ? managementEnvironment.length !== 2 || app.environment.some(row => legacyMtlsEnvironment.has(row.name ?? "")) ||
+      !managementEnvironment.some(row => row.name === "TECHLONG_SAAS_CONTROL_TLS_PORT" && row.value === String(FIRST_OPEN_DIRECT_CONTROL_PORT)) ||
+      !managementEnvironment.some(row => row.name === "TECHLONG_SAAS_CONTROL_TLS_NAME" &&
+        /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(row.value ?? "")) || portMappings.length !== 2 ||
+      ![3000, FIRST_OPEN_DIRECT_CONTROL_PORT].every(port => portMappings.some(row => row.containerPort === port && row.protocol === "tcp" &&
+        (row.hostPort === undefined || row.hostPort === port))) : managementEnvironment.length !== 0) ||
+    ((pins.persistence.bucket === FIRST_OPEN_SHARED_TENANT_BUCKET || pins.persistence.mediaAccess) &&
       (!pins.persistence.keyPrefix || !pins.persistence.mediaAccess || task.taskRoleArn !== pins.persistence.mediaAccess.roleArn)) ||
     canonicalJson([...(app.secrets ?? [])].sort(byName)) !== canonicalJson(expected.sort(byName)) ||
     app.environment.some(entry => expected.some(secret => entry.name === secret.name)) ||
@@ -191,7 +228,7 @@ function assertRdsWorkloadSubnets(pins: FirstOpenRdsWorkload, binding: RenderCon
     legacySubnetIds.some(id => pins.privateSubnetIds.includes(id))) fail("ECS_FIRST_OPEN_RDS_PRIVATE_SUBNETS_SCOPE");
 }
 
-function pinSharedIngress(rendered: Rendered) {
+function pinSharedIngress(rendered: Rendered, direct: boolean, listenerPriority: number) {
   const resources = rendered.template.Resources as Record<string, {
     Type: string; Properties?: Record<string, unknown>; DependsOn?: string[];
   }>;
@@ -205,11 +242,11 @@ function pinSharedIngress(rendered: Rendered) {
   const target = resources.TenantTargetGroup?.Properties;
   const expectedTargets = [{ ContainerName: "speedfeast-backend", ContainerPort: 3000, TargetGroupArn: { Ref: "TenantTargetGroup" } }];
   const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
-  if (!same(business, { ListenerArn: { Ref: "HttpsListenerArn" }, Priority: 101, Conditions: [host], Actions: forward }) ||
-    !same(deny, { ListenerArn: { Ref: "HttpsListenerArn" }, Priority: 100, Conditions: [host, path],
+  if (!same(business, { ListenerArn: { Ref: "HttpsListenerArn" }, Priority: listenerPriority + 1, Conditions: [host], Actions: forward }) ||
+    !same(deny, { ListenerArn: { Ref: "HttpsListenerArn" }, Priority: listenerPriority, Conditions: [host, path],
       Actions: [{ Type: "fixed-response", FixedResponseConfig: { StatusCode: "404", ContentType: "application/json",
         MessageBody: '{"success":false,"code":"NOT_FOUND"}' } }] }) ||
-    !same(control, { ListenerArn: { Ref: "ControlListenerArn" }, Priority: 100, Conditions: [host, path], Actions: forward }) ||
+    !same(control, { ListenerArn: { Ref: "ControlListenerArn" }, Priority: listenerPriority, Conditions: [host, path], Actions: forward }) ||
     !target || target.TargetType !== "ip" || target.Port !== 3000 || !same(target.VpcId, { Ref: "VpcId" }) ||
     !same(service?.Properties?.LoadBalancers, expectedTargets) ||
     !["TenantBusinessControlDenyRule", "TenantListenerRule", "TenantControlListenerRule"].every(rule => service?.DependsOn?.includes(rule)) ||
@@ -218,6 +255,14 @@ function pinSharedIngress(rendered: Rendered) {
   // must cover the same namespace before the business host rule can forward.
   deny!.Conditions = [host, { Field: "path-pattern", PathPatternConfig: { RegexValues: [FIRST_OPEN_SHARED_CONTROL_PATH_REGEX] } }];
   delete resources.TenantLogGroup;
+  if (direct) {
+    delete resources.TenantControlListenerRule;
+    service.DependsOn = service.DependsOn!.filter(rule => rule !== "TenantControlListenerRule");
+    delete (rendered.template.Parameters as Record<string, unknown>).ControlListenerArn;
+    delete (rendered.template.Rules as Record<string, unknown>).DistinctBusinessAndControlListeners;
+    if (!Object.keys(rendered.template.Rules as object).length) delete rendered.template.Rules;
+    rendered.requiredExternalParameters = rendered.requiredExternalParameters.filter(name => name !== "ControlListenerArn");
+  }
   rendered.resourceInventory = Object.entries(resources).map(([logicalId, resource]) => ({ logicalId, type: resource.Type }));
 }
 
@@ -278,13 +323,15 @@ async function pinRdsWorkload(rendered: Rendered, input: AwsSandboxTenantStackIn
     fail("ECS_FIRST_OPEN_RDS_SECRET_SCOPE_CHANGED");
   }
   assertRdsWorkloadSubnets(pins, context.binding);
-  const media = await bindSharedTenantMediaAccess(pins.persistence, context.appInstance.id);
+  const media = await bindSharedTenantMediaAccess(pins.persistence, context.appInstance.id,
+    context.environment.policy.firstOpenEnvironment);
   if (media && !("publicSubnetIds" in pins)) fail("FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
   type Value = string | Record<string, string>;
   const resources = rendered.template.Resources as Record<string, {
     Type?: string;
     Properties?: { TaskRoleArn?: Value; ContainerDefinitions?: Array<{ Name: string; Environment: { Name: string; Value: Value }[];
-      Secrets: { Name: string; ValueFrom: Value }[]; LogConfiguration?: unknown; FirelensConfiguration?: unknown }>;
+      Secrets: { Name: string; ValueFrom: Value }[]; PortMappings?: { ContainerPort: number; Protocol: string; Name: string }[];
+      LogConfiguration?: unknown; FirelensConfiguration?: unknown }>;
       NetworkConfiguration?: { AwsvpcConfiguration?: { AssignPublicIp?: string; Subnets?: Value; SecurityGroups?: Value[] } } };
   }>;
   const task = resources.TenantTaskDefinition;
@@ -322,7 +369,7 @@ async function pinRdsWorkload(rendered: Rendered, input: AwsSandboxTenantStackIn
     }
     secret.ValueFrom = { "Fn::Sub": `\${TenantRuntimeSecretArn}:${key}::${pins.application.versionId}` };
   }
-  const rdsEnvironment = rdsWorkloadEnvironment(pins.persistence);
+  const rdsEnvironment = rdsWorkloadEnvironment(pins.persistence, isFirstOpenDirectIngress(pins.ingress));
   container.Environment = [...container.Environment.filter(item => !Object.hasOwn(rdsEnvironment, item.Name)),
     ...Object.entries(rdsEnvironment).map(([Name, Value]) => ({ Name, Value }))];
   if (media) {
@@ -350,7 +397,21 @@ async function pinRdsWorkload(rendered: Rendered, input: AwsSandboxTenantStackIn
     }
     parameters[FIRST_OPEN_EXECUTION_PARAMETER] = { Type: "String", AllowedPattern: FIRST_OPEN_EXECUTION_PATTERN };
     rendered.parameters[FIRST_OPEN_EXECUTION_PARAMETER] = executionId;
-    pinSharedIngress(rendered);
+    const direct = isFirstOpenDirectIngress(pins.ingress);
+    if (direct) {
+      if (canonicalJson(container.PortMappings) !== canonicalJson([{ ContainerPort: 3000, Protocol: "tcp", Name: "http" }]) ||
+        container.Environment.some(item => item.Name.startsWith("TECHLONG_SAAS_CONTROL_TLS_"))) {
+        fail("ECS_FIRST_OPEN_DIRECT_CONTROL_TEMPLATE_DRIFT");
+      }
+      container.Environment = container.Environment.filter(item => !legacyMtlsEnvironment.has(item.Name));
+      container.PortMappings!.push({ ContainerPort: FIRST_OPEN_DIRECT_CONTROL_PORT, Protocol: "tcp", Name: "https-control" });
+      container.Environment.push({ Name: "TECHLONG_SAAS_CONTROL_TLS_PORT", Value: String(FIRST_OPEN_DIRECT_CONTROL_PORT) },
+        { Name: "TECHLONG_SAAS_CONTROL_TLS_NAME", Value: { Ref: "TenantHostname" } });
+      container.Secrets.push(...Object.entries(directTlsSecretKeys).map(([Name, key]) => ({
+        Name, ValueFrom: { "Fn::Sub": `\${TenantRuntimeSecretArn}:${key}::${pins.application.versionId}` },
+      })));
+    }
+    pinSharedIngress(rendered, direct, input.listenerPriority);
   } else {
     network.AssignPublicIp = "DISABLED";
     pinRdsIngress(rendered, context.binding, pins.ingress);
@@ -363,14 +424,29 @@ type RenderContext = Pick<DeploymentExecutionContext, "environment" | "binding">
   appInstance: Pick<DeploymentExecutionContext["appInstance"], "id">;
   deployment: Pick<DeploymentExecutionContext["deployment"], "id" | "artifactRef">;
 };
-function validateBinding(context: Pick<RenderContext, "binding" | "environment">, express?: ExpressBinding, shared = false): void {
+function validateBinding(context: Pick<RenderContext, "binding" | "environment">, express?: ExpressBinding, shared = false, direct = false): void {
   const binding = context.binding;
+  const portable = context.environment.policy.firstOpenEnvironment;
   const scoped = binding !== null && scopedBindings.has(binding);
-  const names = shared ? sharedNames : scoped ? scopedNames : externalNames;
+  const names = direct ? directNames : shared ? sharedNames : scoped ? scopedNames : externalNames;
   if (!binding || (scoped && (!express || shared)) || binding.status !== "active" || binding.environmentId !== context.environment.id ||
-    binding.workerRoleArn !== "arn:aws:iam::402010193138:role/TechlongSandboxProvisionerRole" ||
-    binding.cloudFormationRoleArn !== "arn:aws:iam::402010193138:role/TechlongSandboxCloudFormationExecutionRole" ||
-    canonicalJson(Object.keys(binding.tenantStackParameters).sort()) !== canonicalJson([...names].sort())) fail("SUPERVISED_PARAMETER_SET_INVALID");
+    binding.workerRoleArn !== (portable?.provisionerRoleArn ?? legacyProvisionerRole) ||
+    binding.cloudFormationRoleArn !== (portable?.cloudFormationRoleArn ?? legacyCloudFormationRole) ||
+    canonicalJson(Object.keys(binding.tenantStackParameters).sort()) !== canonicalJson([...(portable ? portableBaseNames : names)].sort())) {
+    fail("SUPERVISED_PARAMETER_SET_INVALID");
+  }
+  if (portable) {
+    const p = binding.tenantStackParameters;
+    const { ingress } = portable;
+    if (!direct || !matchesFirstOpenEnvironment(context.environment, portable) || p.ClusterName !== portable.cellKey ||
+      p.VpcId !== ingress.vpcId || p.TaskSecurityGroupId !== ingress.tenantSecurityGroupId || p.HttpsListenerArn !== ingress.httpsListenerArn ||
+      p.ControlPublicKeyValueFrom !== portable.controlPublicKey.arn || p.ControlIssuer !== `https://${portable.platformHost}` ||
+      p.TaskExecutionRoleArn !== portable.tenantExecutionRoleArn ||
+      !isFirstOpenPublicSubnetIds(p.SubnetIds?.split(",")) || !/^pk_(test|live)_[A-Za-z0-9]{16,}$/.test(p.StripePublishableKey)) {
+      fail("SUPERVISED_PORTABLE_PARAMETER_SCOPE");
+    }
+    return;
+  }
   for (const name of names) {
     const value = binding.tenantStackParameters[name];
     if (express && name === "ControlPublicKeyValueFrom" &&
@@ -433,16 +509,36 @@ function finalizeRenderedStack(input: {
 }): SupervisedTenantStack {
   const { rendered, context } = input, binding = context.binding;
   const shared = input.rdsWorkload !== undefined && "publicSubnetIds" in input.rdsWorkload;
-  validateBinding(context, input.express, shared);
+  const direct = shared && isFirstOpenDirectIngress(input.rdsWorkload?.ingress);
+  validateBinding(context, input.express, shared, direct);
+  const portable = context.environment.policy.firstOpenEnvironment;
   if (!binding || binding.status !== "active" || binding.environmentId !== context.environment.id ||
-    binding.workerRoleArn !== "arn:aws:iam::402010193138:role/TechlongSandboxProvisionerRole" ||
-    binding.cloudFormationRoleArn !== "arn:aws:iam::402010193138:role/TechlongSandboxCloudFormationExecutionRole" ||
     rendered.accountId !== context.environment.expectedAccountId || rendered.region !== context.environment.region ||
     rendered.protocol !== "single-tenant-supervised-workload" || !rendered.safety.renderOnly ||
-    rendered.safety.automaticCleanupInstalled || rendered.resourceInventory.length !== (shared ? 6 : input.rdsWorkload ? 9 : 7) ||
+    rendered.safety.automaticCleanupInstalled || rendered.resourceInventory.length !== (direct ? 5 : shared ? 6 : input.rdsWorkload ? 9 : 7) ||
     rendered.tags.AppInstanceId !== context.appInstance.id || rendered.tags.DeploymentId !== context.deployment.id ||
     rendered.parameters.ImageUri !== context.deployment.artifactRef) fail("SUPERVISED_STACK_SCOPE_INVALID");
   const parameters = structuredClone(binding.tenantStackParameters);
+  const executionRoleArn = input.rdsWorkload?.executionRoleArn;
+  if (executionRoleArn !== undefined) {
+    if (!portable || !direct || !input.rdsWorkload?.permanent || executionRoleArn === portable.tenantExecutionRoleArn ||
+        executionRoleArn !== `arn:aws:iam::${portable.account}:role/${firstOpenTenantExecutionRoleName(portable, context.appInstance.id)}` ||
+        Object.hasOwn(rendered.parameters, "TaskExecutionRoleArn")) {
+      fail("FIRST_OPEN_TENANT_EXECUTION_ROLE_SCOPE");
+    }
+    parameters.TaskExecutionRoleArn = executionRoleArn;
+  }
+  if (portable) {
+    const hostname = rendered.parameters.TenantHostname;
+    if (!isFirstOpenTenantHostname(hostname, portable.tenantDomain) || !/^app_[a-f0-9]{24}$/.test(context.appInstance.id)) {
+      fail("SUPERVISED_PORTABLE_BUYER_SCOPE");
+    }
+    const origin = `https://${hostname}`;
+    Object.assign(parameters, {
+      TaskRoleArn: `arn:aws:iam::${portable.account}:role/${portable.tenantMediaRolePrefix}${context.appInstance.id.slice(4)}`,
+      CorsAllowedOrigins: origin, StripeSuccessUrl: origin + "/payment-success", StripeCancelUrl: origin + "/payment-cancel",
+    });
+  }
   if (input.express) {
     if (rendered.parameters.TaskRoleArn !== input.express.applicationRoleArn ||
       ![input.express.controlRef, input.express.controlRef.split(":::")[0]].includes(parameters.ControlPublicKeyValueFrom)) {
@@ -455,13 +551,14 @@ function finalizeRenderedStack(input: {
   if (canonicalJson(Object.keys(parameters).filter(key => key !== runtimeOnly).sort()) !==
     canonicalJson([...rendered.requiredExternalParameters].sort())) fail("SUPERVISED_PARAMETER_SET_INVALID");
   const names = shared || scopedBindings.has(binding) ? rendered.requiredExternalParameters : [...rendered.requiredExternalParameters, runtimeOnly];
-  for (const name of names) {
+  for (const name of portable ? [] : names) {
     if (input.express && name === "ControlPublicKeyValueFrom") continue;
     validateExternalParameter({ name, value: parameters[name], environment: context.environment });
   }
   if (parameters.HttpsListenerArn === parameters.ControlListenerArn) fail("SUPERVISED_LISTENERS_NOT_SEPARATED");
   assertAwsSandboxTenantRuntimeSecretRef({ runtimeSecretRef: rendered.parameters.TenantRuntimeSecretArn,
-    expectedSecretName: input.expectedRuntimeSecretName, accountId: rendered.accountId, region: rendered.region });
+    expectedSecretName: input.expectedRuntimeSecretName, accountId: rendered.accountId, region: rendered.region,
+    ...(portable && { environmentKey: portable.environmentKey }) });
   delete parameters[runtimeOnly];
   const stack: SupervisedTenantStack = freeze({ ...structuredClone(rendered),
     parameters: { ...parameters, ...rendered.parameters }, cloudFormationRoleArn: binding.cloudFormationRoleArn,
@@ -473,10 +570,15 @@ function finalizeRenderedStack(input: {
 async function renderFirstOnboardingStack(input: AwsSandboxTenantStackInput, context: RenderContext, reviewedImage: string,
   express?: ExpressBinding & { render(input: AwsSandboxTenantStackInput): ReturnType<FirstOnboardingExpressComposition["render"]> },
   window?: FirstOpenExecutionWindow, rdsWorkload?: FirstOpenRdsWorkload, executionId?: string) {
+  const portable = input.environment.policy.firstOpenEnvironment;
   if ((context.binding && scopedBindings.has(context.binding) && !window) || input.imageUri !== reviewedImage || input.resourceGeneration !== 1 ||
-    !/^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$/.test(reviewedImage) ||
-    input.environment.policy.budgetLimitCents !== 5000 || input.environment.policy.maxTaskCount !== 1 ||
-    input.plan.deploymentProfileKey !== "standard-v1" || input.environment.baseDomain !== "sandbox.techlong.cloud") {
+    (portable ? !matchesFirstOpenEnvironment(input.environment, portable) || reviewedImage !== portable.tenantImage ||
+      !isFirstOpenDirectIngress(rdsWorkload?.ingress) || portable.controlPublicKey.arn !== rdsWorkload?.control.arn ||
+      portable.controlPublicKey.versionId !== rdsWorkload?.control.versionId ||
+      (portable.controlPublicKey.jsonKey ?? "") !== (rdsWorkload?.control.jsonKey ?? "") :
+      !/^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$/.test(reviewedImage) ||
+      input.environment.policy.budgetLimitCents !== 5000 || input.environment.baseDomain !== "sandbox.techlong.cloud") ||
+    input.environment.policy.maxTaskCount !== 1 || input.plan.deploymentProfileKey !== "standard-v1") {
     fail("FIRST_ONBOARDING_WORKLOAD_SCOPE_INVALID");
   }
   // Reuse the unchanged pinned renderer's data-only transform. This entry
@@ -485,7 +587,17 @@ async function renderFirstOnboardingStack(input: AwsSandboxTenantStackInput, con
     ? { ...await express.render(input), protocol: "single-tenant-supervised-workload" as const }
     : await renderSupervisedTenantWorkloadBase(input);
   if (rdsWorkload) await pinRdsWorkload(rendered, input, context, rdsWorkload, executionId);
-  if (window) {
+  if (rdsWorkload?.permanent) {
+    if (window || !portable || !isFirstOpenDirectIngress(rdsWorkload.ingress)) fail("FIRST_ONBOARDING_PERMANENT_SCOPE");
+    const resources = rendered.template.Resources as Record<string, { Properties?: { Tags?: { Key: string; Value: unknown }[] } }>;
+    for (const { Properties } of Object.values(resources)) {
+      if (Properties?.Tags) Properties.Tags = Properties.Tags.filter(tag => tag.Key !== "ExpiresAt");
+    }
+    const { ExpiresAt: expired, ...permanentTags } = rendered.tags;
+    rendered.tags = permanentTags;
+    rendered.templateBody = canonicalJson(rendered.template);
+    rendered.templateSha256 = await sha256Hex(rendered.template);
+  } else if (window) {
     // The supervised template has no scheduler. Retag only this first-open
     // output; the immutable requestedAt and legacy renderers stay untouched.
     const expiration = new Date(window.workloadExpiresAt).toISOString(), old = rendered.tags.ExpiresAt;
@@ -541,24 +653,33 @@ export function createFirstOnboardingWorkloadStrategy(input: {
   rdsApplicationSecret?: FirstOpenRdsSecretVersion;
   rdsControlPublicKey?: FirstOpenRdsControlPublicKey;
   rdsPersistence?: FirstOpenRdsPersistence;
+  rdsExecutionRoleArn?: string;
   rdsPrivateSubnetIds?: readonly string[];
   rdsPublicSubnetIds?: readonly string[];
   rdsIngress?: FirstOpenRdsIngress | FirstOpenSharedIngress;
 }): TenantWorkloadExecutionStrategy {
   if (input.rdsAuthority && (input.express || input.window || input.secondSlot ||
-      input.scope.environmentId !== ECS_FIRST_OPEN_RDS_ENVIRONMENT_ID ||
+      input.scope.environmentId !== (input.rdsAuthority.environment?.environmentId ?? ECS_FIRST_OPEN_RDS_ENVIRONMENT_ID) ||
       input.scope.appInstanceId !== input.rdsAuthority.instanceId)) fail("ECS_FIRST_OPEN_RDS_CONTEXT_SCOPE");
-  if (!input.rdsAuthority && (input.rdsApplicationSecret || input.rdsControlPublicKey || input.rdsPersistence ||
+  if (!input.rdsAuthority && (input.rdsApplicationSecret || input.rdsControlPublicKey || input.rdsPersistence || input.rdsExecutionRoleArn !== undefined ||
     input.rdsPrivateSubnetIds || input.rdsPublicSubnetIds || input.rdsIngress)) {
     fail("ECS_FIRST_OPEN_RDS_CONTEXT_SCOPE");
   }
   const rdsWorkload = input.rdsAuthority ? bindRdsWorkload(input.rdsApplicationSecret, input.rdsControlPublicKey,
-    input.rdsPersistence, input.rdsPrivateSubnetIds, input.rdsPublicSubnetIds, input.rdsIngress, input.scope.appInstanceId) : undefined;
+    input.rdsPersistence, input.rdsPrivateSubnetIds, input.rdsPublicSubnetIds, input.rdsIngress,
+    input.scope.appInstanceId, input.rdsAuthority.environment, input.rdsExecutionRoleArn) : undefined;
+  if (rdsWorkload && !input.rdsAuthority?.environment && !controlSecretArn.test(rdsWorkload.control.arn)) {
+    fail("ECS_FIRST_OPEN_RDS_SECRET_VERSION_REQUIRED");
+  }
   if (rdsWorkload && "publicSubnetIds" in rdsWorkload && input.rdsAuthority?.transport !== "web_child") {
     fail("ECS_FIRST_OPEN_SHARED_WEB_CHILD_REQUIRED");
   }
+  if (input.cleanupReadiness.permanent && (!rdsWorkload || !input.rdsAuthority?.environment || !isFirstOpenDirectIngress(rdsWorkload.ingress))) {
+    fail("FIRST_ONBOARDING_PERMANENT_SCOPE");
+  }
   return createSupervisedStrategy(Object.freeze(structuredClone(input.scope)), input.cleanupReadiness, true, input.express, input.window,
-    input.secondSlot === undefined ? undefined : structuredClone(input.secondSlot), input.rdsAuthority, rdsWorkload);
+    input.secondSlot === undefined ? undefined : structuredClone(input.secondSlot), input.rdsAuthority,
+    rdsWorkload && input.cleanupReadiness.permanent ? { ...rdsWorkload, permanent: true } : rdsWorkload);
 }
 
 function createSupervisedStrategy(scope: Readonly<SingleDeploymentClaimScope>, cleanup: SupervisedCleanupReadinessPort,
@@ -572,6 +693,7 @@ function createSupervisedStrategy(scope: Readonly<SingleDeploymentClaimScope>, c
       fail("FIRST_OPEN_SECOND_SLOT_STRATEGY_SCOPE");
     }
   }
+  const portable = rdsAuthority?.environment;
   const assertScope = (context: DeploymentExecutionContext) => {
     if (rdsAuthority) assertEcsFirstOpenRdsContext(rdsAuthority, context);
     if (rdsWorkload && (context.binding?.tenantStackParameters.ControlPublicKeyValueFrom !== rdsWorkload.control.arn ||
@@ -588,16 +710,19 @@ function createSupervisedStrategy(scope: Readonly<SingleDeploymentClaimScope>, c
       context.environment.id !== scope.environmentId || context.deployment.planHash !== scope.planHash ||
       context.deployment.configurationHash !== scope.configurationHash || context.deployment.artifactRef !== scope.artifactRef ||
       context.job.deploymentId !== scope.deploymentId || context.job.payload.deploymentId !== scope.deploymentId ||
-      context.job.payload.planHash !== scope.planHash || context.environment.cellKey !== "cell-sandbox-1" ||
-      context.environment.expectedAccountId !== "402010193138" || context.environment.region !== "ca-central-1" ||
-      context.environment.baseDomain !== "sandbox.techlong.cloud" || context.environment.policy.budgetLimitCents !== 5000) {
+      context.job.payload.planHash !== scope.planHash || (portable ? !matchesFirstOpenEnvironment(context.environment, portable) :
+        context.environment.cellKey !== "cell-sandbox-1" || context.environment.expectedAccountId !== "402010193138" ||
+        context.environment.region !== "ca-central-1" || context.environment.baseDomain !== "sandbox.techlong.cloud" ||
+        context.environment.policy.budgetLimitCents !== 5000)) {
       fail("SUPERVISED_DEPLOYMENT_SCOPE_MISMATCH");
     }
     if (!["cleanup", "rollback"].includes(context.job.jobType)) {
-      validateBinding(context, express, rdsWorkload !== undefined && "publicSubnetIds" in rdsWorkload);
+      validateBinding(context, express, rdsWorkload !== undefined && "publicSubnetIds" in rdsWorkload,
+        isFirstOpenDirectIngress(rdsWorkload?.ingress));
     }
   };
   const strategy: TenantWorkloadExecutionStrategy = { mode: "single-tenant-supervised", assertScope,
+    ...(rdsWorkload?.permanent && { permanent: true }),
     async ensureCleanup({ context, signal, now }) {
       assertScope(context); signal.throwIfAborted();
       const startedAt = performance.now();
@@ -607,15 +732,17 @@ function createSupervisedStrategy(scope: Readonly<SingleDeploymentClaimScope>, c
         await assertFirstOpenCleanupReadiness(observed, scope, window, checkedAt);
         return `supervised-review:${observed.reviewSha256}`;
       }
-      const expiresAt = context.deployment.createdAt + context.environment.policy.ttlSeconds * 1000;
+      const expiresAt = rdsWorkload?.permanent ? observed.expiresAt : context.deployment.createdAt + context.environment.policy.ttlSeconds * 1000;
       const order = rdsWorkload !== undefined && "publicSubnetIds" in rdsWorkload
         ? "workload_tenant_login_then_retain_shared" : "workload_database_role_generation_secret_then_cell";
       if (observed.scopeSha256 !== await sha256Hex(scope) ||
         !/^[a-f0-9]{64}$/.test(observed.reviewSha256) || !/^[a-f0-9]{64}$/.test(observed.permissionsEvidenceSha256) ||
-        !/^arn:aws:cloudformation:ca-central-1:402010193138:stack\/techlong-sandbox-cell-sandbox-1\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(observed.cellStackId) ||
+        (portable ? observed.cellStackId !== portable.cellStackId :
+          !/^arn:aws:cloudformation:ca-central-1:402010193138:stack\/techlong-sandbox-cell-sandbox-1\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(observed.cellStackId)) ||
         !Number.isSafeInteger(observed.verifiedAt) || observed.verifiedAt > checkedAt || checkedAt - observed.verifiedAt > 30_000 ||
-        observed.expiresAt !== expiresAt || expiresAt <= checkedAt + 5 * 60_000 ||
-        observed.responsibleCallerArn !== "arn:aws:iam::402010193138:user/techlong-sandbox-dev" ||
+        Boolean(rdsWorkload?.permanent) !== (observed.mode === "failed-only/v1") ||
+        !Number.isSafeInteger(expiresAt) || observed.expiresAt !== expiresAt || expiresAt <= checkedAt + 5 * 60_000 ||
+        observed.responsibleCallerArn !== (portable?.cleanupCallerArn ?? "arn:aws:iam::402010193138:user/techlong-sandbox-dev") ||
         observed.order !== order) fail("SUPERVISED_CLEANUP_READINESS_UNPROVED");
       return `supervised-review:${observed.reviewSha256}`;
     },
@@ -623,8 +750,9 @@ function createSupervisedStrategy(scope: Readonly<SingleDeploymentClaimScope>, c
       assertScope(context);
       if (stackInput.deploymentId !== scope.deploymentId || stackInput.imageUri !== scope.artifactRef ||
         await sha256Hex(stackInput.plan) !== scope.planHash || canonicalJson(stackInput.environment) !== canonicalJson(context.environment) ||
-        stackInput.requestedAt !== context.deployment.createdAt || stackInput.listenerPriority !== 100 ||
-        stackInput.tenantHostname !== `${context.appInstance.slug.trim().toLowerCase()}.sandbox.techlong.cloud` ||
+        stackInput.requestedAt !== context.deployment.createdAt ||
+        stackInput.listenerPriority !== (portable ? portableTenantListenerPriority(context.appInstance.id) : 100) ||
+        stackInput.tenantHostname !== `${context.appInstance.slug.trim().toLowerCase()}.${portable?.tenantDomain ?? "sandbox.techlong.cloud"}` ||
         stackInput.resourceGeneration !== context.tenantResources?.generation ||
         stackInput.runtimeSecretRef !== context.tenantResources?.runtimeSecretRef ||
         stackInput.externalOperation.epoch !== context.tenantExternalOperation?.epoch ||

@@ -118,6 +118,8 @@ export interface SaaSControlEndpointPolicy {
   /** Explicit new Express path. Omitted: legacy Full behavior is unchanged. */
   expressReadiness?: ExpressControlReadinessPolicyV1;
   firstOpenExecutionId?: string;
+  privateControlPort?: 9443;
+  privateFirstOpenImageDigest?: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -165,20 +167,29 @@ function parseHealthObservation(
   value: unknown,
   appInstanceId: string,
   externalFence: TenantExternalOperationFence,
+  privateFirstOpenImageDigest?: string,
 ): SaaSControlObservation {
   const { envelope, control } = controlSource(value);
   const fields = parseFields(control);
   const instance = asRecord(control.instance);
   const apiVersion = control.control_api_version;
+  const boundOperation = instance?.external_instance_id === appInstanceId &&
+    externalOperationMatches(control, externalFence);
+  // A baseline singleton has no adopted epoch before the first provision POST.
+  // This branch is available only on the pinned private first-open connection.
+  const freshSingleton = privateFirstOpenImageDigest !== undefined && externalFence.epoch === 1 &&
+    instance?.status === "active" && instance.external_instance_id === null && instance.provisioned_at === null &&
+    control.desired_configuration_hash === null && control.external_operation_epoch === null &&
+    control.external_operation_intent === null && control.external_operation_marker === null &&
+    control.external_operation_hash === null;
   return {
     ready:
       envelope.success === true &&
       typeof apiVersion === "string" &&
       /^1\.[0-9]+$/.test(apiVersion) &&
-      instance !== null &&
-      instance.external_instance_id === appInstanceId &&
-      externalOperationMatches(control, externalFence) &&
-      fields.imageRevision !== null,
+      (boundOperation || freshSingleton) &&
+      fields.imageRevision !== null &&
+      (privateFirstOpenImageDigest === undefined || fields.imageRevision === privateFirstOpenImageDigest),
     ...fields,
   };
 }
@@ -297,6 +308,8 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
   private readonly baseDomain: string;
   private readonly expressReadiness?: ExpressControlReadinessPolicyV1;
   private readonly firstOpenExecutionId?: string;
+  private readonly controlPort: 8443 | 9443;
+  private readonly privateFirstOpenImageDigest?: string;
 
   constructor(
     transport: SaaSControlTransport,
@@ -309,6 +322,13 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
     this.expressReadiness = endpointPolicy.expressReadiness
       ? validateExpressControlReadinessPolicyV1(endpointPolicy.expressReadiness) : undefined;
     this.firstOpenExecutionId = endpointPolicy.firstOpenExecutionId;
+    this.controlPort = endpointPolicy.privateControlPort ?? 8443;
+    this.privateFirstOpenImageDigest = endpointPolicy.privateFirstOpenImageDigest;
+    if (this.privateFirstOpenImageDigest !== undefined &&
+      (this.controlPort !== 9443 || !/^exec_[a-f0-9]{32}$/.test(this.firstOpenExecutionId ?? "") ||
+        !/^sha256:[a-f0-9]{64}$/.test(this.privateFirstOpenImageDigest))) {
+      throw Error("SAAS_CONTROL_PRIVATE_FIRST_OPEN_IMAGE");
+    }
   }
 
   private async request(input: {
@@ -339,7 +359,7 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
     const response = await this.transport.send(
       {
         method: input.method,
-        url: `https://${input.hostname}:8443${input.path}`,
+        url: `https://${input.hostname}:${this.controlPort}${input.path}`,
         headers: {
           authorization: `Bearer ${token}`,
           accept: "application/json",
@@ -387,6 +407,7 @@ export class MtlsSaaSControlClient implements SaaSControlPort {
       body,
       input.appInstanceId,
       input.externalFence,
+      this.privateFirstOpenImageDigest,
     );
   }
 

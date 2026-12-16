@@ -45,7 +45,7 @@ const env = {
 // real query against a disposable database with the restricted Web role.
 export async function renderBillingFixture({
   actor = owner, workspace = workspaceId, role = "owner", admin = false, loggedIn = true, sandbox = true,
-  query = prohibited, ordinary = {},
+  query = prohibited, ordinary = {}, portableOrder,
 } = {}) {
   const purchases = load(runtimeJs, {
     "cloudflare:workers": { env: { ...env, TECHLONG_SANDBOX_FIRST_PURCHASE: sandbox ? "true" : "false" } },
@@ -80,6 +80,10 @@ export async function renderBillingFixture({
     "@/lib/payments/stripe": { hasStripePaymentConfiguration: () => false },
     "@/lib/purchases/management": { listPurchaseOrders: ordinary.list ?? prohibited, reconcileWorkspaceExpiredSubscriptions: ordinary.reconcile ?? prohibited },
     "@/lib/purchases/sandbox-first-purchase-runtime": purchases,
+    "@/lib/purchases/portable-first-purchase-runtime": {
+      portableFirstPurchaseSelected: () => portableOrder !== undefined,
+      readPortablePurchaseOrder: portableOrder ?? prohibited,
+    },
   });
   return renderToStaticMarkup(await page.default());
 }
@@ -100,6 +104,22 @@ test("signed-in Sandbox owner opens billing via one narrow read and can only fol
     const refused=await renderBillingFixture({query:()=>inadmissible});
     assert.doesNotMatch(refused,/继续 Stripe 付款|href="https:\/\/checkout/);
   }
+});
+
+test("the portable billing draft guides its owner back to the existing purchase form", async () => {
+  const calls = [];
+  const portableOrder = async (...keys) => {
+    calls.push(keys);
+    return { orderId, status: "draft", currency: "CAD", amount: 1500, checkoutUrl: null };
+  };
+  const html = await renderBillingFixture({ sandbox: false, portableOrder });
+  assert.match(html, /用原套餐和原配置重试/);
+  assert.match(html, /href="\/dashboard\/plans"/);
+  assert.doesNotMatch(html, /继续 Stripe 付款|<form/);
+  assert.deepEqual(calls, [[workspaceId, owner]]);
+
+  const member = await renderBillingFixture({ sandbox: false, portableOrder: prohibited, role: "member" });
+  assert.doesNotMatch(member, /用原套餐和原配置重试/);
 });
 
 test("billing blocks anonymous, non-owners, admins and other workspaces before issuing the narrow SQL",async()=>{

@@ -36,8 +36,7 @@
     "tenantDomain": "tenants.staging.example.net",
     "zoneName": "example.net",
     "hostedZoneId": "ZEXAMPLE001",
-    "certificateArn": "arn:aws:acm:eu-west-1:123456789012:certificate/00000000-0000-4000-8000-000000000002",
-    "trustStoreArn": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:truststore/example/0123456789abcdef"
+    "certificateArn": "arn:aws:acm:eu-west-1:123456789012:certificate/00000000-0000-4000-8000-000000000002"
   },
   "rds": {
     "kmsKeyArn": "arn:aws:kms:eu-west-1:123456789012:key/00000000-0000-4000-8000-000000000003",

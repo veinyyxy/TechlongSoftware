@@ -8,6 +8,7 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
     bindControlReceipt, validateControlReceiptTarget, verifyControlSecretPins, verifyPlatformWebsite,
   } = await import('./permanent-acceptance.mjs')
   const target = config.target && readPermanentTarget(config.target)
+  requireState(target || transport, 'LEGACY_PLATFORM_DEPLOYMENT_HISTORICAL_ONLY')
   const inputs = target ? { network: target.network, databases: target.rds, roles: target.roles,
     ...targetReleaseInputs(config.target, target) } : config.inputs
   if (target) validateControlReceiptTarget(config.controlReceipt, target, inputs.control)
@@ -18,7 +19,7 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
     bindControl: async environment => {
       const args = { receipt: config.controlReceipt, scope, environment, control: inputs.control, target }
       const binding = await bindControlReceipt(args)
-      if (binding) await verifyControlSecretPins({ request, scope, control: args.control, target })
+      if (binding) await verifyControlSecretPins({ request, scope, control: args.control, target, enableOpening: Boolean(target?.firstOpen) })
       return binding
     },
     verifyWebsite: params => verifyPlatformWebsite(params, { fetch: transport?.fetch, sessionCookie: transport?.sessionCookie,
@@ -68,7 +69,9 @@ async function confirmDeploymentPlan({ adapter, approval }, approved) {
     const currentWeb = await adapter.prepareWeb({ environment, receipt: binding })
     requireState(hash(currentWeb) === hash(approved.web) || (currentWeb.action === 'noop' &&
       currentWeb.targetSha256 === approved.web.targetSha256 && sameRelease(currentWeb, approved.web) &&
-      hash(currentWeb.executionRole ?? null) === hash(approved.web.executionRole ?? null)), 'WEB_PLAN_CHANGED')
+      hash(currentWeb.executionRole ?? null) === hash(approved.web.executionRole ?? null) &&
+      hash(currentWeb.firstOpenInputs ?? null) === hash(approved.web.firstOpenInputs ?? null) &&
+      hash(currentWeb.openingIam ?? null) === hash(approved.web.openingIam ?? null)), 'WEB_PLAN_CHANGED')
   }
 }
 

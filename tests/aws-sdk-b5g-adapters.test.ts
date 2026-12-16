@@ -11,6 +11,7 @@ import {
   type EcsOneShotReceiptReader,
 } from "../lib/deployments/execution/aws-sdk-ecs-one-shot-api.ts";
 import { AwsSdkTenantRuntimeSecretProvider } from "../lib/deployments/execution/aws-sdk-tenant-secret-provider.ts";
+import tenantManagementTls from "../ops/platform-hosting-v1/tenant-management-tls.cjs";
 import type {
   TenantExternalEpochAuthorityCandidate,
   TenantExternalEpochAuthorityRecord,
@@ -23,6 +24,7 @@ import {
 import { canonicalJson } from "../lib/deployments/execution/hash.ts";
 import {
   tenantRuntimeSecretExactJsonKeys,
+  tenantRuntimeManagementSecretExactJsonKeys,
   type TenantRuntimeSecretOwnershipEvidence,
 } from "../lib/deployments/execution/tenant-aws-one-shot-adapters.ts";
 
@@ -680,8 +682,15 @@ function secretOwnership(input: {
   };
 }
 
-test("AWS Secret provider generates once, writes exact tags, and returns no secret material", async () => {
+for (const privateTls of [false, true]) test(`AWS Secret provider generates ${privateTls ? "TLS-enabled" : "legacy"} material once, writes exact tags, and returns no secret material`, async () => {
   const controller = new AbortController();
+  const keys = privateTls ? tenantRuntimeManagementSecretExactJsonKeys : tenantRuntimeSecretExactJsonKeys;
+  const hostname = "tenant.example.net";
+  const tls = privateTls ? await tenantManagementTls.generateTenantManagementTls(hostname,
+    { opensslPath: process.env.TEST_OPENSSL_EXECUTABLE }) : undefined;
+  const generatedMaterial = { ...material, ...tls };
+  const tags = secretTags().map(tag => tag.Key === "SecretSchema" && privateTls ?
+    { ...tag, Value: "techlong-runtime-management-tls-v1" } : tag);
   let describeCalls = 0;
   let generated = 0;
   const createInputs: Record<string, unknown>[] = [];
@@ -696,7 +705,7 @@ test("AWS Secret provider generates once, writes exact tags, and returns no secr
         generate: async (input) => {
           assert.equal(input.signal, controller.signal);
           generated += 1;
-          return material;
+          return generatedMaterial;
         },
       },
       client: {
@@ -713,7 +722,7 @@ test("AWS Secret provider generates once, writes exact tags, and returns no secr
             return {
               ARN: secretArn,
               Name: secretName,
-              Tags: secretTags(),
+              Tags: tags,
               VersionIdsToStages: { [versionRef]: ["AWSCURRENT"] },
             };
           }
@@ -722,7 +731,7 @@ test("AWS Secret provider generates once, writes exact tags, and returns no secr
               ARN: secretArn,
               Name: secretName,
               VersionId: versionRef,
-              SecretString: JSON.stringify(material),
+              SecretString: JSON.stringify(generatedMaterial),
             };
           }
           createInputs.push((command as CreateSecretCommand).input);
@@ -744,26 +753,34 @@ test("AWS Secret provider generates once, writes exact tags, and returns no secr
     },
   );
 
-  const receipt = await provider.ensureGeneratedSecret({
+  const request = {
     secretName,
-    requiredJsonKeys: tenantRuntimeSecretExactJsonKeys,
+    requiredJsonKeys: keys,
     ownership,
     idempotencyKey: "tenant-secret-create-1",
     signal: controller.signal,
-  });
+  };
+  const receipt = await provider.ensureGeneratedSecret(request);
   assert.equal(receipt.outcome, "created");
   assert.equal(receipt.secretArn, secretArn);
+  assert.equal(receipt.managementTlsFingerprintSha256, tls &&
+    tenantManagementTls.inspectTenantManagementTls(tls, hostname).managementTlsFingerprintSha256);
   assert.equal(generated, 1);
   const createInput = createInputs[0];
-  assert.deepEqual(createInput.Tags, secretTags());
+  assert.deepEqual(createInput.Tags, tags);
   assert.deepEqual(
     Object.keys(JSON.parse(String(createInput.SecretString))).sort(),
-    [...tenantRuntimeSecretExactJsonKeys].sort(),
+    [...keys].sort(),
   );
   const encodedReceipt = JSON.stringify(receipt);
-  for (const value of Object.values(material)) {
+  for (const value of Object.values(generatedMaterial)) {
     assert.equal(encodedReceipt.includes(value), false);
   }
+  const reused = await provider.ensureGeneratedSecret(request);
+  assert.equal(reused.outcome, "already_exists");
+  assert.equal(reused.versionRef, receipt.versionRef);
+  assert.equal(createInputs.length, 1);
+  assert.equal(generated, 1);
 });
 
 test("AWS Secret provider reuses generation-stable ownership across provision epochs without writes", async () => {

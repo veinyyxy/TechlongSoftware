@@ -66,7 +66,7 @@ function iamPolicyVersions(versions, defaultId) {
   return ids.filter(id => id !== defaultId).sort()
 }
 
-async function readS3Pages(read, operation, input) {
+export async function readS3Pages(read, operation, input) {
   const [collections, markers] = s3Listings[operation]
   return pages(params => read('s3api', operation, params), input, page => {
     requireState(typeof page?.IsTruncated === 'boolean' &&

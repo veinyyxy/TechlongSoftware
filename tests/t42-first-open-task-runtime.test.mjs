@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { rootCertificates } from "node:tls";
 import test from "node:test";
 import {
@@ -10,6 +11,8 @@ import {
 import { createFirstOpenTaskRds } from "../ops/platform-hosting-v1/first-open-task-rds.mjs";
 import { prepareFirstOpenTaskRuntime, prepareFirstOpenWebChildRuntime, runPreparedFirstOpenTask } from "../ops/platform-hosting-v1/first-open-task-runtime.ts";
 import { CLAIM_FIRST_ONBOARDING } from "../lib/deployments/first-onboarding.ts";
+import { canonicalJson } from "../lib/deployments/execution/hash.ts";
+import { firstOpenTestEnvironment } from "./fixtures/first-open-environment.mjs";
 
 const now = () => 1_700_000_000_000;
 const taskArn = `arn:aws:ecs:${FIRST_OPEN_TASK_REGION}:${FIRST_OPEN_TASK_ACCOUNT}:task/techlong-sandbox-platform/${"8".repeat(32)}`;
@@ -57,11 +60,22 @@ const ack = {
   ...approval, startedAt: now() - 4_000, ackAt: now() - 3_000, outcome: "acknowledged", taskArn, taskDefinitionArn,
 };
 
-function webChildFixture(execution, { wrongDigest = false, wrongRevision = false, wrongRole = false } = {}) {
+function webChildFixture(execution, { wrongDigest = false, wrongRevision = false, wrongRole = false, wrongCa = false } = {}) {
+  const scope = firstOpenTestEnvironment(FIRST_OPEN_TASK_ACCOUNT, FIRST_OPEN_TASK_REGION, "sandbox", "sandbox.techlong.cloud");
+  Object.assign(scope, {
+    environmentKey: "aws-sandbox-ca-central-1", tenantDomain: "sandbox.techlong.cloud", platformRepository: config.image.split("@")[0],
+    webClusterArn: config.clusterArn, webTaskFamily: FIRST_OPEN_WEB_CHILD_FAMILY, webRoleArn: FIRST_OPEN_WEB_CHILD_ROLE,
+    rds: { ...scope.rds, identifier: "control-db", host: config.controlHost },
+  });
+  const scopeJson = JSON.stringify(scope);
+  const ca = readFileSync(new URL("../ops/platform-hosting-v1/amazon-rds-ca-central-1.crt", import.meta.url), "utf8");
   const configJson = JSON.stringify({ ...config, version: "techlong/web-child-host/v1", family: FIRST_OPEN_WEB_CHILD_FAMILY,
     containerName: "web", taskRoleArn: FIRST_OPEN_WEB_CHILD_ROLE });
   const env = { ...environment(), TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_JSON: configJson,
-    TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_SHA256: createHash("sha256").update(configJson).digest("hex") };
+    TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_SHA256: createHash("sha256").update(configJson).digest("hex"),
+    TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON: scopeJson, TECHLONG_FIRST_OPEN_ENVIRONMENT_SHA256: createHash("sha256").update(scopeJson).digest("hex"),
+    TECHLONG_PLATFORM_RDS_CA_PEM: ca, TECHLONG_PLATFORM_RDS_CA_SHA256: wrongCa ? "0".repeat(64) :
+      createHash("sha256").update(ca).digest("hex") };
   const webDefinitionArn = taskDefinitionArn.replace(FIRST_OPEN_TASK_FAMILY, FIRST_OPEN_WEB_CHILD_FAMILY);
   const pid = execution.executionId === id ? 241 : 242;
   const tokenSha256 = execution.executionId === id ? "1".repeat(64) : "2".repeat(64);
@@ -82,7 +96,7 @@ function webChildFixture(execution, { wrongDigest = false, wrongRevision = false
         repositorySql: {}, readDb: statement("ack", (sql, args) => {
           assert.match(sql, /e\.dispatch_kind = 'web_child'/);
           assert.match(sql, /e\.dispatch_child_token_sha256/);
-          assert.deepEqual(args, [execution.executionId]);
+          assert.deepEqual(args, [execution.executionId, canonicalJson(scope)]);
           return { ...ack, ...execution, taskDefinitionArn: wrongRevision ? taskDefinitionArn : webDefinitionArn,
             pid, tokenSha256: wrongDigest ? "9".repeat(64) : tokenSha256 };
         }),
@@ -90,7 +104,7 @@ function webChildFixture(execution, { wrongDigest = false, wrongRevision = false
           assert.match(sql, /dispatch_kind = 'web_child'/);
           assert.match(sql, /dispatch_child_token_sha256/);
           if (sql.startsWith("SELECT opened.id")) {
-            assert.deepEqual(args, [execution.executionId, taskArn, webDefinitionArn, pid, tokenSha256]);
+            assert.deepEqual(args, [execution.executionId, taskArn, webDefinitionArn, pid, tokenSha256, canonicalJson(scope)]);
             return execution;
           }
           assert.equal(args.at(-2), pid);
@@ -144,12 +158,12 @@ test("Web children bind two exact receipts on one attested host and use executio
   }
 });
 
-test("Web child denies a foreign receipt, legacy revision or role before resource access", async () => {
-  for (const mismatch of [{ wrongDigest: true }, { wrongRevision: true }, { wrongRole: true }]) {
+test("Web child denies a foreign receipt, legacy revision, role, or regional CA before resource access", async () => {
+  for (const mismatch of [{ wrongDigest: true }, { wrongRevision: true }, { wrongRole: true }, { wrongCa: true }]) {
     const f = webChildFixture(approval, mismatch);
     await assert.rejects(prepareFirstOpenWebChildRuntime(id, f.options, f.child),
-      mismatch.wrongRole ? /TASK_ROLE_SCOPE/ : /DISPATCH_ACK_REQUIRED/);
-    assert.deepEqual(f.seen, mismatch.wrongRole ? [] : ["ready", "ack", "closed"]);
+      mismatch.wrongCa ? /RDS_CA_DIGEST/ : mismatch.wrongRole ? /TASK_ROLE_SCOPE/ : /DISPATCH_ACK_REQUIRED/);
+    assert.deepEqual(f.seen, mismatch.wrongCa || mismatch.wrongRole ? [] : ["ready", "ack", "closed"]);
   }
 });
 

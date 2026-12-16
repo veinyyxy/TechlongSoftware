@@ -1,11 +1,22 @@
 import { getStripeWebhookSecret, sha256Hex, verifyStripeWebhook, type StripeWebhookEvent } from "@/lib/payments/stripe";
 import { processStripeWebhookEvent } from "@/lib/payments/management";
 import { sandboxFirstPurchaseSelected, sandboxPurchaseWebhook } from "@/lib/purchases/sandbox-first-purchase-runtime";
+import { portableFirstPurchaseSelected, portablePurchaseWebhook } from "@/lib/purchases/portable-first-purchase-runtime";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
   const firstPurchase = sandboxFirstPurchaseSelected();
+  if (portableFirstPurchaseSelected()) {
+    try {
+      const outcome = await portablePurchaseWebhook(await request.text(), request.headers.get("stripe-signature"));
+      if (!outcome) return Response.json({ received: false }, { status: 503 });
+      if (outcome === "invalid") return Response.json({ received: false, error: "Invalid webhook signature." }, { status: 400 });
+      return Response.json({ received: true, outcome });
+    } catch {
+      return Response.json({ received: false, error: "Webhook processing failed." }, { status: 503 });
+    }
+  }
   const webhookSecret = getStripeWebhookSecret();
   if (!firstPurchase && !webhookSecret) {
     return Response.json({ received: false, error: "Webhook is not configured." }, { status: 503 });

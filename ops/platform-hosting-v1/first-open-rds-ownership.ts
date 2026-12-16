@@ -14,8 +14,9 @@ import { COST_CONTROL_SCOPE_V1 } from "../../lib/deployments/execution/sandbox-c
 import type { SingleDeploymentClaimScope } from "../../lib/deployments/execution/single-deployment-scope.ts";
 import { assertTenantResourceFence } from "../../lib/deployments/execution/tenant-database.ts";
 import type { TenantExternalOwnershipCoordinatorPort } from "../../lib/deployments/execution/worker.ts";
-import { FIRST_OPEN_TASK_ACCOUNT as account, FIRST_OPEN_TASK_REGION as region, isFirstOpenRuntimeRole,
+import { FIRST_OPEN_TASK_ACCOUNT, FIRST_OPEN_TASK_REGION, isFirstOpenRuntimeRole,
   type FirstOpenRuntimeIdentity } from "./first-open-task-identity.ts";
+import { firstOpenTenantStackName, type FirstOpenEnvironmentScope } from "./first-open-environment.ts";
 import { createFirstOpenHttpsHandler } from "./first-open-https-scope.ts";
 
 export const FIRST_OPEN_RDS_AUTHORITY_TABLE_ARN = COST_CONTROL_SCOPE_V1.tableArn;
@@ -26,11 +27,9 @@ type AuthorityRepository = Pick<DeploymentExecutionRepository, "prepareTenantExt
   "activateTenantExternalOperation">;
 type Binding = {
   scope: SingleDeploymentClaimScope; approval: Approval; fence: TenantExternalOperationFence;
-  writeBefore: number; now?: () => number;
+  writeBefore: number; now?: () => number; environment?: FirstOpenEnvironmentScope;
 };
 
-const environmentId = "env_aws_sandbox_ca_central_1";
-const cellKey = "cell-sandbox-1";
 const digest = /^[a-f0-9]{64}$/;
 const id = /^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/;
 const same = (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
@@ -43,7 +42,9 @@ function requireScope(ok: unknown, code: string): asserts ok {
 
 function forbidden(): never { throw Error("ECS_FIRST_OPEN_REPOSITORY_OPERATION_DISABLED"); }
 
-function bindScope({ scope: supplied, approval: accepted, fence: expected, writeBefore, now = Date.now }: Binding) {
+function bindScope({ scope: supplied, approval: accepted, fence: expected, writeBefore, environment, now = Date.now }: Binding) {
+  const { account = FIRST_OPEN_TASK_ACCOUNT, region = FIRST_OPEN_TASK_REGION, environmentId = "env_aws_sandbox_ca_central_1",
+    cellKey = "cell-sandbox-1" } = environment ?? {};
   const { deploymentId, appInstanceId, planHash, configurationHash, artifactRef } = supplied;
   const { executionId, jobId, instanceId, workspaceId } = accepted;
   const fence = structuredClone(expected), { resourceFence, ownerDeploymentId, marker, operationHash } = fence;
@@ -52,7 +53,8 @@ function bindScope({ scope: supplied, approval: accepted, fence: expected, write
   requireScope(isFirstOpenExecutionId(executionId) && /^job_[a-f0-9]{24}$/.test(jobId) && id.test(workspaceId) &&
     id.test(deploymentId) && id.test(appInstanceId) && instanceId === appInstanceId && supplied.environmentId === environmentId &&
     digest.test(planHash) && digest.test(configurationHash) &&
-    /^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$/.test(artifactRef) &&
+    (environment ? artifactRef === environment.tenantImage :
+      /^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\.com\/techlong-sandbox-speedfeast@sha256:[a-f0-9]{64}$/.test(artifactRef)) &&
     fence.schemaVersion === 1 && fence.state === "active" && fence.intent === "provision" && fence.epoch === 1 &&
     fence.provisionPredecessor === undefined && resourceFence.generation === 1 &&
     ownerDeploymentId === deploymentId && resourceFence.ownerDeploymentId === deploymentId &&
@@ -77,14 +79,14 @@ function bindScope({ scope: supplied, approval: accepted, fence: expected, write
       context.environment.cellKey === cellKey && context.appInstance.id === appInstanceId && context.appInstance.workspaceId === workspaceId &&
       context.appInstance.productId === identity.productId && context.workspace.id === workspaceId, "ECS_FIRST_OPEN_OWNERSHIP_CONTEXT");
   }
-  return { deploymentId, appInstanceId, executionId, planHash, fence, now, writeBefore, checkWindow, checkLease, checkContext };
+  return { deploymentId, appInstanceId, executionId, planHash, fence, now, writeBefore, environmentId, checkWindow, checkLease, checkContext };
 }
 
 /** The first-open worker sees only its own leased application deployment and
  * the existing repository operations required by Management. */
 export function createFirstOpenRdsRepository(sql: RepositorySql, input: Binding): DeploymentExecutionRepository {
   const scope = bindScope(input), repo = new NeonDeploymentExecutionRepository(sql);
-  const { fence, writeBefore, checkLease, checkContext, checkWindow } = scope;
+  const { fence, writeBefore, environmentId, checkLease, checkContext, checkWindow } = scope;
   const pending = { ...fence, state: "pending_external" };
   let leaseToken: string | undefined;
   const guardLease = (lease: DeploymentJobLeaseFence) => {
@@ -113,9 +115,13 @@ export function createFirstOpenRdsRepository(sql: RepositorySql, input: Binding)
     reserveEnvironmentCapacity(x) {
       guardLease(x.lease);
       requireScope(x.environmentId === environmentId, "ECS_FIRST_OPEN_OWNERSHIP_CONTEXT");
-      return repo.reserveEnvironmentCapacity(x);
+      return repo.reserveEnvironmentCapacity(x, input.environment);
     },
-    heartbeat(x) { guardLease(x.lease); return repo.heartbeat({ ...x, notAfter: writeBefore }); },
+    heartbeat(x) {
+      guardLease(x.lease);
+      // Portable child material and completion are sealed to the original approval deadline.
+      return repo.heartbeat({ ...x, notAfter: writeBefore }, Boolean(input.environment));
+    },
     transitionDeployment(x) {
       guardLease(x.lease);
       requireScope(allowedTransitions.has(x.to), "ECS_FIRST_OPEN_REPOSITORY_OPERATION_DISABLED");
@@ -157,10 +163,10 @@ export function createFirstOpenRdsRepository(sql: RepositorySql, input: Binding)
   return Object.freeze(repository);
 }
 
-function productionDynamo(credentials: Identity["credentials"]): AwsSdkDynamoDbEpochAuthorityDependencies {
+function productionDynamo(credentials: Identity["credentials"], region = FIRST_OPEN_TASK_REGION): AwsSdkDynamoDbEpochAuthorityDependencies {
   const endpoint = `https://dynamodb.${region}.amazonaws.com`;
   const sdk = DynamoDBDocumentClient.from(new DynamoDBClient({ endpoint, region, credentials,
-    maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint) }));
+    maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint, "private", region) }));
   return { client: { async send(command, options) {
     if (command instanceof GetCommand) return { ...await sdk.send(command, options) };
     if (command instanceof PutCommand) return { ...await sdk.send(command, options) };
@@ -178,12 +184,13 @@ export function createFirstOpenRdsOwnership(input: Binding & {
   dynamo?: AwsSdkDynamoDbEpochAuthorityDependencies;
 }): { coordinator: TenantExternalOwnershipCoordinatorPort; assertActive(fence: TenantExternalOperationFence, signal: AbortSignal): Promise<void> } {
   const scope = bindScope(input), { fence, checkContext, checkWindow, checkLease, now } = scope;
-  const { identity, tableArn, repository, describeTenantStack } = input;
-  requireScope(isFirstOpenRuntimeRole(identity.roleArn) && typeof identity.credentials === "function" &&
-    tableArn === FIRST_OPEN_RDS_AUTHORITY_TABLE_ARN, "ECS_FIRST_OPEN_OWNERSHIP_AUTHORITY");
-  const store = new AwsSdkDynamoDbEpochAuthority({ tableArn }, input.dynamo ?? productionDynamo(identity.credentials));
+  const { identity, tableArn, repository, describeTenantStack, environment } = input;
+  requireScope(isFirstOpenRuntimeRole(identity.roleArn, environment) && typeof identity.credentials === "function" &&
+    tableArn === (environment?.ownershipTableArn ?? FIRST_OPEN_RDS_AUTHORITY_TABLE_ARN), "ECS_FIRST_OPEN_OWNERSHIP_AUTHORITY");
+  const store = new AwsSdkDynamoDbEpochAuthority({ tableArn, environment }, input.dynamo ?? productionDynamo(identity.credentials, environment?.region));
   const stableIdentityHash = fence.resourceFence.identity.stableIdentityHash;
-  const key = "tenant:" + stableIdentityHash, stackName = awsSandboxTenantStackName(scope.appInstanceId);
+  const key = "tenant:" + stableIdentityHash;
+  const stackName = environment ? firstOpenTenantStackName(environment, scope.appInstanceId) : awsSandboxTenantStackName(scope.appInstanceId);
   const pending = { ...fence, state: "pending_external" };
   const candidate = { stableIdentityHash, schemaVersion: fence.schemaVersion, generation: fence.resourceFence.generation,
     epoch: fence.epoch, intent: fence.intent, ownerDeploymentId: fence.ownerDeploymentId, operationHash: fence.operationHash, marker: fence.marker };

@@ -3,14 +3,19 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { readRdsControlDatabaseTarget, rdsControlPoolOptions } from '../../db/postgres-rds.ts'
 import { INSTALL_SQL } from '../platform-web-database-role-v1/contract.mjs'
+import { portableFirstPurchaseInstallStatements, portableFirstPurchaseUpgradeStatements } from '../platform-web-database-role-v1/sandbox-first-purchase-ddl.ts'
+import { firstOpenRdsControlGrantPlan } from '../aws-sandbox/first-open-rds-control-grants.mjs'
 import { checkRdsCaBytes } from '../platform-hosting-v1/rds-ca.mjs'
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { planFirstOpenRds0014, verifyFirstOpenRds0014Catalog } from '../../scripts/apply-reviewed-first-open-rds-0014.ts'
-import { normalizeMigrationSql } from '../../scripts/migration-checksum.mjs'
+import { migrationChecksum, normalizeMigrationSql } from '../../scripts/migration-checksum.mjs'
 import { CONTROL_RECEIPT_SCHEMA, controlReceiptScope, verifyControlSecretPins } from './permanent-acceptance.mjs'
 import { errorCode, isEntryPoint, printCli, readAwsIdentity, requireState, runPlatformCli } from './permanent-cli.mjs'
 import { createPermanentCloud } from './permanent-cloud.mjs'
-import { readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
+import { bindPermanentFirstOpenEnvironment, permanentFirstOpenTenantParameters,
+  verifyPermanentFirstOpenInputs } from './permanent-first-open-environment.mjs'
+import { platformStripeMode, readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
+import { permanentPurchaseDigest, readPermanentPurchaseCatalog } from './permanent-purchase.mjs'
 
 const database = 'techlong_control'
 const admin = 'techlongadmin'
@@ -18,6 +23,9 @@ const migrator = 'techlong_saas_control_migrator'
 const historicalEnvironmentId = 'env_aws_sandbox_ca_central_1'
 const acceptanceTtlMs = 4 * 60 * 60_000
 const renewalAction = 'renew-acceptance-session'
+const firstOpenResourceMigrations = ['0015_first_open_resource_bindings.sql', '0016_first_open_write_resource_binding.sql']
+const firstOpenLifecycleMigrations = ['0017_first_open_approval_snapshots.sql', '0018_tenant_payment_authorizations.sql',
+  '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql']
 const controlLockSql = 'SELECT pg_try_advisory_xact_lock(1246841221, 1245955122) AS locked'
 const catalogPathSql = 'SET LOCAL search_path = pg_catalog, public'
 const identitySql = `SELECT current_database() AS db, session_user AS login, current_user AS role,
@@ -41,6 +49,10 @@ const readRecordSql = `SELECT o.workspace_id AS "workspaceId", o.id AS "orderId"
 const readEnvironmentSql = `SELECT id, key, kind, expected_account_id AS account, region, cell_key AS "cellKey",
   base_domain AS "tenantDomain", policy::jsonb->>'platformDomain' AS "platformDomain", status, apply_enabled AS "applyEnabled"
   FROM public.deployment_environments WHERE status = 'active' OR id = ANY($1::text[]) ORDER BY id`
+const readFirstOpenEnvironmentSql = `SELECT policy::jsonb->'firstOpenEnvironment' AS binding
+  FROM public.deployment_environments WHERE id = $1 AND status = 'active'`
+const readFirstOpenCellBindingSql = `SELECT worker_role_arn AS "workerRoleArn", cloudformation_role_arn AS "cloudFormationRoleArn",
+  tenant_stack_parameters::jsonb AS parameters, status FROM public.deployment_environment_bindings WHERE environment_id = $1`
 const readBusinessSchemasSql = `SELECT c.relname AS name, n.nspname AS schema FROM pg_catalog.pg_class c
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND c.relname = ANY($1::text[])
   ORDER BY c.relname, n.nspname`
@@ -97,21 +109,129 @@ async function inTransaction(connect, readOnly, work) {
 
 const oidOf = (roles, role, login) => roles.find(row => row.name === role && row.login === login)?.oid
 
-async function readCatalog(client, readOnly, logins, databaseOid) {
+async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
   const { db_oid: oid } = await checkedIdentity(client, admin, readOnly, databaseOid)
   const catalog = one(await client.query(catalogSql), 'CONTROL_CATALOG_COUNTS')
-  const expected = [migrator, logins.web.role, logins.stripe.role]
+  const expected = [migrator, ...Object.values(logins).map(pin => pin.role)]
   const { rows: roles } = await client.query(rolesSql, [expected])
   if (!catalog.has_ledger) {
     requireState(catalog.schemas === '0' && catalog.public_objects === '0' && roles.length === 0,
       'CONTROL_EMPTY_CATALOG_REQUIRED')
-    return { mode: 'initialize', databaseOid: oid }
+    return { mode: 'initialize', databaseOid: oid, ...(later.length > 2 && { lifecycle: 'pending' }) }
   }
-  await verifyFirstOpenRds0014Catalog(client)
+  const lifecycleExpected = later.length > 2
+  let lifecycle
+  let appliedLifecycle = 0
+  if (lifecycleExpected) {
+    const { rows } = await client.query('SELECT filename, checksum FROM public.schema_migrations ORDER BY filename')
+    const applied = rows.filter(row => firstOpenLifecycleMigrations.includes(row.filename))
+    appliedLifecycle = applied.length
+    requireState(appliedLifecycle !== 1 && applied.every((row, i) => row.filename === firstOpenLifecycleMigrations[i]),
+      'CONTROL_FIRST_OPEN_LIFECYCLE_LEDGER_PARTIAL')
+    lifecycle = appliedLifecycle === 0 ? 'pending' : appliedLifecycle === firstOpenLifecycleMigrations.length ? 'verified' : 'upgrade'
+  }
+  await verifyFirstOpenRds0014Catalog(client, lifecycleExpected ? later.slice(0, 2 + appliedLifecycle) : later)
+  if (appliedLifecycle >= 2) {
+    const row = one(await client.query(`SELECT
+      (SELECT count(*)::int FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'public.first_open_executions'::regclass
+        AND NOT a.attisdropped AND a.attname = ANY($1::text[])
+        AND pg_catalog.has_column_privilege($2, a.attrelid, a.attnum, 'SELECT')
+        AND pg_catalog.has_column_privilege($2, a.attrelid, a.attnum, 'INSERT')
+        AND NOT pg_catalog.has_column_privilege($2, a.attrelid, a.attnum, 'UPDATE')
+        AND pg_catalog.has_column_privilege($3, a.attrelid, a.attnum, 'SELECT')) AS snapshots,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'public.first_open_executions'::regclass
+        AND tgname = 'first_open_execution_approval_snapshot_immutable' AND tgenabled IN ('O', 'A')) AS immutable,
+      pg_catalog.has_table_privilege($3, pg_catalog.to_regclass('public.deployment_tenant_payment_bindings'), 'SELECT') AS "paymentRead",
+      pg_catalog.has_table_privilege($3, pg_catalog.to_regclass('public.deployment_tenant_payment_bindings'),
+        'INSERT,UPDATE,DELETE,TRUNCATE') AS "paymentWrite"`,
+    [['binding_version', 'environment_id', 'environment_binding_sha256', 'approved_scope', 'approved_scope_sha256'],
+      logins.web.role, logins.reader.role]), 'CONTROL_FIRST_OPEN_LIFECYCLE_CATALOG')
+    requireState(row.snapshots === 5 && row.immutable === true && row.paymentRead === true && row.paymentWrite === false,
+      'CONTROL_FIRST_OPEN_LIFECYCLE_CATALOG')
+  }
+  if (appliedLifecycle >= 3) {
+    const source = await readFile(new URL(`../../db/postgres-migrations/${firstOpenLifecycleMigrations[2]}`, import.meta.url), 'utf8')
+    const registerSha256 = migrationChecksum(source.split('$register$')[1])
+    const readSha256 = migrationChecksum(source.split('$current$')[1])
+    const row = one(await client.query(`WITH routines AS (
+      SELECT p.* FROM pg_catalog.pg_proc p WHERE oid IN (
+        to_regprocedure('public.register_tenant_payment_authorization(text,text,text,jsonb,text,text,text)'),
+        to_regprocedure('public.read_current_tenant_payment_authorization(text,text,bigint)')
+      )
+    ) SELECT count(*)::int AS routines,
+      bool_and(prosecdef AND proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND NOT EXISTS (
+        SELECT FROM aclexplode(COALESCE(proacl, acldefault('f', proowner))) a WHERE a.grantee = 0)) AS secured,
+      bool_and(has_function_privilege($1, oid, 'EXECUTE') = (proname = 'register_tenant_payment_authorization')
+        AND has_function_privilege($2, oid, 'EXECUTE') = (proname = 'read_current_tenant_payment_authorization')
+        AND NOT has_function_privilege($3, oid, 'EXECUTE') AND NOT has_function_privilege($4, oid, 'EXECUTE')) AS scoped,
+      bool_and(encode(sha256(convert_to(replace(replace(prosrc, chr(13) || chr(10), chr(10)), chr(13), chr(10)), 'UTF8')), 'hex')
+        = CASE WHEN proname = 'register_tenant_payment_authorization' THEN $5 ELSE $6 END) AS "exactBodies",
+      NOT has_table_privilege($1, to_regclass('public.deployment_tenant_payment_bindings'), 'INSERT,UPDATE,DELETE,TRUNCATE')
+        AND NOT has_any_column_privilege($1, to_regclass('public.deployment_tenant_payment_bindings'), 'INSERT,UPDATE') AS "webNoDirectWrite"
+      FROM routines`, [logins.web.role, logins.reader.role, logins.writer.role, logins.stripe.role, registerSha256, readSha256]),
+    'CONTROL_TENANT_PAYMENT_AUTHORIZATION_CATALOG')
+    requireState(row.routines === 2 && row.secured === true && row.scoped === true && row.exactBodies === true && row.webNoDirectWrite === true,
+      'CONTROL_TENANT_PAYMENT_AUTHORIZATION_CATALOG')
+  }
+  if (appliedLifecycle >= 4) {
+    const row = one(await client.query(`SELECT to_regclass('public.deployment_tenant_retirements') IS NOT NULL AS present,
+      (SELECT count(*)::int FROM pg_catalog.pg_trigger WHERE tgenabled IN ('O','A')
+        AND tgfoid = to_regprocedure('public.guard_tenant_retirement()') AND (tgname, tgrelid) IN (
+          ('app_instance_retirement_fence', 'public.app_instances'::regclass),
+          ('instance_release_retirement_fence', 'deployment_release.instance_state'::regclass),
+          ('deployment_job_retirement_fence', 'public.deployment_jobs'::regclass))) AS fences,
+      NOT has_table_privilege($1, to_regclass('public.deployment_tenant_retirements'), 'INSERT,UPDATE,DELETE,TRUNCATE')
+        AND NOT has_table_privilege($2, to_regclass('public.deployment_tenant_retirements'), 'INSERT,UPDATE,DELETE,TRUNCATE') AS "noRuntimeWrite"`,
+    [logins.web.role, logins.writer.role]), 'CONTROL_TENANT_RETIREMENT_CATALOG')
+    requireState(row.present === true && row.fences === 3 && row.noRuntimeWrite === true, 'CONTROL_TENANT_RETIREMENT_CATALOG')
+  }
+  if (appliedLifecycle >= 5) {
+    const source = await readFile(new URL(`../../db/postgres-migrations/${firstOpenLifecycleMigrations[4]}`, import.meta.url), 'utf8')
+    const guardSha256 = migrationChecksum(source.split('$failed_tenant_guard$')[1])
+    const row = one(await client.query(`SELECT to_regclass('public.deployment_failed_tenant_retirements') IS NOT NULL AS present,
+      (SELECT count(*)::int FROM pg_catalog.pg_trigger WHERE tgenabled IN ('O','A')
+        AND tgfoid = to_regprocedure('public.guard_failed_tenant_retirement()') AND (tgname, tgrelid) IN (
+          ('failed_tenant_instance_fence', 'public.app_instances'::regclass),
+          ('failed_tenant_release_fence', 'deployment_release.instance_state'::regclass),
+          ('failed_tenant_deployment_fence', 'public.app_instance_deployments'::regclass),
+          ('failed_tenant_job_fence', 'public.deployment_jobs'::regclass),
+          ('failed_tenant_resource_fence', 'public.deployment_tenant_resources'::regclass),
+          ('failed_tenant_epoch_fence', 'public.deployment_tenant_external_operations'::regclass))) AS fences,
+      (SELECT p.prosecdef AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND NOT EXISTS (
+        SELECT FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a WHERE a.grantee=0)
+        AND encode(sha256(convert_to(replace(replace(p.prosrc, chr(13) || chr(10), chr(10)), chr(13), chr(10)), 'UTF8')), 'hex')=$3
+        FROM pg_catalog.pg_proc p WHERE p.oid=to_regprocedure('public.guard_failed_tenant_retirement()')) AS "exactGuard",
+      NOT has_table_privilege($1, to_regclass('public.deployment_failed_tenant_retirements'), 'INSERT,UPDATE,DELETE,TRUNCATE')
+        AND NOT has_any_column_privilege($1, to_regclass('public.deployment_failed_tenant_retirements'), 'INSERT,UPDATE')
+        AND NOT has_table_privilege($2, to_regclass('public.deployment_failed_tenant_retirements'), 'INSERT,UPDATE,DELETE,TRUNCATE')
+        AND NOT has_any_column_privilege($2, to_regclass('public.deployment_failed_tenant_retirements'), 'INSERT,UPDATE') AS "noRuntimeWrite"`,
+    [logins.web.role, logins.writer.role, guardSha256]), 'CONTROL_FAILED_TENANT_RETIREMENT_CATALOG')
+    requireState(row.present === true && row.fences === 6 && row.exactGuard === true && row.noRuntimeWrite === true,
+      'CONTROL_FAILED_TENANT_RETIREMENT_CATALOG')
+  }
+  if (later.length) {
+    const { present, readable, writable, writerCallable, readerCallable, writerDirectWrite } = one(await client.query(`SELECT
+      pg_catalog.to_regclass('public.deployment_first_open_resource_bindings') IS NOT NULL AS present,
+      pg_catalog.has_table_privilege($1, pg_catalog.to_regclass('public.deployment_first_open_resource_bindings'), 'SELECT') AS readable,
+      pg_catalog.has_table_privilege($1, pg_catalog.to_regclass('public.deployment_first_open_resource_bindings'),
+        'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') AS writable,
+      pg_catalog.has_function_privilege($2,
+        pg_catalog.to_regprocedure('public.persist_first_open_resource_binding(jsonb,jsonb,text)'), 'EXECUTE') AS "writerCallable",
+      pg_catalog.has_function_privilege($1,
+        pg_catalog.to_regprocedure('public.persist_first_open_resource_binding(jsonb,jsonb,text)'), 'EXECUTE') AS "readerCallable",
+      (pg_catalog.has_table_privilege($2, pg_catalog.to_regclass('public.deployment_first_open_resource_bindings'),
+        'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') OR
+        pg_catalog.has_any_column_privilege($2, pg_catalog.to_regclass('public.deployment_first_open_resource_bindings'),
+        'INSERT,UPDATE')) AS "writerDirectWrite"`,
+    [logins.reader.role, logins.writer.role]), 'CONTROL_FIRST_OPEN_RESOURCE_BINDINGS')
+    requireState(present && readable && writable === false && writerCallable === true && readerCallable === false &&
+      writerDirectWrite === false, 'CONTROL_FIRST_OPEN_RESOURCE_BINDINGS')
+  }
   const migratorRoleOid = oidOf(roles, migrator, false)
-  requireState(roles.length === expected.length && migratorRoleOid && oidOf(roles, logins.web.role, true) &&
-    oidOf(roles, logins.stripe.role, true), 'CONTROL_RUNTIME_ROLES_UNCONFIRMED')
-  return { mode: 'verify', databaseOid: oid, migratorRoleOid, roleOids: Object.fromEntries(roles.map(role => [role.name, role.oid])) }
+  requireState(roles.length === expected.length && migratorRoleOid &&
+    Object.values(logins).every(pin => oidOf(roles, pin.role, true)), 'CONTROL_RUNTIME_ROLES_UNCONFIRMED')
+  return { mode: 'verify', databaseOid: oid, migratorRoleOid, roleOids: Object.fromEntries(roles.map(role => [role.name, role.oid])),
+    ...(lifecycleExpected && { lifecycle, appliedLifecycle }) }
 }
 
 // Use a SCRAM verifier so ALTER ROLE never sends plaintext passwords as SQL text.
@@ -152,7 +272,7 @@ async function registerTargetEnvironment(client, expected, stamp) {
     requireState((await client.query(`UPDATE public.deployment_environments
       SET policy = jsonb_set(policy::jsonb, '{platformDomain}', to_jsonb($2::text))::text, updated_at = $3 WHERE id = $1`,
     [historicalEnvironmentId, platformDomain, stamp])).rowCount === 1, 'CONTROL_TARGET_ENVIRONMENT_WRITE')
-    return
+    return historicalEnvironmentId
   }
   requireState((await client.query(`UPDATE public.deployment_environments SET status = 'inactive', updated_at = $2 WHERE id = $1`,
     [historicalEnvironmentId, stamp])).rowCount === 1, 'CONTROL_BASELINE_ENVIRONMENT_WRITE')
@@ -163,9 +283,10 @@ async function registerTargetEnvironment(client, expected, stamp) {
     FROM public.deployment_environments WHERE id = $9`,
   [id, key, account, region, cellKey, tenantDomain, platformDomain, stamp, historicalEnvironmentId])).rowCount === 1,
   'CONTROL_TARGET_ENVIRONMENT_WRITE')
+  return id
 }
 
-async function verifyTargetEnvironment(client, expected) {
+async function verifyTargetEnvironment(client, expected, target, foundation) {
   const { rows } = await client.query(readEnvironmentSql, [[historicalEnvironmentId, expected.id]])
   const legacy = rows.find(row => row.id === historicalEnvironmentId)
   const active = one({ rows: rows.filter(row => row.status === 'active') }, 'CONTROL_TARGET_ENVIRONMENT_COUNT')
@@ -174,7 +295,17 @@ async function verifyTargetEnvironment(client, expected) {
   requireState(applyEnabled === 0 && hash(actual) === hash({ ...expected, ...(inLegacyLane && { id: historicalEnvironmentId }) }) &&
     (inLegacyLane ? kind === 'aws_sandbox' : kind === 'aws_production' && legacy?.status === 'inactive' && legacy.applyEnabled === 0),
   'CONTROL_TARGET_ENVIRONMENT_READBACK')
-  return { ...active, historicalSandboxStatus: legacy.status }
+  let firstOpenEnvironment
+  if (target?.firstOpen) {
+    firstOpenEnvironment = bindPermanentFirstOpenEnvironment(target, foundation, active.id)
+    const actual = one(await client.query(readFirstOpenEnvironmentSql, [active.id]), 'CONTROL_FIRST_OPEN_READBACK')
+    requireState(hash(actual.binding) === hash(firstOpenEnvironment), 'CONTROL_FIRST_OPEN_READBACK')
+    const cell = one(await client.query(readFirstOpenCellBindingSql, [active.id]), 'CONTROL_FIRST_OPEN_CELL_READBACK')
+    requireState(hash(cell) === hash({ workerRoleArn: firstOpenEnvironment.provisionerRoleArn,
+      cloudFormationRoleArn: firstOpenEnvironment.cloudFormationRoleArn, status: 'active',
+      parameters: permanentFirstOpenTenantParameters(target, foundation, firstOpenEnvironment) }), 'CONTROL_FIRST_OPEN_CELL_READBACK')
+  }
+  return { ...active, historicalSandboxStatus: legacy.status, ...(firstOpenEnvironment && { firstOpenEnvironment }) }
 }
 
 async function verifyBusinessSchemas(client, tables) {
@@ -226,8 +357,9 @@ async function readAcceptanceSession(client, target, record, tokenHash) {
 
 async function createControlAdapter({ config, scope, request, transport }) {
   const target = readPermanentTarget(config.target)
-  const { control } = targetReleaseInputs(config.target, target)
-  requireState(control && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'PLATFORM_CONTROL_TARGET_REQUIRED')
+  const { control: controlInput } = targetReleaseInputs(config.target, target)
+  requireState(controlInput && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'PLATFORM_CONTROL_TARGET_REQUIRED')
+  const control = { ...controlInput }
   const cloud = createPermanentCloud({ scope, target, inputs: { network: target.network, databases: target.rds, roles: target.roles }, request })
   const base = normalizeMigrationSql(await readFile(new URL('../../db/postgres-schema.sql', import.meta.url), 'utf8')).trim()
   requireState(base.startsWith('BEGIN;') && base.endsWith('COMMIT;'), 'CONTROL_BASELINE_TRANSACTION')
@@ -236,6 +368,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
   requireState(tables.length > 0 && new Set(tables).size === tables.length, 'CONTROL_BASELINE_TABLES')
   const record = fixture(target.owner)
   const registration = targetEnvironment(target)
+  const purchaseMode = platformStripeMode(target)
   const now = transport?.now ?? Date.now
   const portable = { region: scope.region, instanceId: target.rds.identifier, caSha256: target.rds.ca.sha256 }
   let ca
@@ -252,19 +385,47 @@ async function createControlAdapter({ config, scope, request, transport }) {
     return client
   }
   const connectAdmin = () => connect(process.env.TECHLONG_PLATFORM_CONTROL_ADMIN_RDS_URL, admin)
-  const bindings = { host: control.host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' }
-  const { plan: catalog } = await planFirstOpenRds0014(bindings, portable)
-  const ledger = [...catalog.priorLedger, catalog.migration]
+  const migrationNames = [...firstOpenResourceMigrations, ...(target.firstOpen?.enabled === true ? firstOpenLifecycleMigrations : [])]
+  const resourceMigrations = target.firstOpen ? await Promise.all(migrationNames.map(async filename => ({
+    filename, sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8'),
+  }))) : []
+  const later = resourceMigrations.map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))
+  let migrationPlan
+  async function assertNoUnresolvedLegacyExecution(client) {
+    const row = one(await client.query(`SELECT NOT EXISTS (
+      SELECT 1 FROM public.first_open_executions e JOIN public.deployment_jobs j ON j.id = e.job_id
+      WHERE j.status IN ('pending', 'running') OR e.dispatch_outcome = 'unknown'
+    ) AS ready`), 'CONTROL_FIRST_OPEN_LEGACY_EXECUTIONS')
+    requireState(row.ready === true, 'CONTROL_FIRST_OPEN_UNRESOLVED_LEGACY_EXECUTION')
+  }
+  async function inspectCatalog(client, readOnly, environment, databaseOid) {
+    const catalog = await readCatalog(client, readOnly, control.logins, databaseOid, later)
+    if (catalog.mode === 'verify' && catalog.lifecycle === 'pending') await assertNoUnresolvedLegacyExecution(client)
+    if (!purchaseMode) return catalog
+    const binding = catalog.mode === 'verify' ? (await verifyTargetEnvironment(client, registration, target, environment)).firstOpenEnvironment :
+      bindPermanentFirstOpenEnvironment(target, environment, scope.environment === 'aws-sandbox-ca-central-1' ? historicalEnvironmentId : registration.id)
+    const purchase = await readPermanentPurchaseCatalog(client, target, binding)
+    requireState(catalog.mode !== 'initialize' || purchase.state === 'absent', 'CONTROL_PURCHASE_UNEXPECTED_ON_EMPTY')
+    return { ...catalog, purchase: { ...purchase, sha256: permanentPurchaseDigest(target, binding) } }
+  }
   async function inspectFoundation() {
     const { environment, release } = await cloud.inspect()
-    requireState(environment?.ready && environment.rds.host === control.host, 'CONTROL_FOUNDATION_REQUIRED')
-    await verifyControlSecretPins({ request, scope, control, target })
-    return { environment: { stackId: environment.stackId, cellStackId: environment.cellStackId, rds: environment.rds }, release }
+    requireState(environment?.ready && (control.host === undefined || environment.rds.host === control.host), 'CONTROL_FOUNDATION_REQUIRED')
+    control.host = environment.rds.host
+    await verifyControlSecretPins({ request, scope, control, target, enableOpening: Boolean(target.firstOpen) })
+    const firstOpenInputs = await verifyPermanentFirstOpenInputs(request, target)
+    const projection = { stackId: environment.stackId, cellStackId: environment.cellStackId, rds: environment.rds }
+    if (firstOpenInputs) Object.assign(projection, { ready: environment.ready, ingress: environment.ingress, media: environment.media,
+      bindings: { Cluster: environment.bindings.Cluster }, publicSubnets: environment.publicSubnets, firstOpenInputs })
+    return { environment: projection, release }
   }
 
   async function inspect() {
     const { environment, release } = await inspectFoundation()
-    const catalog = await inTransaction(connectAdmin, true, client => readCatalog(client, true, control.logins))
+    const bindings = { host: environment.rds.host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' }
+    migrationPlan ??= (await planFirstOpenRds0014(bindings, portable)).plan
+    const ledger = [...migrationPlan.priorLedger, migrationPlan.migration, ...later]
+    const catalog = await inTransaction(connectAdmin, true, client => inspectCatalog(client, true, environment))
     requireState(catalog.mode !== 'initialize' || !release, 'CONTROL_INITIALIZATION_WITH_LIVE_WEB')
     return { environment, catalog, record, registration,
       baselineSha256: sha256(baseline), ledger, pinsSha256: hash(control.logins) }
@@ -273,7 +434,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
   async function inspectRenewal(tokenHash = null) {
     const { environment } = await inspectFoundation()
     const { catalog, session, tokenMatches } = await inTransaction(connectAdmin, true, async client => ({
-      catalog: await readCatalog(client, true, control.logins), ...await readAcceptanceSession(client, target, record, tokenHash),
+      catalog: await readCatalog(client, true, control.logins, undefined, later), ...await readAcceptanceSession(client, target, record, tokenHash),
     }))
     requireState(catalog.mode === 'verify', 'CONTROL_ACCEPTANCE_DATABASE_NOT_READY')
     return { binding: { action: renewalAction, environment, registration, databaseOid: catalog.databaseOid, record }, session, tokenMatches }
@@ -346,8 +507,6 @@ async function createControlAdapter({ config, scope, request, transport }) {
     })))
   }
   return { identity: () => readAwsIdentity(request), inspect, planRenewal, confirmRenewal, renew, async finish(approved, writeOnce) {
-    const credentials = await urls()
-    requireState(credentials.web.login.password !== credentials.stripe.login.password, 'CONTROL_LOGIN_PASSWORD_COLLISION')
     const { databaseOid } = approved.catalog
     let initiated = false
     let initializes = false
@@ -357,12 +516,15 @@ async function createControlAdapter({ config, scope, request, transport }) {
       requireState(hash(actual.environment) === hash(approved.environment) && actual.catalog.databaseOid === databaseOid &&
         actual.baselineSha256 === approved.baselineSha256 && actual.pinsSha256 === approved.pinsSha256 && hash(actual.ledger) === hash(approved.ledger),
       'APPROVED_CONTROL_TARGET_CHANGED')
+      const credentials = await urls()
+      requireState(new Set(Object.values(credentials).map(({ login }) => login.password)).size === Object.keys(credentials).length,
+        'CONTROL_LOGIN_PASSWORD_COLLISION')
       if (actual.catalog.mode === 'initialize') {
         requireState(approved.catalog.mode === 'initialize', 'APPROVED_CONTROL_CATALOG_CHANGED')
         const token = transport?.acceptanceToken ?? process.env.TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN
         requireState(/^[a-f0-9]{64}$/.test(token ?? ''), 'CONTROL_ACCEPTANCE_TOKEN_REQUIRED')
-        const roleBindings = [control.logins.web, control.logins.stripe]
-        const roleSql = ['web', 'stripe'].map(name => {
+        const roleBindings = Object.values(control.logins)
+        const roleSql = Object.keys(credentials).map(name => {
           const { login } = credentials[name]
           return `ALTER ROLE ${quote(login.user)} LOGIN PASSWORD '${scram(login.password)}'`
         })
@@ -370,7 +532,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
           initiated = true
           await inTransaction(connectAdmin, false, async client => {
             requireState(one(await client.query(controlLockSql), 'CONTROL_SETUP_LOCK').locked, 'CONTROL_SETUP_LOCK')
-            requireState((await readCatalog(client, false, control.logins, databaseOid)).mode === 'initialize', 'CONTROL_EMPTY_CATALOG_REQUIRED')
+            requireState((await readCatalog(client, false, control.logins, databaseOid, later)).mode === 'initialize', 'CONTROL_EMPTY_CATALOG_REQUIRED')
             // An implicit pg_catalog remains first for lookup while unqualified CREATE uses public.
             await client.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC')
             await client.query('SET LOCAL search_path = public, pg_temp')
@@ -381,30 +543,87 @@ async function createControlAdapter({ config, scope, request, transport }) {
             await client.query(catalogPathSql)
             await verifyBusinessSchemas(client, tables)
             const stamp = now()
-            await registerTargetEnvironment(client, registration, stamp)
-            await verifyTargetEnvironment(client, registration)
+            const environmentId = await registerTargetEnvironment(client, registration, stamp)
+            let binding
+            if (target.firstOpen) {
+              binding = bindPermanentFirstOpenEnvironment(target, approved.environment, environmentId)
+              requireState((await client.query(`UPDATE public.deployment_environments
+                SET policy = jsonb_set(policy::jsonb, '{firstOpenEnvironment}', $2::jsonb)::text
+                WHERE id = $1 AND status = 'active'`, [environmentId, JSON.stringify(binding)])).rowCount === 1,
+              'CONTROL_FIRST_OPEN_REGISTRATION')
+              requireState((await client.query(`INSERT INTO public.deployment_environment_bindings
+                (environment_id,worker_role_arn,cloudformation_role_arn,tenant_stack_parameters,status,created_at,updated_at)
+                VALUES ($1,$2,$3,$4,'active',$5,$5)`, [environmentId, binding.provisionerRoleArn, binding.cloudFormationRoleArn,
+                JSON.stringify(permanentFirstOpenTenantParameters(target, approved.environment, binding)), stamp])).rowCount === 1,
+              'CONTROL_FIRST_OPEN_CELL_REGISTRATION')
+            }
+            await verifyTargetEnvironment(client, registration, target, approved.environment)
             await client.query('CREATE TABLE public.schema_migrations(filename text PRIMARY KEY, checksum text NOT NULL, applied_at bigint NOT NULL)')
             await client.query('INSERT INTO public.schema_migrations SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[])',
-              [ledger.map(row => row.filename), ledger.map(row => row.checksum), ledger.map(() => stamp)])
+              [actual.ledger.map(row => row.filename), actual.ledger.map(row => row.checksum), actual.ledger.map(() => stamp)])
             await client.query(INSTALL_SQL)
             await client.query(`CREATE ROLE ${quote(migrator)} NOLOGIN NOINHERIT; CREATE ROLE ${quote(control.logins.stripe.role)} NOLOGIN NOINHERIT;
               REVOKE CONNECT ON DATABASE techlong_control FROM PUBLIC;
               GRANT CONNECT ON DATABASE techlong_control TO ${roleBindings.map(pin => quote(pin.role)).join(', ')};
               GRANT SELECT ON public.subscription_purchase_orders TO ${quote(control.logins.web.role)}`)
+            for (const name of ['writer', 'reader']) {
+              if (target.firstOpen) await client.query(`CREATE ROLE ${quote(control.logins[name].role)} NOLOGIN NOINHERIT`)
+            }
             for (const sql of roleSql) await client.query(sql)
+            if (resourceMigrations.length) {
+              for (const { sql } of resourceMigrations.slice(0, 2)) await client.query(sql)
+              await client.query(firstOpenRdsControlGrantPlan({ portable: true }).sql
+                .replace(/^BEGIN;\nSET LOCAL search_path = pg_catalog;\n/, '').replace(/COMMIT;\n$/, ''))
+              for (const { sql } of resourceMigrations.slice(2)) await client.query(sql)
+            }
+            if (purchaseMode) {
+              requireState(permanentPurchaseDigest(target, binding) === approved.catalog.purchase?.sha256, 'CONTROL_PURCHASE_APPROVAL_CHANGED')
+              for (const sql of portableFirstPurchaseInstallStatements(binding, purchaseMode)) await client.query(sql)
+            }
             await seedAcceptance(client, target, record, token, stamp)
-            await verifyFirstOpenRds0014Catalog(client)
+            const installed = await inspectCatalog(client, false, approved.environment, databaseOid)
+            requireState(!purchaseMode || installed.purchase?.state === 'verified', 'CONTROL_PURCHASE_CATALOG_READBACK')
           })
         })
         initializes = true
       } else if (approved.catalog.mode === 'verify') {
-        requireState(hash(actual.catalog) === hash(approved.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
+        requireState(controlCatalogMatches(approved.catalog, actual.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
+        if (['absent', 'upgrade'].includes(actual.catalog.purchase?.state) || ['pending', 'upgrade'].includes(actual.catalog.lifecycle)) {
+          await writeOnce('install-control-opening', approved, async () => {
+            initiated = true
+            await inTransaction(connectAdmin, false, async client => {
+              requireState(one(await client.query(controlLockSql), 'CONTROL_SETUP_LOCK').locked, 'CONTROL_SETUP_LOCK')
+              const catalog = await inspectCatalog(client, false, approved.environment, databaseOid)
+              requireState(hash(catalog) === hash(actual.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
+              const { firstOpenEnvironment } = await verifyTargetEnvironment(client, registration, target, approved.environment)
+              if (catalog.purchase?.state === 'absent') {
+                for (const sql of portableFirstPurchaseInstallStatements(firstOpenEnvironment, purchaseMode)) await client.query(sql)
+              } else if (catalog.purchase?.state === 'upgrade') {
+                for (const sql of portableFirstPurchaseUpgradeStatements(firstOpenEnvironment, purchaseMode)) await client.query(sql)
+              }
+              if (['pending', 'upgrade'].includes(catalog.lifecycle)) {
+                if (catalog.lifecycle === 'pending') await assertNoUnresolvedLegacyExecution(client)
+                for (const { filename, sql } of resourceMigrations.slice(2 + catalog.appliedLifecycle)) {
+                  await client.query(sql)
+                  await client.query('INSERT INTO public.schema_migrations(filename, checksum, applied_at) VALUES ($1,$2,$3)',
+                    [filename, migrationChecksum(sql), now()])
+                }
+              }
+              const installed = await inspectCatalog(client, false, approved.environment, databaseOid)
+              requireState(!purchaseMode || installed.purchase?.state === 'verified', 'CONTROL_PURCHASE_CATALOG_READBACK')
+            })
+          })
+        }
       }
       const { independent, deploymentEnvironment, businessTables } = await inTransaction(connectAdmin, true, async client => ({
-        independent: await readCatalog(client, true, control.logins, databaseOid),
-        deploymentEnvironment: await verifyTargetEnvironment(client, registration), businessTables: await verifyBusinessSchemas(client, tables),
+        independent: await inspectCatalog(client, true, approved.environment, databaseOid),
+        deploymentEnvironment: await verifyTargetEnvironment(client, registration, target, approved.environment),
+        businessTables: await verifyBusinessSchemas(client, tables),
       }))
       requireState(independent.mode === 'verify', 'CONTROL_LEDGER_READBACK')
+      requireState(target.firstOpen?.enabled !== true || independent.lifecycle === 'verified', 'CONTROL_FIRST_OPEN_LIFECYCLE_READBACK')
+      requireState(!purchaseMode || independent.purchase?.state === 'verified' &&
+        independent.purchase.sha256 === approved.catalog.purchase?.sha256, 'CONTROL_PURCHASE_CATALOG_READBACK')
       const connections = await Promise.all(Object.entries(credentials).map(([name, { url, login }]) =>
         inTransaction(() => connect(url, login.user), true, async client => {
           const identity = await checkedIdentity(client, login.user, true, databaseOid)
@@ -419,14 +638,29 @@ async function createControlAdapter({ config, scope, request, transport }) {
       const { publiclyAccessible: omitted, ...instance } = approved.environment.rds
       const controlReceipt = { schema: CONTROL_RECEIPT_SCHEMA, scope: controlReceiptScope(scope), stackId: approved.environment.stackId,
         instance, database, logins: control.logins, record, migrationBinding, deploymentEnvironment, businessTables,
-        migration: { outcome: initializes ? 'applied' : 'already_applied', planSha256, migration: [catalog.migration.filename, catalog.migration.checksum] },
+        migration: { outcome: initializes ? 'applied' : 'already_applied', planSha256,
+          migration: [migrationPlan.migration.filename, migrationPlan.migration.checksum] },
         evidence: { databaseSwitchSha256: hash({ physical: approved.environment, connections, deploymentEnvironment, businessTables }),
-          migration0014ReadbackSha256: hash({ ...independent, ledger }), secretBindingsSha256: hash(control.logins) } }
+          ...(deploymentEnvironment.firstOpenEnvironment && { firstOpenEnvironmentSha256: hash(deploymentEnvironment.firstOpenEnvironment) }),
+          ...(independent.purchase && { portablePurchaseSha256: independent.purchase.sha256 }),
+          ...(independent.lifecycle === 'verified' && { firstOpenLifecycleSha256:
+            hash({ version: 'lifecycle/v2', environment: deploymentEnvironment.firstOpenEnvironment }) }),
+          migration0014ReadbackSha256: hash({ ...independent, ledger: actual.ledger }), secretBindingsSha256: hash(control.logins) } }
       return result(true, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', { controlReceipt })
     } catch (error) {
       return result(false, 'CONTROL_SETUP_INCOMPLETE', { code: errorCode(error) })
     }
   } }
+}
+
+function controlCatalogMatches(expected, actual) {
+  const { purchase: expectedPurchase, lifecycle: expectedLifecycle, appliedLifecycle: expectedCount, ...expectedCatalog } = expected
+  const { purchase: actualPurchase, lifecycle: actualLifecycle, appliedLifecycle: actualCount, ...actualCatalog } = actual
+  const samePurchase = hash(expectedPurchase ?? null) === hash(actualPurchase ?? null) ||
+    ['absent', 'upgrade'].includes(expectedPurchase?.state) && actualPurchase?.state === 'verified' && expectedPurchase.sha256 === actualPurchase.sha256
+  return samePurchase && (expectedLifecycle === actualLifecycle && expectedCount === actualCount ||
+    ['pending', 'upgrade'].includes(expectedLifecycle) && actualLifecycle === 'verified') &&
+    (expected.mode === 'initialize' || hash(expectedCatalog) === hash(actualCatalog))
 }
 
 export function preparePlatformControlMain(argv = process.argv.slice(2)) {
@@ -443,7 +677,7 @@ export function preparePlatformControlMain(argv = process.argv.slice(2)) {
       const { catalog: expected, ...planned } = approved
       const { catalog, ...facts } = actual
       requireState(hash(facts) === hash(planned) && catalog.databaseOid === expected.databaseOid &&
-        (expected.mode === 'initialize' || hash(expected) === hash(catalog)), 'APPROVED_CONTROL_TARGET_CHANGED')
+        controlCatalogMatches(expected, catalog), 'APPROVED_CONTROL_TARGET_CHANGED')
     },
     apply: ({ adapter }, details, effects) => adapter.finish(details, effects.writeOnce) })
 }

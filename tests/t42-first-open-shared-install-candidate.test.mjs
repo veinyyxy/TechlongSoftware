@@ -367,6 +367,31 @@ test("production tenant workload renderer pins public ALB rules, exact group, fi
   assert.equal(deny.Priority < business.Priority, true);
   assert.deepEqual(business.Actions, controlRule.Actions);
   assert.deepEqual(controlRule.Conditions[1].PathPatternConfig.Values, ["/api/saas", "/api/saas/*"]);
+  const { controlListenerArn: historicalListener, ...commonIngress } = ingress;
+  const directIngress = { ...commonIngress, topology: "shared-private-management-v1", controlPort: 9443,
+    webSecurityGroupId: "sg-abc12345" };
+  assert.equal(historicalListener, tenantStackParameters.ControlListenerArn);
+  const directParameters = { ...tenantStackParameters };
+  delete directParameters.ControlListenerArn;
+  const direct = await renderFirstOnboardingExpectation(stackInput,
+    { ...context, binding: { ...context.binding, tenantStackParameters: directParameters } }, fixtureImage,
+    undefined, undefined, { ...pins, ingress: directIngress }, execution);
+  assert.equal(direct.template.Resources.TenantControlListenerRule, undefined);
+  assert.equal(direct.template.Parameters.ControlListenerArn, undefined);
+  assert.equal(direct.template.Rules?.DistinctBusinessAndControlListeners, undefined);
+  const directContainer = direct.template.Resources.TenantTaskDefinition.Properties.ContainerDefinitions[0];
+  assert.deepEqual(directContainer.PortMappings.map(item => item.ContainerPort), [3000, 9443]);
+  assert.deepEqual(directContainer.Environment.filter(item => item.Name.startsWith("TECHLONG_SAAS_CONTROL_TLS_")), [
+    { Name: "TECHLONG_SAAS_CONTROL_TLS_PORT", Value: "9443" }, { Name: "TECHLONG_SAAS_CONTROL_TLS_NAME", Value: ref("TenantHostname") },
+  ]);
+  assert.equal(directContainer.Environment.some(item => item.Name.includes("MTLS")), false);
+  assert.deepEqual(directContainer.Secrets.find(item => item.Name === "HMAC_SECRET_KEY").ValueFrom,
+    { "Fn::Sub": "${TenantRuntimeSecretArn}:hmac_secret_key::" + application.versionId });
+  assert.deepEqual(directContainer.Secrets.filter(item => item.Name.startsWith("TECHLONG_SAAS_CONTROL_TLS_")), [
+    { Name: "TECHLONG_SAAS_CONTROL_TLS_CERTIFICATE", ValueFrom: { "Fn::Sub": "${TenantRuntimeSecretArn}:management_tls_certificate::" + application.versionId } },
+    { Name: "TECHLONG_SAAS_CONTROL_TLS_PRIVATE_KEY", ValueFrom: { "Fn::Sub": "${TenantRuntimeSecretArn}:management_tls_private_key::" + application.versionId } },
+  ]);
+  assert.deepEqual(direct.template.Resources.TenantBusinessControlDenyRule, r.TenantBusinessControlDenyRule);
   const { FIRST_OPEN_SHARED_TENANT_BUCKET, sharedTenantObjectPrefix } = await import("../lib/deployments/execution/first-open-shared-media.mjs");
   const { SHARED_TENANT_MEDIA_POLICY_NAME, sharedTenantMediaTaskPolicy, sharedTenantMediaTaskRoleArn, sharedTenantMediaTaskTrustPolicy,
     verifySharedTenantMediaRoleObservation } = await import("../lib/deployments/execution/first-open-shared-media-access.ts");

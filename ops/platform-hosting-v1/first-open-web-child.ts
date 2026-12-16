@@ -3,6 +3,10 @@ import { resolve } from "node:path";
 import { createFirstOpenChildDispatchStore } from "../../lib/deployments/execution/ecs-first-open-dispatch-store.ts";
 import { isFirstOpenDispatchLookupId } from "../../lib/deployments/first-open-admin-store.ts";
 import { attestFirstOpenWebChildHost, readFirstOpenWebChildBinding } from "./first-open-task-identity.ts";
+import { readFirstOpenEnvironment } from "./first-open-environment.ts";
+import type { FirstOnboardingReview } from "../../lib/deployments/first-onboarding.ts";
+import { FIRST_OPEN_INSTALLATION_ENV, FIRST_OPEN_INSTALLATION_SHA_ENV, assertInstalledFirstOpenReview,
+  readFirstOpenInstallation, readInstalledFirstOpenDispatchSelection } from "./first-open-installation.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 type Store = ReturnType<typeof createFirstOpenChildDispatchStore>;
@@ -12,8 +16,10 @@ const childEnvironmentKeys = [
   "AWS_EXECUTION_ENV", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "ECS_CONTAINER_METADATA_URI_V4", "TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED",
   "TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_JSON", "TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING_SHA256",
-  "TECHLONG_FIRST_OPEN_WEB_CHILD_RESOURCES_JSON", "TECHLONG_FIRST_OPEN_WEB_CHILD_RESOURCES_SHA256",
+  "TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON", "TECHLONG_FIRST_OPEN_ENVIRONMENT_SHA256",
+  FIRST_OPEN_INSTALLATION_ENV, FIRST_OPEN_INSTALLATION_SHA_ENV,
   "TECHLONG_SAAS_CONTROL_DATABASE_MODE", "TECHLONG_SAAS_CONTROL_RDS_HOST", "TECHLONG_SAAS_CONTROL_RDS_DATABASE",
+  "TECHLONG_PLATFORM_RDS_CA_PEM", "TECHLONG_PLATFORM_RDS_CA_SHA256",
   "TECHLONG_FIRST_OPEN_CONTROL_READ_RDS_URL",
 ] as const;
 
@@ -82,19 +88,34 @@ export async function launchFirstOpenWebChild(executionId: string, host: Host, s
 export function createFirstOpenWebChildBinding(environment: Env) {
   return () => {
     if (environment.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED !== "true") return undefined;
+    const scope = readFirstOpenEnvironment(environment);
+    const installation = readFirstOpenInstallation(environment, scope);
     const binding = readFirstOpenWebChildBinding(environment);
     const writer = environment.TECHLONG_FIRST_OPEN_CONTROL_WRITE_RDS_URL;
     if (!writer || !environment.TECHLONG_FIRST_OPEN_CONTROL_READ_RDS_URL || writer === environment.TECHLONG_SAAS_CONTROL_RDS_URL) {
       throw Error("FIRST_OPEN_WEB_CHILD_DATABASE_BINDING");
     }
     return async (executionId: string, db: ApplicationDatabase) => {
+      const selection = await readInstalledFirstOpenDispatchSelection(installation, scope, executionId, db, Date.now());
+      if (!selection) return;
       const host = await attestFirstOpenWebChildHost({ env: environment, binding, signal: AbortSignal.timeout(5_000) });
       const env: NodeJS.ProcessEnv = { NODE_ENV: "production", PATH: "/usr/local/bin:/usr/bin:/bin", TECHLONG_SAAS_CONTROL_RDS_URL: writer };
       for (const key of childEnvironmentKeys) if (environment[key] !== undefined) env[key] = environment[key];
-      await launchFirstOpenWebChild(executionId, host, createFirstOpenChildDispatchStore(db), id =>
+      const store = createFirstOpenChildDispatchStore(db, scope, { lifecycle: true });
+      const guardedStore = { ...store, begin: (id: string, currentHost: Host) => store.begin(id, currentHost, selection) };
+      await launchFirstOpenWebChild(executionId, host, guardedStore, id =>
         spawn(process.execPath, [resolve("ops/platform-hosting-v1/first-open-child.mjs"), id], {
           env, stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, shell: false,
         }));
     };
+  };
+}
+
+export function createFirstOpenWebReviewBinding(environment: Env) {
+  return () => {
+    if (environment.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED !== "true") return undefined;
+    const scope = readFirstOpenEnvironment(environment);
+    const installation = readFirstOpenInstallation(environment, scope);
+    return (review: FirstOnboardingReview) => assertInstalledFirstOpenReview(installation, scope, review, Date.now());
   };
 }

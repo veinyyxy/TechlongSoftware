@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { get } from "node:http";
 import { ECS_FIRST_OPEN_WEB_CHILD_FAMILY, ECS_FIRST_OPEN_WEB_CHILD_ROLE } from "../../lib/deployments/execution/gates.ts";
+import { FIRST_OPEN_ENVIRONMENT_ENV, FIRST_OPEN_ENVIRONMENT_SHA_ENV, readFirstOpenEnvironment,
+  type FirstOpenEnvironmentScope } from "./first-open-environment.ts";
 
 export const FIRST_OPEN_TASK_ACCOUNT = "402010193138";
 export const FIRST_OPEN_TASK_REGION = "ca-central-1";
@@ -36,20 +38,21 @@ export interface FirstOpenTaskBinding {
   readDbRole: string;
 }
 
-export type FirstOpenWebChildBinding = Omit<FirstOpenTaskBinding, "version" | "family" | "containerName" | "taskRoleArn"> & {
+export type FirstOpenWebChildBinding = Omit<FirstOpenTaskBinding, "version" | "clusterArn" | "family" | "containerName" | "taskRoleArn"> & {
   version: "techlong/web-child-host/v1";
-  family: typeof FIRST_OPEN_WEB_CHILD_FAMILY;
+  clusterArn: string;
+  family: string;
   containerName: typeof FIRST_OPEN_WEB_CHILD_CONTAINER;
-  taskRoleArn: typeof FIRST_OPEN_WEB_CHILD_ROLE;
+  taskRoleArn: string;
 };
 
-export function isFirstOpenRuntimeRole(roleArn: string) {
-  return roleArn === FIRST_OPEN_TASK_ROLE || roleArn === FIRST_OPEN_WEB_CHILD_ROLE;
+export function isFirstOpenRuntimeRole(roleArn: string, environment?: FirstOpenEnvironmentScope) {
+  return environment ? roleArn === environment.webRoleArn : roleArn === FIRST_OPEN_TASK_ROLE || roleArn === FIRST_OPEN_WEB_CHILD_ROLE;
 }
 
-export function isFirstOpenRuntimeSession(arn: string | undefined, roleArn: string, maxLength = 64) {
-  if (!isFirstOpenRuntimeRole(roleArn) || !arn) return false;
-  const prefix = `arn:aws:sts::${FIRST_OPEN_TASK_ACCOUNT}:assumed-role/${roleArn.slice(roleArn.lastIndexOf("/") + 1)}/`;
+export function isFirstOpenRuntimeSession(arn: string | undefined, roleArn: string, maxLength = 64, environment?: FirstOpenEnvironmentScope) {
+  if (!isFirstOpenRuntimeRole(roleArn, environment) || !arn) return false;
+  const prefix = `arn:aws:sts::${environment?.account ?? FIRST_OPEN_TASK_ACCOUNT}:assumed-role/${roleArn.slice(roleArn.lastIndexOf("/") + 1)}/`;
   const suffix = arn.slice(prefix.length);
   return arn.startsWith(prefix) && suffix.length >= 2 && suffix.length <= maxLength && /^[A-Za-z0-9+=,.@_-]+$/.test(suffix);
 }
@@ -58,9 +61,9 @@ const bindingFields = [
   "version", "clusterArn", "family", "containerName", "taskRoleArn", "image", "controlHost", "controlDatabase", "writeDbRole", "readDbRole",
 ] as const;
 
-function imageDigest(image: unknown): string | null {
-  if (typeof image !== "string" || !image.startsWith(platformRepository + "@")) return null;
-  const value = image.slice(platformRepository.length + 1);
+function imageDigest(image: unknown, repository = platformRepository): string | null {
+  if (typeof image !== "string" || !image.startsWith(repository + "@")) return null;
+  const value = image.slice(repository.length + 1);
   return /^sha256:[0-9a-f]{64}$/.test(value) ? value : null;
 }
 
@@ -76,14 +79,20 @@ export function readFirstOpenTaskBinding(env: Env): Readonly<FirstOpenTaskBindin
 }
 
 export function readFirstOpenWebChildBinding(env: Env): Readonly<FirstOpenWebChildBinding> {
+  const environment = webChildEnvironment(env);
   return readHostBinding<FirstOpenWebChildBinding>(env, "TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING", {
-    version: "techlong/web-child-host/v1", family: FIRST_OPEN_WEB_CHILD_FAMILY,
-    containerName: FIRST_OPEN_WEB_CHILD_CONTAINER, taskRoleArn: FIRST_OPEN_WEB_CHILD_ROLE,
-  });
+    version: "techlong/web-child-host/v1", family: environment?.webTaskFamily ?? FIRST_OPEN_WEB_CHILD_FAMILY,
+    containerName: FIRST_OPEN_WEB_CHILD_CONTAINER, taskRoleArn: environment?.webRoleArn ?? FIRST_OPEN_WEB_CHILD_ROLE,
+  }, environment);
+}
+
+function webChildEnvironment(env: Env) {
+  return env[FIRST_OPEN_ENVIRONMENT_ENV] !== undefined || env[FIRST_OPEN_ENVIRONMENT_SHA_ENV] !== undefined ?
+    readFirstOpenEnvironment(env) : undefined;
 }
 
 function readHostBinding<T extends FirstOpenTaskBinding | FirstOpenWebChildBinding>(env: Env, prefix: string,
-  expected: Pick<T, "version" | "family" | "containerName" | "taskRoleArn">): Readonly<T> {
+  expected: Pick<T, "version" | "family" | "containerName" | "taskRoleArn">, environment?: FirstOpenEnvironmentScope): Readonly<T> {
   const payload = env[prefix + "_JSON"];
   try {
     if (!payload || Buffer.byteLength(payload) > 4_096 ||
@@ -92,10 +101,11 @@ function readHostBinding<T extends FirstOpenTaskBinding | FirstOpenWebChildBindi
     if (!record(value) || Object.keys(value).length !== bindingFields.length ||
       !bindingFields.every(field => typeof value[field] === "string")) throw Error();
     const binding = value as unknown as T;
-    if (binding.version !== expected.version || binding.clusterArn !== FIRST_OPEN_TASK_CLUSTER ||
+    if (binding.version !== expected.version || binding.clusterArn !== (environment?.webClusterArn ?? FIRST_OPEN_TASK_CLUSTER) ||
       binding.family !== expected.family || binding.containerName !== expected.containerName ||
-      binding.taskRoleArn !== expected.taskRoleArn || !imageDigest(binding.image) ||
-      !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9]+\.ca-central-1\.rds\.amazonaws\.com$/.test(binding.controlHost) ||
+      binding.taskRoleArn !== expected.taskRoleArn || !imageDigest(binding.image, environment?.platformRepository) ||
+      !(environment ? binding.controlHost === environment.rds.host :
+        /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9]+\.ca-central-1\.rds\.amazonaws\.com$/.test(binding.controlHost)) ||
       !databaseName.test(binding.controlDatabase) || !roleName.test(binding.writeDbRole) || !roleName.test(binding.readDbRole) ||
       binding.writeDbRole === binding.readDbRole) throw Error();
     return Object.freeze(binding);
@@ -127,11 +137,11 @@ function readLocalJson(url: URL, signal: AbortSignal): Promise<unknown> {
   });
 }
 
-function localTaskEndpoints(env: Env) {
+function localTaskEndpoints(env: Env, region = FIRST_OPEN_TASK_REGION) {
   const taskEndpoint = env.ECS_CONTAINER_METADATA_URI_V4 ?? "";
   const credentialsPath = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI ?? "";
-  if (env.AWS_EXECUTION_ENV !== "AWS_ECS_FARGATE" || env.AWS_REGION !== FIRST_OPEN_TASK_REGION ||
-    (env.AWS_DEFAULT_REGION !== undefined && env.AWS_DEFAULT_REGION !== FIRST_OPEN_TASK_REGION) ||
+  if (env.AWS_EXECUTION_ENV !== "AWS_ECS_FARGATE" || env.AWS_REGION !== region ||
+    (env.AWS_DEFAULT_REGION !== undefined && env.AWS_DEFAULT_REGION !== region) ||
     env.NODE_TLS_REJECT_UNAUTHORIZED === "0" || Object.entries(env).some(([key, value]) => value && excludedEnv.test(key)) ||
     !/^http:\/\/169\.254\.170\.2\/v4\/[a-zA-Z0-9-]{1,128}$/.test(taskEndpoint) ||
     !/^\/v2\/credentials\/[a-zA-Z0-9-]{1,128}$/.test(credentialsPath)) throw Error("ECS_FIRST_OPEN_TASK_IDENTITY_ENV");
@@ -146,13 +156,13 @@ function localReader(signal: AbortSignal, readLocal: ReadLocal) {
 }
 
 /** ECS-provided short-lived native credentials, bound to the caller's pinned role. */
-export async function readEcsTaskCredentials({ env, expectedRoleArn, signal, now = Date.now, readLocal = readLocalJson }: {
-  env: Env; expectedRoleArn: string; signal: AbortSignal; now?: () => number; readLocal?: ReadLocal;
+export async function readEcsTaskCredentials({ env, expectedRoleArn, signal, now = Date.now, readLocal = readLocalJson, environment }: {
+  env: Env; expectedRoleArn: string; signal: AbortSignal; now?: () => number; readLocal?: ReadLocal; environment?: FirstOpenEnvironmentScope;
 }) {
-  const expectedPrefix = `arn:aws:iam::${FIRST_OPEN_TASK_ACCOUNT}:role/`;
+  const expectedPrefix = `arn:aws:iam::${environment?.account ?? FIRST_OPEN_TASK_ACCOUNT}:role/`;
   if (!expectedRoleArn.startsWith(expectedPrefix) || !/^[A-Za-z0-9+=,.@_/-]{1,512}$/.test(expectedRoleArn.slice(expectedPrefix.length)) ||
-    expectedRoleArn.includes("..")) throw Error("ECS_FIRST_OPEN_TASK_ROLE_SCOPE");
-  const credentialsUrl = localTaskEndpoints(env).credentials;
+    expectedRoleArn.includes("..") || environment && expectedRoleArn !== environment.webRoleArn) throw Error("ECS_FIRST_OPEN_TASK_ROLE_SCOPE");
+  const credentialsUrl = localTaskEndpoints(env, environment?.region).credentials;
   const read = localReader(signal, readLocal);
   const readCredentials = async () => {
     const credentials = await read(credentialsUrl);
@@ -189,20 +199,26 @@ export type FirstOpenRuntimeIdentity = Awaited<ReturnType<typeof attestFirstOpen
 
 async function attestHost<T extends FirstOpenTaskBinding | FirstOpenWebChildBinding>({ env, binding, signal, now = Date.now,
   readLocal = readLocalJson }: AttestHostInput<T>) {
-  const metadata = await localReader(signal, readLocal)(localTaskEndpoints(env).task);
+  const environment = binding.version === "techlong/web-child-host/v1" ? webChildEnvironment(env) : undefined;
+  if (environment && (binding.clusterArn !== environment.webClusterArn || binding.taskRoleArn !== environment.webRoleArn ||
+    binding.family !== environment.webTaskFamily || binding.controlHost !== environment.rds.host)) throw Error("ECS_FIRST_OPEN_TASK_BINDING");
+  const account = environment?.account ?? FIRST_OPEN_TASK_ACCOUNT;
+  const region = environment?.region ?? FIRST_OPEN_TASK_REGION;
+  const prefix = environment ? `arn:aws:ecs:${region}:${account}:task/${binding.clusterArn.split("/").at(-1)}/` : taskPrefix;
+  const metadata = await localReader(signal, readLocal)(localTaskEndpoints(env, region).task);
   if (!record(metadata) || metadata.Cluster !== binding.clusterArn || metadata.Family !== binding.family ||
-    metadata.LaunchType !== "FARGATE" || typeof metadata.TaskARN !== "string" || !metadata.TaskARN.startsWith(taskPrefix) ||
-    !/^[0-9a-f]{32}$/.test(metadata.TaskARN.slice(taskPrefix.length)) ||
+    metadata.LaunchType !== "FARGATE" || typeof metadata.TaskARN !== "string" || !metadata.TaskARN.startsWith(prefix) ||
+    !/^[0-9a-f]{32}$/.test(metadata.TaskARN.slice(prefix.length)) ||
     !["string", "number"].includes(typeof metadata.Revision) || !/^[1-9][0-9]{0,8}$/.test(String(metadata.Revision)) ||
     !Array.isArray(metadata.Containers)) throw Error("ECS_FIRST_OPEN_TASK_METADATA_SCOPE");
   const matching = metadata.Containers.filter(container => record(container) && container.Name === binding.containerName);
-  if (matching.length !== 1 || matching[0].Image !== binding.image || matching[0].ImageID !== imageDigest(binding.image)) {
+  if (matching.length !== 1 || matching[0].Image !== binding.image || matching[0].ImageID !== imageDigest(binding.image, environment?.platformRepository)) {
     throw Error("ECS_FIRST_OPEN_TASK_IMAGE_SCOPE");
   }
-  const credentials = await readEcsTaskCredentials({ env, expectedRoleArn: binding.taskRoleArn, signal, now, readLocal });
+  const credentials = await readEcsTaskCredentials({ env, expectedRoleArn: binding.taskRoleArn, signal, now, readLocal, environment });
   return Object.freeze({
     taskArn: metadata.TaskARN,
-    taskDefinitionArn: `arn:aws:ecs:${FIRST_OPEN_TASK_REGION}:${FIRST_OPEN_TASK_ACCOUNT}:task-definition/${binding.family}:${metadata.Revision}`,
+    taskDefinitionArn: `arn:aws:ecs:${region}:${account}:task-definition/${binding.family}:${metadata.Revision}`,
     roleArn: binding.taskRoleArn,
     credentials,
   });

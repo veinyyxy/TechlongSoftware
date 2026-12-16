@@ -16,7 +16,9 @@ import {
   INSERT_FIRST_ONBOARDING,
   firstOnboardingExpressNames,
   isFirstOnboardingScope,
+  matchesFirstOpenEnvironment,
 } from "./first-onboarding";
+import { readFirstOpenEnvironment } from "../../ops/platform-hosting-v1/first-open-environment.ts";
 import {
   isDeploymentProfileKey,
   type DeploymentProfileKey,
@@ -177,11 +179,25 @@ function toEnvironment(row: DeploymentEnvironmentRow): DeploymentEnvironment {
   return environment;
 }
 
+function configuredFirstOpen() {
+  const binding = env as unknown as Record<string, string | undefined>;
+  if (binding.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED === "true" || binding.TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON !== undefined) {
+    return readFirstOpenEnvironment(binding);
+  }
+}
+
 export async function getConfiguredDeploymentEnvironment(
-  environmentKey =
-    deploymentBinding("AWS_DEPLOYMENT_ENVIRONMENT_KEY") ??
-    "aws-sandbox-ca-central-1",
+  environmentKey?: string,
 ): Promise<DeploymentEnvironment> {
+  const firstOpen = configuredFirstOpen();
+  if (firstOpen && environmentKey !== undefined && environmentKey !== firstOpen.environmentKey) {
+    throw Error("FIRST_OPEN_ENVIRONMENT_KEY_MISMATCH");
+  }
+  environmentKey ??= firstOpen?.environmentKey ?? deploymentBinding("AWS_DEPLOYMENT_ENVIRONMENT_KEY");
+  if (!environmentKey && (env as unknown as Record<string, string | undefined>).AWS_EXECUTION_ENV !== "AWS_ECS_FARGATE") {
+    environmentKey = "aws-sandbox-ca-central-1";
+  }
+  if (!environmentKey) throw Error("DEPLOYMENT_ENVIRONMENT_KEY_REQUIRED");
   const row = await getDatabase()
     .prepare(
       `SELECT id, key, name, kind, driver, expected_account_id, region,
@@ -193,7 +209,9 @@ export async function getConfiguredDeploymentEnvironment(
     .bind(environmentKey)
     .first<DeploymentEnvironmentRow>();
   if (!row) throw new Error(`没有找到部署环境：${environmentKey}。`);
-  return toEnvironment(row);
+  const environment = toEnvironment(row);
+  if (firstOpen && !matchesFirstOpenEnvironment(environment, firstOpen)) throw Error("FIRST_OPEN_CONTROL_ENVIRONMENT_MISMATCH");
+  return environment;
 }
 
 function toView(row: DeploymentRow): AppInstanceDeploymentView {
@@ -267,6 +285,8 @@ export async function ensurePlannedAppInstanceDeployment(input: {
   now?: number;
 }): Promise<AppInstanceDeploymentView | null> {
   const environment = await getConfiguredDeploymentEnvironment();
+  const runtime = configuredFirstOpen();
+  if (runtime && (env as unknown as Record<string, string | undefined>).TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED !== "true") return null;
   const driver = new AwsEcsCellPlanOnlyDriver({
     region: environment.region,
     cellKey: environment.cellKey,
@@ -282,8 +302,9 @@ export async function ensurePlannedAppInstanceDeployment(input: {
     deploymentProfileKey: input.deploymentProfileKey,
   });
   const firstWorkspaceId = deploymentBinding("AWS_SANDBOX_FIRST_ONBOARDING_WORKSPACE_ID");
-  const firstOpen = firstWorkspaceId === input.workspaceId &&
-    isFirstOnboardingScope(environment, input.productId, input.deploymentProfileKey);
+  const firstOpen = (runtime !== undefined || firstWorkspaceId === input.workspaceId) &&
+    isFirstOnboardingScope(environment, input.productId, input.deploymentProfileKey, runtime);
+  if (runtime && !firstOpen) return null;
   if (firstOpen) {
     const { databaseName, roleName } = await firstOnboardingExpressNames({ ...input, environmentId: environment.id, cellKey: environment.cellKey });
     Object.assign(desiredPlan.resources.tenant.database, { databaseName, roleName });
@@ -292,15 +313,21 @@ export async function ensurePlannedAppInstanceDeployment(input: {
   const planHash = await sha256(desiredPlanJson);
   const configuration = canonicalJson(input.configurationSnapshot);
   const configurationHash = await sha256(configuration);
-  const artifactRef = deploymentBinding("AWS_SANDBOX_IMAGE_URI") ?? null;
-  const firstReleaseId = deploymentBinding("AWS_SANDBOX_FIRST_ONBOARDING_RELEASE_ID");
+  const artifactRef = runtime?.tenantImage ?? deploymentBinding("AWS_SANDBOX_IMAGE_URI") ?? null;
   if (firstOpen) {
+    const selected = runtime ? await getDatabase().prepare(
+      `SELECT min(id) AS id FROM deployment_release.releases
+       WHERE status='ecr_verified' AND component='tenant_api' AND product_id=?
+         AND (document#>>'{image,repository}') || '@' || (document#>>'{image,manifestDigest}')=?
+       HAVING count(*)=1`,
+    ).bind(input.productId, artifactRef).first<{ id: string }>() : null;
+    const firstReleaseId = runtime ? selected?.id : deploymentBinding("AWS_SANDBOX_FIRST_ONBOARDING_RELEASE_ID");
     if (!firstReleaseId) return null;
     const held = await buildFirstOnboardingJob({
       appInstanceId: input.appInstanceId, workspaceId: input.workspaceId, subscriptionId: input.subscriptionId,
       environmentId: environment.id, planId: input.planId, templateVersionId: input.templateVersionId,
       tenantKey: input.tenantKey, planHash, configurationHash, releaseId: firstReleaseId,
-      artifactRef, accountId: environment.expectedAccountId,
+      artifactRef, accountId: environment.expectedAccountId, ...(runtime && { environment: runtime }),
     });
     if (!held) return null; // Never fall back to an ordinary apply when a first-open configuration is invalid.
     const result = await getDatabase().prepare(INSERT_FIRST_ONBOARDING)

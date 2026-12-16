@@ -3,6 +3,7 @@ import { assertFirstOpenSecondSlot, FIRST_OPEN_SECOND_SLOT, matchesFirstOpenSeco
   type FirstOpenSecondSlotApproval } from "../execution/first-open-second-slot.ts";
 import { assertAwsSandboxPreflight } from "../preflight.ts";
 import type { AwsEcsCellDeploymentPlan } from "../types.ts";
+import { firstOpenTenantStackName, matchesFirstOpenEnvironment } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
 
 export interface AwsSandboxTenantStackInput {
   deploymentId: string;
@@ -105,24 +106,24 @@ export function assertAwsSandboxTenantRuntimeSecretRef(input: {
   accountId: string;
   region: string;
   expectedSecretName?: string;
+  environmentKey?: string;
 }): void {
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const escapedRegion = input.region.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const secretNamePattern =
-    /^techlong\/sandbox\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*$/;
+  const environmentKey = input.environmentKey ?? "sandbox";
+  if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(environmentKey)) throw Error("TENANT_SECRET_ENVIRONMENT_SCOPE");
+  const expectedName = `techlong/${environmentKey}/tenant/[a-z0-9][a-z0-9_-]{2,63}/runtime/g[1-9][0-9]*`;
+  const secretNamePattern = new RegExp(`^${expectedName}$`);
   if (
     input.expectedSecretName !== undefined &&
     !secretNamePattern.test(input.expectedSecretName)
   ) {
     throw new Error("Expected tenant runtime Secret name is invalid.");
   }
-  const escapedSecretName = input.expectedSecretName?.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&",
-  );
+  const escapedSecretName = input.expectedSecretName === undefined ? undefined : escape(input.expectedSecretName);
   const pattern = new RegExp(
     `^arn:aws:secretsmanager:${escapedRegion}:${input.accountId}:secret:` +
-      (escapedSecretName ??
-        "techlong/sandbox/tenant/[a-z0-9][a-z0-9_-]{2,63}/runtime/g[1-9][0-9]*") +
+      (escapedSecretName ?? expectedName) +
       "-[A-Za-z0-9]{6}$",
   );
   if (!pattern.test(input.runtimeSecretRef)) {
@@ -167,6 +168,7 @@ export function prepareFirstOpenSecondSlotRenderInput(input: AwsSandboxTenantSta
 }
 
 function assertRenderInput(input: AwsSandboxTenantStackInput): void {
+  const portable = input.environment.policy.firstOpenEnvironment;
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/.test(input.deploymentId)) {
     throw new Error("Deployment id is invalid.");
   }
@@ -201,18 +203,19 @@ function assertRenderInput(input: AwsSandboxTenantStackInput): void {
     accountId: input.environment.expectedAccountId,
     region: input.environment.region,
     expectedSecretName: input.runtimeSecretName,
+    ...(portable && { environmentKey: portable.environmentKey }),
   });
   if (!input.runtimeSecretName.endsWith(`/g${input.resourceGeneration}`)) {
     throw new Error(
       "Tenant runtime Secret name does not match the current resource generation.",
     );
   }
-  if (input.plan.mode !== "aws_sandbox") {
+  if (portable ? !matchesFirstOpenEnvironment(input.environment, portable) : input.plan.mode !== "aws_sandbox") {
     throw new Error("Tenant stack renderer only accepts aws_sandbox plans.");
   }
   const secondSlot = firstOpenSecondSlotRenders.get(input);
   if (secondSlot) assertFirstOpenSecondSlotRender(input, secondSlot);
-  assertAwsSandboxPreflight({
+  if (!portable) assertAwsSandboxPreflight({
     environment: input.environment,
     operation: "render",
     deploymentProfileKey: input.plan.deploymentProfileKey,
@@ -229,7 +232,8 @@ function assertRenderInput(input: AwsSandboxTenantStackInput): void {
   if (!image) {
     throw new Error("Sandbox image must be an immutable private ECR digest.");
   }
-  if (image[1] !== input.environment.expectedAccountId || image[2] !== input.environment.region) {
+  if (image[1] !== input.environment.expectedAccountId || image[2] !== input.environment.region ||
+      (portable && input.imageUri !== portable.tenantImage)) {
     throw new Error("Sandbox image account and region must match the environment allowlist.");
   }
   if (!hostnamePattern.test(input.tenantHostname)) {
@@ -270,14 +274,15 @@ export function renderAwsSandboxTenantStack(
   const imageRevision = input.imageUri.slice(input.imageUri.indexOf("@") + 1);
   const appInstanceId = input.plan.resources.tenant.costTags.AppInstanceId;
   const token = resourceToken(appInstanceId);
-  const stackName = awsSandboxTenantStackName(appInstanceId);
+  const portable = input.environment.policy.firstOpenEnvironment;
+  const stackName = portable ? firstOpenTenantStackName(portable, appInstanceId) : awsSandboxTenantStackName(appInstanceId);
   const cleanupAt = new Date(
     input.requestedAt + input.environment.policy.ttlSeconds * 1_000,
   )
     .toISOString()
     .replace(/\.\d{3}Z$/, "");
   const tags = {
-    Environment: "aws-sandbox",
+    Environment: portable?.environmentKey ?? "aws-sandbox",
     EnvironmentKey: input.environment.key,
     CellId: input.environment.cellKey,
     WorkspaceId: input.plan.resources.tenant.costTags.WorkspaceId,

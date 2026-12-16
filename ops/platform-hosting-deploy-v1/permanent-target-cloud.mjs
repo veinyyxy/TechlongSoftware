@@ -137,12 +137,6 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
         names.includes('*.' + edge.tenantDomain), 'CERTIFICATE_DOMAIN_COVERAGE')
       return cert.CertificateArn
     },
-    trustStore: async () => {
-      const { TrustStores } = await request('elbv2', 'describe-trust-stores', { TrustStoreArns: [edge.trustStoreArn] })
-      const trust = only(TrustStores)
-      requireState(trust?.TrustStoreArn === edge.trustStoreArn && trust.Status === 'ACTIVE' && trust.NumberOfCaCertificates > 0, 'TRUST_STORE_NOT_READY')
-      return trust.TrustStoreArn
-    },
     hostedZone: async () => {
       const { HostedZone: zone } = await request('route53', 'get-hosted-zone', { Id: edge.hostedZoneId })
       requireState(zone?.Id?.replace(/^\/hostedzone\//, '') === edge.hostedZoneId && n(zone.Name) === edge.zoneName &&
@@ -208,14 +202,16 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
   return { verified, blockers }
 }
 
-export async function checkSharedDeletionResources(request, target, platformStack) {
-  const selected = ['coordination', 'network', 'certificate', 'trustStore', 'hostedZone', 'kms', 'repository',
-    'platformRole', 'cellRole', 'webExecutionRole']
+export async function checkSharedDeletionResources(request, target, platformStack, preparedExclusive = []) {
+  const selected = ['coordination', 'network', 'certificate', 'hostedZone', 'kms', 'repository',
+    'platformRole', 'cellRole', 'webExecutionRole'].filter(key => !preparedExclusive.includes(key))
   const { verified, blockers } = await checkTargetPrerequisites(request, target, platformStack, { selected, verifyOwnedNetwork: false })
   const gatewayBlockers = verified.network?.blockers ?? []
   const otherBlocker = blockers.find(blocker => !gatewayBlockers.includes(blocker))
   requireState(!otherBlocker, 'SHARED_RESOURCES_READBACK_UNCONFIRMED_' + (otherBlocker?.code ?? 'UNKNOWN'))
-  return { retainedShared: { ...verified, network: verified.network.ownership }, gatewayBlockers }
+  const legacyTrust = target.edge.trustStoreArn && !preparedExclusive.includes('trustStore')
+    ? { historicalTrustStore: { arn: target.edge.trustStoreArn, disposition: 'RETAIN_UNLESS_EXCLUSIVE_RECEIPT_PROVEN' } } : {}
+  return { retainedShared: { ...verified, network: verified.network.ownership, ...legacyTrust }, gatewayBlockers }
 }
 
 export async function checkTargetWebRole(request, target, pins, image) {

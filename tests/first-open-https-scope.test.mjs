@@ -79,6 +79,18 @@ test("shared child SDK only serializes pinned official AWS hosts, never GitHub, 
   assert.equal(calls.mock.calls[0].arguments[0].hostname, "route53.amazonaws.com");
 });
 
+test("tenant media IAM readback is pinned to the one official global endpoint", async t => {
+  const endpoint = "https://iam.amazonaws.com";
+  assert.throws(() => createFirstOpenHttpsHandler(endpoint), denied);
+  assert.throws(() => createFirstOpenHttpsHandler("https://iam.eu-west-1.amazonaws.com", "official", "eu-west-1"), denied);
+  const handler = createFirstOpenHttpsHandler(endpoint, "official", "eu-west-1");
+  const wire = t.mock.method(NodeHttpHandler.prototype, "handle", async () => ({ response: new HttpResponse({ statusCode: 200 }) }));
+  await assert.rejects(handler.handle(new HttpRequest({ protocol: "https:", hostname: "iam.amazonaws.com.evil.example" })), denied);
+  await assert.rejects(handler.handle(new HttpRequest({ protocol: "http:", hostname: "iam.amazonaws.com" })), denied);
+  await handler.handle(new HttpRequest({ protocol: "https:", hostname: "iam.amazonaws.com" }));
+  assert.equal(wire.mock.callCount(), 1);
+});
+
 test("shared buyer HTTPS and mTLS control use the attested public ALB with tenant Host, certificate and separate ports", async () => {
   const hostname = "fixture.sandbox.techlong.cloud", albDnsName = "shared-fixture.ca-central-1.elb.amazonaws.com";
   const address = "54.21.41.11", signal = new AbortController().signal;

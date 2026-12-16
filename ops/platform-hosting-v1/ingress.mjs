@@ -1,4 +1,4 @@
-import {must} from './contract.mjs';
+import {must,readPortablePurchaseMode} from './contract.mjs';
 import {firstOpenBuyerWire,hasFirstOpenBuyerSigningMaterial} from '../../lib/buyer-forward/wire.mjs';
 
 export const PUBLIC_ORIGIN=firstOpenBuyerWire.consoleOrigin;
@@ -20,7 +20,7 @@ export function ingressPolicy(env,options){
   if(!mode&&!origin)return Object.freeze({mode:'loopback',host:`127.0.0.1:${options.port}`,origin:`http://127.0.0.1:${options.port}`});
   must(mode==='alb-https-v1'&&options.host==='0.0.0.0','INGRESS_CONFIG');
   return Object.freeze({mode,...platformPublicOrigin(origin),
-    ...(env.TECHLONG_SANDBOX_FIRST_PURCHASE==='true'?{sandboxStripeWebhook:true}:{}),
+    ...(env.TECHLONG_SANDBOX_FIRST_PURCHASE==='true'||readPortablePurchaseMode(env)?{stripeWebhook:true}:{}),
     ...(origin===PUBLIC_ORIGIN&&hasFirstOpenBuyerSigningMaterial(env[firstOpenBuyerWire.signerEnvName])?{sandboxBuyerForward:true}:{})});
 }
 
@@ -66,7 +66,7 @@ export function checkIngress(req,policy){
   if(values.has('origin')&&values.get('origin')!==policy.origin)return 403;
   if(WRITE_METHODS.has(method)){
     // Stripe is not a browser. The route still has to authenticate the exact raw body.
-    if(policy.sandboxStripeWebhook&&method==='POST'&&req.url==='/api/stripe/webhook'&&
+    if(policy.stripeWebhook&&method==='POST'&&req.url==='/api/stripe/webhook'&&
       values.get('stripe-signature')&&!values.has('origin')&&!values.has('sec-fetch-site')&&
       !headers.cookie&&!headers.authorization&&!headers['next-action'])return 0;
     if(values.get('origin')!==policy.origin)return 403;

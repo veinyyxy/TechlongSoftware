@@ -14,12 +14,43 @@ import {load} from 'js-yaml';
 import {PUBLIC_ORIGIN,ingressPolicy,checkIngress,ingressHandler,installIngress} from '../ops/platform-hosting-v1/ingress.mjs';
 import {firstOpenBuyerWire} from '../lib/buyer-forward/wire.mjs';
 import {checkRdsCaBundle} from '../ops/platform-hosting-v1/rds-ca.mjs';
+import {firstOpenTestEnvironment} from './fixtures/first-open-environment.mjs';
+import {canonicalJson} from '../lib/deployments/execution/hash.ts';
 
 const albPolicy=ingressPolicy({TECHLONG_PLATFORM_INGRESS:'alb-https-v1',TECHLONG_PLATFORM_PUBLIC_ORIGIN:PUBLIC_ORIGIN},{port:3000,host:'0.0.0.0'});
 const albHeaders={host:'console.sandbox.techlong.cloud','x-forwarded-proto':'https','x-forwarded-port':'443'};
 function wire(headers=albHeaders,method='GET',url='/login'){
   return {headers:{...headers},method,url,rawHeaders:Object.entries(headers).flat()};
 }
+
+test('two portable hosts accept only the configured Stripe mode and the exact signed callback ingress',()=>{
+  for(const [account,region,mode] of [['402010193138','ca-central-1','test'],['777788889999','eu-west-1','live']]){
+    const target=firstOpenTestEnvironment(account,region,mode,`${mode}.example.net`);
+    const origin=`https://${target.platformHost}`;
+    const json=canonicalJson(target);
+    const connection=(role,password)=>`postgresql://${role}:${password}@${target.rds.host}:5432/techlong_control?sslmode=verify-full`;
+    const env={
+      AWS_REGION:region,AWS_EXECUTION_ENV:'AWS_ECS_FARGATE',ECS_CONTAINER_METADATA_URI_V4:'http://169.254.170.2/v4/web',
+      TECHLONG_PLATFORM_INGRESS:'alb-https-v1',TECHLONG_PLATFORM_PUBLIC_ORIGIN:origin,
+      TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON:json,TECHLONG_FIRST_OPEN_ENVIRONMENT_SHA256:createHash('sha256').update(json).digest('hex'),
+      TECHLONG_SAAS_CONTROL_DATABASE_MODE:'rds-postgresql',TECHLONG_SAAS_CONTROL_RDS_HOST:target.rds.host,
+      TECHLONG_SAAS_CONTROL_RDS_DATABASE:'techlong_control',
+      TECHLONG_SAAS_CONTROL_RDS_URL:connection('techlong_platform_web_acceptance_v1','fixture-web'),
+      TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB:connection('techlong_sandbox_first_purchase_webhook','fixture-webhook'),
+      TECHLONG_PLATFORM_FIRST_PURCHASE:'enabled-v1',TECHLONG_PLATFORM_STRIPE_MODE:mode,
+      STRIPE_SECRET_KEY:`rk_${mode}_syntheticonly`,STRIPE_WEBHOOK_SECRET:'whsec_syntheticonly',
+    };
+    assertRuntimeEnvironment(env);
+    const policy=ingressPolicy(env,{port:3000,host:'0.0.0.0'});
+    const headers={host:target.platformHost,'x-forwarded-proto':'https','x-forwarded-port':'443','stripe-signature':'fixture'};
+    assert.equal(checkIngress(wire(headers,'POST','/api/stripe/webhook'),policy),0);
+    assert.equal(checkIngress(wire(headers,'POST','/api/stripe/webhook?extra=1'),policy),403);
+    assert.equal(checkIngress(wire({...headers,cookie:'fixture'},'POST','/api/stripe/webhook'),policy),403);
+    assert.throws(()=>assertRuntimeEnvironment({...env,TECHLONG_PLATFORM_PUBLIC_ORIGIN:'https://foreign.example.net'}),/PORTABLE_PURCHASE_SCOPE/);
+    assert.throws(()=>assertRuntimeEnvironment({...env,TECHLONG_PLATFORM_STRIPE_MODE:mode==='test'?'live':'test'}),/PORTABLE_PURCHASE_SCOPE/);
+    assert.throws(()=>assertRuntimeEnvironment({...env,TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB:env.TECHLONG_SAAS_CONTROL_RDS_URL}),/PORTABLE_PURCHASE_SCOPE/);
+  }
+});
 
 test('compiler child gets no caller database, key, public override or cloud credential',()=>{
   const e=buildEnvironment({PATH:'synthetic-path',SystemRoot:'synthetic-system',DATABASE_URL:'synthetic-private',
@@ -222,7 +253,8 @@ test('pinned non-root container has explicit source COPY, no secret build args a
   assert.match(source,/COPY --from=build --chown=node:node \/app\/dist\/first-open\/ \.\/ops\/platform-hosting-v1\//);
   assert.match(source,/FROM postgres:16\.14-alpine3\.24@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777 AS first-open-pg/);
   assert.match(source,/COPY --from=first-open-pg \/first-open-pg\/pg_restore \/usr\/bin\/pg_restore/);
-  assert.match(source,/xargs apk add --no-cache ca-certificates < \/tmp\/first-open-apk-dependencies/);
+  assert.match(source,/xargs apk add --no-cache ca-certificates openssl < \/tmp\/first-open-apk-dependencies/);
+  assert.match(source,/&& openssl version/);
   assert.match(source,/COPY --from=first-open-backend \/app\/first-open-backend\/ \.\/first-open-backend\//);
   assert.match(source,/RUN --network=none .*await checkFirstOpenImageDependencies\(\)/);
   assert.match(source,/COPY --from=build \/app\/ops\/platform-hosting-v1\/amazon-rds-ca-central-1\.crt \/app\/certs\/amazon-rds\.pem/);

@@ -117,7 +117,7 @@ async function approvalFixture() {
         if (sql.includes('purchase.id AS "purchaseOrderId"')) return target as T;
         if (sql.startsWith("SELECT document")) return { document: release } as T;
         assert.ok(sql.includes('instance.id AS "instanceId"'));
-        if (sql.includes('opened.dispatch_started_at AS "dispatchStartedAt"')) {
+        if (sql.includes('opened.dispatch_token AS "dispatchToken"')) {
           assert.match(sql, /^SELECT /);
           assert.match(sql, /JOIN users actor ON actor\.id = \$1 AND actor\.status = 'active' AND actor\.is_platform_admin = 1/);
           assert.match(sql, /WHERE instance\.id = \$2 AND opened\.id = \$3$/);

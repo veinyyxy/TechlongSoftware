@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { stableId } from "../domain/ids.ts";
 import { FIRST_OPEN_BASELINE_BINDING } from "./execution/first-onboarding-baseline-versions.ts";
-import { canonicalJson } from "./execution/hash.ts";
+import { canonicalJson, sha256Hex } from "./execution/hash.ts";
+import { firstOpenApprovalScope, LIFECYCLE_FIRST_OPEN_VERSION } from "./first-open-approval-snapshot.ts";
 import {
   FIRST_ONBOARDING_HOLD_AT, FIRST_ONBOARDING_PREFIX, SELECT_FIRST_ONBOARDING, loadFirstOnboardingReview,
-  type FirstOnboardingReviewRow,
+  type FirstOnboardingReview, type FirstOnboardingReviewRow,
 } from "./first-onboarding.ts";
 import type { SoftwareRelease } from "./releases/contract.ts";
 
@@ -51,6 +52,9 @@ export type FirstOpenDispatchObservation = {
 export interface FirstOpenApprovalOptions {
   databaseProfile: "full_password";
   dispatchKind?: "web_child";
+  environment?: NonNullable<FirstOnboardingReviewRow["environment"]>;
+  lifecycle?: true;
+  reviewCheck?(review: FirstOnboardingReview): void;
   afterCommit(executionId: string): Promise<void>;
 }
 
@@ -62,6 +66,8 @@ export interface FirstOpenAdminStore {
 
 const publicFailureReasons = {
   AccessDenied: "执行身份无权操作目标资源。",
+  TENANT_CAPACITY_UNAVAILABLE: "当前环境没有可用租户容量，尚未开始创建租户资源。",
+  TENANT_PAYMENT_CONFIGURATION_REQUIRED: "本租户授权的收款配置缺失或已变更。",
   CHILD_PROCESS_CREATION_FAILED: "无法启动开通子进程。",
   DATABASE_INITIALIZATION_FAILED: "数据库初始化失败。",
   API_DEPLOYMENT_FAILED: "API 部署失败。",
@@ -101,7 +107,18 @@ type ApprovalTarget = FirstOnboardingReviewRow & { purchaseOrderId: string };
 
 // Conflicting clicks leave the winning execution and original audit time intact.
 // The caller reads persisted progress from a fresh statement within the same transaction.
-function registerApprovalStatement(child: boolean) {
+function registerApprovalStatement(child: boolean, lifecycle = false) {
+  const snapshotColumns = lifecycle ? ", binding_version, environment_id, environment_binding_sha256, approved_scope, approved_scope_sha256" : "";
+  const snapshotValues = lifecycle ? `, '${LIFECYCLE_FIRST_OPEN_VERSION}', "environmentId", $10, $8::jsonb, $9` : "";
+  const checkedSnapshot = lifecycle ? `
+      AND target.environment = $11::jsonb
+      AND $9 = encode(sha256(convert_to($8::text, 'UTF8')), 'hex')
+      AND $10 = encode(sha256(convert_to($11::text, 'UTF8')), 'hex')
+      AND $8::jsonb = jsonb_build_object('jobId', target.job->>'id', 'workspaceId', target."workspaceId",
+        'deploymentId', target.deployment->>'id', 'appInstanceId', target."appInstanceId", 'environmentId', target."environmentId",
+        'planHash', target.deployment->>'planHash', 'configurationHash', target.deployment->>'configurationHash', 'artifactRef', target.deployment->>'artifactRef')
+      AND EXISTS (SELECT 1 FROM deployment_environments current_environment
+        WHERE current_environment.id = target."environmentId" AND current_environment.admission_state = 'open')` : "";
   return `WITH target AS MATERIALIZED (${heldApprovalTarget(true)}),
   exact AS MATERIALIZED (
     SELECT target.*, (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS approved_at
@@ -111,12 +128,13 @@ function registerApprovalStatement(child: boolean) {
       AND release.document || jsonb_build_object('status', release.status) = $7::jsonb
       AND jsonb_build_object('configuration', target.configuration, 'desiredPlan', target."desiredPlan",
         'deployment', target.deployment, 'job', target.job, 'purchaseOrderId', target."purchaseOrderId") = $6::jsonb
+      ${checkedSnapshot}
     FOR SHARE OF release
   ), inserted AS (
     INSERT INTO first_open_executions
-      (id, instance_id, job_id, deployment_id, purchase_order_id, release_id, artifact_ref, review_sha256, approved_by, approved_at${child ? ", dispatch_kind" : ""})
+      (id, instance_id, job_id, deployment_id, purchase_order_id, release_id, artifact_ref, review_sha256, approved_by, approved_at${child ? ", dispatch_kind" : ""}${snapshotColumns})
     SELECT $4, "appInstanceId", job->>'id', deployment->>'id', "purchaseOrderId", job #>> '{payload,scope,releaseId}',
-      deployment->>'artifactRef', $5, $3, approved_at${child ? ", 'web_child'" : ""} FROM exact
+      deployment->>'artifactRef', $5, $3, approved_at${child ? ", 'web_child'" : ""}${snapshotValues} FROM exact
     ON CONFLICT (instance_id) DO NOTHING RETURNING id, approved_at
   )
   INSERT INTO first_open_execution_events (execution_id, sequence, step, status, at)
@@ -125,6 +143,7 @@ function registerApprovalStatement(child: boolean) {
 
 const REGISTER_APPROVAL = registerApprovalStatement(false);
 const REGISTER_CHILD_APPROVAL = registerApprovalStatement(true);
+const REGISTER_LIFECYCLE_APPROVAL = registerApprovalStatement(true, true);
 
 const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND instance.status = 'pending'
   AND instance.provisioning_source = 'payment_success' AND instance.provisioned_at IS NULL AND instance.access_url = ''
@@ -133,7 +152,7 @@ const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND ins
     JOIN deployment_jobs job ON job.deployment_id = deployment.id
     JOIN subscription_purchase_orders purchase ON purchase.id = deployment.purchase_order_id
     JOIN payment_records payment ON payment.id = purchase.payment_record_id
-    WHERE deployment.app_instance_id = instance.id AND deployment.status = 'planned' AND deployment.mode = 'aws_sandbox'
+    WHERE deployment.app_instance_id = instance.id AND deployment.status = 'planned' AND deployment.mode IN ('aws_sandbox','aws_production')
       AND deployment.subscription_id = instance.subscription_id AND ${paidOrderMatches}
       AND job.dedupe_key = '${FIRST_ONBOARDING_PREFIX}' || instance.id AND job.id <> '${FIRST_OPEN_BASELINE_BINDING.jobId}'
       AND job.job_type = 'apply' AND job.status = 'pending' AND job.attempts = 0 AND job.max_attempts = 1
@@ -170,6 +189,7 @@ const SUMMARY_TABLES = `FROM app_instances instance
   ) progress ON true`;
 
 const READ_SUMMARY = `SELECT ${SUMMARY_COLUMNS} ${SUMMARY_TABLES} WHERE instance.id = $2`;
+const READ_LIFECYCLE_SUMMARY = `SELECT ${SUMMARY_COLUMNS}, opened.binding_version AS "bindingVersion" ${SUMMARY_TABLES} WHERE instance.id = $2`;
 const LIST_SUMMARIES = `SELECT ${SUMMARY_COLUMNS} ${SUMMARY_TABLES}
   WHERE instance.id IN (SELECT jsonb_array_elements_text($2::jsonb))`;
 const LOG_COLUMNS = `${SUMMARY_COLUMNS}, coalesce((
@@ -192,6 +212,7 @@ interface SummaryRow {
   approvedAt: number | string | null;
   dispatchKind?: "web_child" | null;
   dispatchStartedAt?: number | string | null;
+  bindingVersion?: string | null;
   status: FirstOpenStatus;
   step: FirstOpenStep;
 }
@@ -285,9 +306,11 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
       return row ? { ...summary(row), events: row.events.map(logEvent) } : null;
     },
     async approve(instanceId: string, actorId: string, options?: FirstOpenApprovalOptions): Promise<FirstOpenExecutionView | null> {
-      const readLatest = () => db.prepare(READ_SUMMARY).bind(actorId, instanceId);
+      const lifecycle = options?.lifecycle === true;
+      if (lifecycle && (options?.dispatchKind !== "web_child" || !options.environment)) return null;
+      const readLatest = () => db.prepare(lifecycle ? READ_LIFECYCLE_SUMMARY : READ_SUMMARY).bind(actorId, instanceId);
       const startApproved = async (row: SummaryRow, insertedId?: string) => {
-        if (!options || !row.executionId || (row.executionId !== insertedId &&
+        if (!options || !row.executionId || (lifecycle && row.bindingVersion !== LIFECYCLE_FIRST_OPEN_VERSION) || (row.executionId !== insertedId &&
           (options.dispatchKind !== "web_child" || row.dispatchKind !== "web_child" || row.dispatchStartedAt !== null))) return;
         try { await options.afterCommit(row.executionId); }
         catch { console.error(options.dispatchKind === "web_child" ? "FIRST_OPEN_WEB_CHILD_START_UNCONFIRMED" : "FIRST_OPEN_WEB_INVOKE_UNCONFIRMED"); }
@@ -311,6 +334,7 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
       let release: SoftwareRelease | null = null;
       const review = await loadFirstOnboardingReview(jobId, {
         databaseProfile: options?.databaseProfile,
+        environment: options?.environment,
         readOne: async () => target,
         async readRelease(id) {
           const row = await db.prepare(READ_RELEASE).bind(id).first<{ document: SoftwareRelease }>();
@@ -318,13 +342,18 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
         },
       });
       if (!review || !release) return readExecution();
+      options?.reviewCheck?.(review);
 
       const executionId = `exec_${randomUUID().replaceAll("-", "")}`;
       const { configuration, desiredPlan, deployment, job, purchaseOrderId } = target;
-      const register = options?.dispatchKind === "web_child" ? REGISTER_CHILD_APPROVAL : REGISTER_APPROVAL;
+      const register = lifecycle ? REGISTER_LIFECYCLE_APPROVAL : options?.dispatchKind === "web_child" ? REGISTER_CHILD_APPROVAL : REGISTER_APPROVAL;
+      const scopeJson = lifecycle ? canonicalJson(firstOpenApprovalScope(review)) : null;
+      const environmentJson = lifecycle ? canonicalJson(options?.environment) : null;
+      const snapshot = scopeJson && environmentJson ?
+        [scopeJson, await sha256Hex(scopeJson), await sha256Hex(environmentJson), environmentJson] : [];
       const [, current] = await db.batch<SummaryRow>([db.prepare(register).bind(jobId, instanceId, actorId,
         executionId, review.reviewSha256, canonicalJson({ configuration, desiredPlan, deployment, job, purchaseOrderId }),
-        canonicalJson(release)), readLatest()]);
+        canonicalJson(release), ...snapshot), readLatest()]);
       const [row] = current.results;
       if (row) await startApproved(row, executionId);
       return row ? summary(row).execution : null;

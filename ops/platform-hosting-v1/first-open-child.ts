@@ -3,6 +3,13 @@ import { pathToFileURL } from "node:url";
 import { isFirstOpenExecutionId } from "../../lib/deployments/execution/ecs-first-open.ts";
 import { checkFirstOpenImageDependencies } from "./first-open-image-dependencies.ts";
 import { createFirstOpenRdsResourceFactory } from "./first-open-rds-resources.ts";
+import { createFirstOpenClaimedResourceAdmission, type ClaimedFirstOpenMaterializer } from "./first-open-claimed-resources.ts";
+import { bindFirstOpenInstallationProvisioning, type FirstOpenInstallationProvisioning } from "./first-open-tenant-materializer.ts";
+import { readFirstOpenEnvironment } from "./first-open-environment.ts";
+import { assertInstalledFirstOpenApproval, createInstalledFirstOpenProvisioning, FIRST_OPEN_INSTALLATION_ENV,
+  FIRST_OPEN_INSTALLATION_SHA_ENV, readFirstOpenInstallation } from "./first-open-installation.ts";
+import { readBoundRdsCa } from "./rds-ca.mjs";
+import { assumeFirstOpenOrderSession } from "./first-open-order-session.ts";
 import { runPreparedFirstOpenWebChild, type FirstOpenPrepareOptions } from "./first-open-task-runtime.ts";
 
 type Options = Omit<FirstOpenPrepareOptions, "env" | "signal"> & {
@@ -10,6 +17,8 @@ type Options = Omit<FirstOpenPrepareOptions, "env" | "signal"> & {
   signal?: AbortSignal;
   verifyImage?: () => Promise<unknown>;
   run?: typeof runPreparedFirstOpenWebChild;
+  materialize?: ClaimedFirstOpenMaterializer;
+  installationProvisioning?: FirstOpenInstallationProvisioning;
 };
 
 /** Production CLI supplies only args. The optional ports support locally
@@ -19,7 +28,7 @@ export async function runFirstOpenWebChildCommand(args: readonly string[], optio
     throw Error("WEB_FIRST_OPEN_CHILD_SCOPE");
   }
   const { env = process.env, signal: suppliedSignal, verifyImage = checkFirstOpenImageDependencies,
-    run = runPreparedFirstOpenWebChild, createResources, ...ports } = options;
+    run = runPreparedFirstOpenWebChild, createResources, createAdmission, materialize: suppliedMaterializer, installationProvisioning, ...ports } = options;
   const interrupted = new AbortController();
   const signals = [interrupted.signal, AbortSignal.timeout(3_600_000)];
   if (suppliedSignal) signals.push(suppliedSignal);
@@ -44,9 +53,29 @@ export async function runFirstOpenWebChildCommand(args: readonly string[], optio
     signal.throwIfAborted();
     await verifyImage();
     signal.throwIfAborted();
+    const now = ports.now ?? Date.now;
+    const overrides = Boolean(installationProvisioning || suppliedMaterializer || createAdmission || createResources);
+    const hasInstalledMaterial = env[FIRST_OPEN_INSTALLATION_ENV] !== undefined || env[FIRST_OPEN_INSTALLATION_SHA_ENV] !== undefined;
+    if (suppliedMaterializer && installationProvisioning || hasInstalledMaterial && (installationProvisioning || suppliedMaterializer || createAdmission)) {
+      throw Error("WEB_FIRST_OPEN_PROVISIONING_SCOPE");
+    }
+    const installed = hasInstalledMaterial || !overrides ? readFirstOpenInstallation(env, readFirstOpenEnvironment(env)) : undefined;
+    const bindResources = createResources ?? createFirstOpenRdsResourceFactory(env,
+      { now: ports.now, tenantExecutionRoleBoundaryArn: installed?.tenantExecutionRoleBoundaryArn }, "web_child");
+    const provisioning = installed ? createInstalledFirstOpenProvisioning(installed, now) : installationProvisioning;
+    const materialize = provisioning ?
+      bindFirstOpenInstallationProvisioning(provisioning, environment => readBoundRdsCa(env, environment.region)) :
+      suppliedMaterializer;
+    if (materialize && (!bindResources || createAdmission)) throw Error("WEB_FIRST_OPEN_PROVISIONING_SCOPE");
+    const admission = materialize && bindResources ? createFirstOpenClaimedResourceAdmission({ materialize, bindResources,
+      ...(installed && { scopeOrderIdentity: assumeFirstOpenOrderSession }) }) : createAdmission;
+    const admit: FirstOpenPrepareOptions["createAdmission"] = installed && admission ? async input => {
+      await assertInstalledFirstOpenApproval(installed, input, now());
+      return admission(input);
+    } : admission;
     return await run(args[0], {
       ...ports, env, signal,
-      createResources: createResources ?? createFirstOpenRdsResourceFactory(env, { now: ports.now }, "web_child"),
+      createResources: bindResources, createAdmission: admit, ...(installed && { approvalLifecycle: true }),
     }, { pid: process.pid, tokenSha256, announceReady });
   } finally {
     process.removeListener("disconnect", stop);

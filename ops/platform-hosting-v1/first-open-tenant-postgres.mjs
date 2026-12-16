@@ -5,6 +5,11 @@ import { FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE, FIRST_OPEN_SHARED_RDS_INSTANCE_
   sharedRdsTenantNames, sharedRdsTenantNamesFromMarker } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
 import { loadFirstOpenTenantPostgresPrograms } from "./first-open-backend.mjs";
 
+export const openTenantPostgresClient = config => new Client(config);
+
+/** @typedef {Pick<import('./first-open-environment.ts').FirstOpenEnvironmentScope, 'account' | 'region' | 'rds'>} TenantPostgresEnvironment */
+const unscoped = /** @type {TenantPostgresEnvironment | undefined} */ (undefined);
+
 const names = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
 const oid = /^[1-9][0-9]{0,9}$/;
 const ownerMarker = /^tl_owner_[a-f0-9]{32}_g[1-9][0-9]*$/;
@@ -44,7 +49,7 @@ function fail(code) {
   throw Object.assign(Error(code), { code, retryable: false });
 }
 
-function bindTarget(target) {
+function bindTarget(target, environment) {
   if (!target || ![target.database, target.username, target.owner].every(value => typeof value === "string" && names.test(value)) ||
       !Number.isInteger(target.port) || target.port < 1 || target.port > 65535 ||
       (target.databaseOid !== undefined && (typeof target.databaseOid !== "string" || !oid.test(target.databaseOid) ||
@@ -52,15 +57,18 @@ function bindTarget(target) {
       (target.ownershipMarker !== undefined && !ownerMarker.test(target.ownershipMarker))) fail("TENANT_POSTGRES_TARGET");
   let shared;
   if (target.kind === "local") {
-    if (!localHosts.has(target.host)) fail("TENANT_POSTGRES_TARGET");
+    if (environment || !localHosts.has(target.host)) fail("TENANT_POSTGRES_TARGET");
   } else if (target.kind === "rds") {
     if (target.engine !== "postgres" || target.port !== 5432 || !target.databaseOid || !target.ownershipMarker ||
         typeof target.host !== "string" || !rdsEndpoint.test(target.host) ||
         target.host.split(".")[0] !== target.dbInstanceIdentifier) fail("TENANT_POSTGRES_TARGET");
-    if (target.dbInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID) {
+    if (environment && (target.dbInstanceIdentifier !== environment.rds.identifier || target.host !== environment.rds.host ||
+      (target.dbiResourceId !== undefined && target.dbiResourceId !== environment.rds.resourceId))) fail("TENANT_POSTGRES_SHARED_TARGET");
+    if (environment || target.dbInstanceIdentifier === FIRST_OPEN_SHARED_RDS_INSTANCE_ID) {
       try { shared = sharedRdsTenantNamesFromMarker(target.ownershipMarker); }
       catch { fail("TENANT_POSTGRES_SHARED_TARGET"); }
-      if (!isFirstOpenSharedRdsEndpoint(target.host) || target.database !== shared.database || target.owner !== shared.managementRole ||
+      if (!isFirstOpenSharedRdsEndpoint(target.host, environment?.rds.identifier, environment?.region) ||
+          target.database !== shared.database || target.owner !== shared.managementRole ||
           ![shared.managementRole, shared.applicationRole, shared.inspectorRole].includes(target.username)) {
         fail("TENANT_POSTGRES_SHARED_TARGET");
       }
@@ -88,10 +96,11 @@ function readRdsPassword(target, raw) {
 }
 
 /** The tenant image already accepts full_password plus a versioned DATABASE_URL and RDS CA. */
-export function tenantRdsApplicationConfiguration({ target: raw, runtimeSecretArn, versionId }) {
-  const target = bindTarget(raw);
+export function tenantRdsApplicationConfiguration({ target: raw, runtimeSecretArn, versionId, environment = unscoped }) {
+  const target = bindTarget(raw, environment);
   const region = target.host.split(".")[2];
-  if (target.kind !== "rds" || !new RegExp(`^arn:aws:secretsmanager:${region}:\\d{12}:secret:[A-Za-z0-9/_+=.@-]+$`).test(runtimeSecretArn) ||
+  const account = environment?.account ?? "\\d{12}";
+  if (target.kind !== "rds" || !new RegExp(`^arn:aws:secretsmanager:${region}:${account}:secret:[A-Za-z0-9/_+=.@-]+$`).test(runtimeSecretArn) ||
       !/^[A-Za-z0-9-]{32,64}$/.test(versionId)) fail("TENANT_POSTGRES_APPLICATION_BINDING");
   return Object.freeze({
     environment: Object.freeze({
@@ -199,9 +208,9 @@ async function verifyMigrations(client) {
  * SQL adapter for an existing tenant target. Local keeps its configured PostgreSQL
  * credentials; private RDS requires the exact reviewed instance and CA.
  */
-export function createTenantPostgresAdapter({ target: input, localPassword, localSsl, databaseUrl, ca,
-  createClient = config => new Client(config) }) {
-  const target = bindTarget(input);
+export function createTenantPostgresAdapter({ target: input, localPassword, localSsl, databaseUrl, ca, environment = unscoped,
+  createClient = openTenantPostgresClient }) {
+  const target = bindTarget(input, environment);
   let password;
   let ssl = false;
   if (target.kind === "local") {

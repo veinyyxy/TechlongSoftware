@@ -3,6 +3,7 @@ import {
   type DeploymentProfileKey,
 } from "./profiles.ts";
 import { matchesFirstOpenSecondSlotEnvironment, type FirstOpenSecondSlotApproval } from "./execution/first-open-second-slot.ts";
+import type { FirstOpenEnvironmentScope } from "../../ops/platform-hosting-v1/first-open-environment.ts";
 
 export type DeploymentEnvironmentKind = "aws_sandbox" | "aws_production";
 export type DeploymentEnvironmentStatus = "active" | "inactive";
@@ -13,6 +14,7 @@ export const AWS_SANDBOX_MONTHLY_BUDGET_CENTS = 5_000;
 export const AWS_SANDBOX_LEGACY_MONTHLY_BUDGET_CENTS = 1_000;
 
 export interface DeploymentEnvironmentPolicy {
+  firstOpenEnvironment?: FirstOpenEnvironmentScope;
   budgetLimitCents: number;
   ttlSeconds: number;
   maxCells: number;
@@ -107,6 +109,8 @@ export function parseDeploymentEnvironmentPolicy(
     return null;
   }
   return {
+    ...(policy.firstOpenEnvironment !== null && typeof policy.firstOpenEnvironment === "object" && !Array.isArray(policy.firstOpenEnvironment)
+      ? { firstOpenEnvironment: policy.firstOpenEnvironment as FirstOpenEnvironmentScope } : {}),
     budgetLimitCents: Number(policy.budgetLimitCents),
     ttlSeconds: Number(policy.ttlSeconds),
     maxCells: Number(policy.maxCells),

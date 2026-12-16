@@ -1,5 +1,7 @@
 # SaaS 平台 AWS 常驻部署与整套删除
 
+**现行开通状态。** 正式业务调用链、逐单清理权限、失败开通资源核销、付款草稿恢复及正式租户收款固定版本消费通过本机离线验证。生命周期分离已完成离线验收。真实 AWS 部署和镜像发布保持暂停，旧上线与退役回执保留。 [双环境动态租户隔离](saas-platform-deployment-tenant-opening-separation-change.md#separation-dynamic-tenant-isolation) · [本地检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
+
 **2026-12-08（温尼伯）｜六项审核修复已通过离线验收。** 同名栈和共享 Gateway 冲突会在写入前拦截。初始化、ECR 目标绑定及验收会话续发沿用每环境目标材料。 [审核修复证据](saas-first-open-ecs-migration-plan.md#platform-portability-review-fixes-20261208)
 
 **2026-12-08（温尼伯）｜每环境目标配置已接入，五组离线验收通过。** 命令见 [5.0 目标配置、部署和删除](#50-目标配置部署和删除)。此前 Sandbox 的命令和回执集中保存在后续小节。T4.3 正式逐库切换保持暂停。 [验收记录](saas-first-open-ecs-migration-plan.md#platform-deployment-portability-20261208)
@@ -145,9 +147,70 @@ node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.m
 | `mode`、`account`、`region`、`environment`、`prefix`、`principalArn` | 首次安装用 `install`，两个栈名都必须空闲。预览会逐个列出已占用的栈名和物理 ID。已安装环境用 `update`，写入基础设施回执的 `environment.stackId`、`environment.cellStackId` 到 `stackIds.platform` 和 `stackIds.cell`。计划按准确栈 ID 回读两份 Original、物理资源、RoleARN 和模板摘要。`names` 可覆盖资源默认名称。 |
 | `roles`、`coordinationTableId` | 环境管理员先准备平台与 Cell 的 CloudFormation 执行角色、Web ECS 执行角色和协调表。表的分区键为字符串 `operationKey`。默认表名为 `<prefix>-operations`，可用 `names.coordination` 覆盖。使用表的 `TableId`，部署、控制库初始化和删除共享同一把环境锁。 |
 | `network` | 网络管理员提供 VPC、IGW 和两个实际可用区，选择四段互不重叠的 CIDR。脚本创建专用应用公网子网及 RDS 私有子网。如果复用外部应用路由表，填写 `applicationRouteTableId`，并逐个提供已关联 Gateway Endpoint 的 `id`、`policySha256`。缺少关联时计划报告 `GATEWAY_ASSOCIATION_REQUIRED`。部署和删除预览使用平台栈的实际端点 ID 核对全部关联。平台持有的端点若关联其他路由表，预览列出全部关联，删除执行遇到同一冲突时在变更前停止。 |
-| `edge` | DNS 和证书管理员提供公网 Hosted Zone、签发的 ACM 证书及 ALB 信任存储。证书需同时覆盖 `domain` 和 `*.tenantDomain`。模板和网站验收使用同一 `domain`，部署计划检查该域的 A 或 CNAME 记录归属。 |
+| `edge` | 填写 `zoneName`、平台 `domain` 和租户通配符基域 `tenantDomain`。首次准备时 `hostedZoneId`、`certificateArn` 可填 `null`。公网证书需覆盖 `domain` 和 `*.tenantDomain`。旧 `trustStoreArn` 只用于历史资源归属核对。 |
 | `repository`、`release`、`publication` | 镜像管理员在目标账号和区域准备私有 ECR。准备部署时填 `release.image`（完整 `仓库@sha256:…`）和 `release.sourceCommit`。GitHub Actions 直推使用 `publication.environment`、`publication.roleArn`，发布绑定从同一份 `target.json` 派生。部署计划读取准确镜像摘要，并模拟目标 ECS 执行角色的拉取权限。 |
-| `rds`、`control` | 环境管理员提供目标区域 KMS、官方 RDS 区域 CA 文件摘要及 CA 的固定版本 Secret。基础设施完成后，从回执取 `environment.rds.host`，填入 `control.host`。`control.database` 为 `techlong_control`。`control.logins.web` 和 `control.logins.stripe` 各有 `role`、`arn`、`jsonKey`、`versionId`，使用客户管理密钥时补 `kmsKeyArn`。私密值留在 Secret 或私有进程环境中。 |
+| `rds`、`control` | 环境管理员提供目标区域 KMS。首次准备时 `rds.ca.pin.arn`、`rds.ca.pin.versionId` 和待确认的 `rds.ca.sha256` 可填 `null`，`rds.ca.pin.jsonKey` 填 `pem`。控制库取基础设施独立回读的 `environment.rds.host`，可省略 `control.host`，显式值必须匹配。`control.database` 为 `techlong_control`。`control.logins.web` 和 `control.logins.stripe` 各有 `role`、`arn`、`jsonKey`、`versionId`，使用客户管理密钥时补 `kmsKeyArn`。私密值留在 Secret 或私有进程环境中。 |
+| `firstOpen` | 可选的开通候选输入。使用同一目标文件登记固定的租户 ECR 镜像、已准备的 Web 与开通角色、协调所需的归属表、固定基线桶、控制签名公钥 Secret 版本和支付公钥。配置这一节时补齐 `control.logins.reader` 与 `control.logins.writer` 固定版本。实际栈 ID、网络和 RDS 归属由部署回读登记。逐单绑定写入和完整链待验时，模板保持 Web 开通开关关闭。 |
+
+#### 第 0 步准备域名、证书和区域 CA
+
+复制目标样例到材料目录，按上表填写目标环境和域名。登录同一 AWS Profile。`foundation:prepare` 默认只读，核对 STS 身份、公有托管区、ACM 公共证书和目标区域的 AWS 官方 RDS CA。计划逐项输出复用、创建、费用和人工操作。带 `--apply` 执行同一批计划，可额外传 `--approve` 与输出的 `approval` 做准确摘要比对。
+
+```powershell
+$Materials = '.\aws_deploy_materials\'
+$DeployProfile = 'techlong-sandbox-user'
+npm.cmd run foundation:prepare -- "$Materials" --profile "$DeployProfile"
+npm.cmd run foundation:prepare -- "$Materials" --profile "$DeployProfile" --apply
+npm.cmd run foundation:config -- "$Materials"
+```
+
+执行参数及结果：
+
+| 项目 | 用法 |
+|---|---|
+| 材料目录 | 放置 `target.json`，每套环境使用自己的目录。`--profile` 选择具备目标权限的 AWS CLI Profile。 |
+| `--apply`、可选 `--approve <SHA-256>` | 使用同目录 `foundation-prepare.plan.json` 的目标、身份、已预览资源和材料摘要。若这些输入在执行前变化，先看诊断再重新预览。 |
+| `FOUNDATION_PREPARE_WAITING_FOR_DNS_OR_ACM` | 按 `manual` 在父区 DNS 添加 NS，或在当前权威 DNS 添加 ACM 指定的 CNAME，再重复原 `--apply`。ACM 签发和目标 Route 53 委派均通过后才回填。既有 DNS 记录保持原值，冲突时单列。等待期间保留原计划和当批 journal。 |
+| `FOUNDATION_PREPARE_READY`、`FOUNDATION_PREPARE_ALREADY_READY` | 托管区 ID、公网证书 ARN、RDS CA Secret ARN 与版本及 CA SHA-256 已独立回读。工具备份原始 `target.json` 并回填。`foundation-prepare.receipt.json` 供部署配置和删除预览使用。 |
+| 中断或写入结果不明 | 继续使用原材料目录及已批 `--apply`。入口先按准确名称、调用标识、标签和版本回读；结果仍不明时报告到具体操作，防止重复申请或覆盖。保留 `foundation-prepare.<approval>.journal.json`。 |
+
+租户管理身份使用程序生成的独立 TLS 私钥和证书。两项分别保存为 `management_tls_private_key` 和 `management_tls_certificate`，与业务字段复用同一个租户运行 Secret。ECS 固定到同一版本。平台从受信任的逐单绑定读取证书指纹，在私网 9443 验证证书域名、有效期和已解析的任务地址。托管区和 ACM 用于公网 HTTPS。开通 JWT Secret 保存 `signingPrivateKeyPem` 和 `signingPublicKeyPem`。原 HMAC 派生、`foundation-trust-ca.pem`、`foundation-trust.json` 与 S3 CA 对象版本归入历史记录。 [当前验收进度](saas-first-open-ecs-migration-plan.md#independent-tls-portable-first-open)
+
+### 正式 Web 付款与首开材料
+
+1. 在同一个 `target.json` 的 `firstOpen.stripe` 指定 `secretKey` 和 `webhookSecret`，各用 `arn`、`jsonKey`、`versionId` 引用固定 Secret。`stripePublishableKey` 决定 test 或 live 模式。实际值由 ECS 注入，仅付款专用处理器可读取。Stripe 的回调地址使用本环境公开域名的 `/api/stripe/webhook`。Web 和回调继续使用各自的控制库角色。
+2. 按下文的 `prepare-platform-control.mjs plan/apply` 获得控制库回执。配置 Stripe 时，该入口安装 `platform_first_purchase` 的受限函数，换连接核对函数正文和授权，并把 `portablePurchaseSha256` 写入回执。已有环境须先具备 `0015–0016` 账本和四个运行身份，此后可单独追加付款函数或复用已经校验的函数。Web 发布预览缺此证明时会停止。
+3. `firstOpen.installation` 只接收环境级版本和授权引用。填写 `baselineVersions`、`control`、`bootstrapLogin`、`bootstrapSeed`、`mediaRoleBoundaryArn`、`tenantExecutionRoleBoundaryArn`、`cleanup` 和 `tenantPayment`。两份 IAM 边界各有固定职责。`tenantPayment` 的测试模式固定本环境获批的测试 Secret，正式模式查询同环境同工作区的有效授权。付款回调登记作业，管理员批准时冻结执行范围，物理绑定由领取后的真实资源回读登记。
+4. 保持 `foundation:prepare`、`foundation:config` 和 `deploy.mjs plan/apply` 的材料目录与 Profile 用法。开启自动开通时，控制库入口追加 `0017–0020` 并独立回读。已有 `0017–0018` 时只追加尚未应用的迁移。零客户订单即可安装。Web 发布前按实际 RoleId、信任策略、自建托管策略的默认版本、CloudFormation 执行角色补件及两份权限边界回读。缺证或实际策略与候选发生变化时停止发布。Web 任务的受控 IAM 策略由同一生成器拆分，避免超出单文档及角色内联容量。 [IAM 生成器](../ops/aws-sandbox/first-open-web-iam-candidate.mjs) · [本轮检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-lifecycle-separation)
+
+**付款草稿恢复。** 已有环境仍通过 `prepare-platform-control.mjs plan/apply` 预览并审定付款目录的增量升级。只有新目录独立回读后签发的 `portablePurchaseSha256` 可用于带草稿恢复的 Web 发布。旧订单及现有权限边界保留。创建或附加失败时，在原草稿十分钟内用同一套餐及配置重新提交。超时、旧草稿缺摘要或凭据与请求发生变化时保留待核对。 [设计与验收](saas-platform-deployment-tenant-opening-separation-change.md#separation-checkout-draft-recovery)
+
+正式租户收款由工作区所有者通过同源 `/api/workspaces/<workspaceId>/tenant-payment-authorization` 查询和确认。批准的账号内凭据管理端先核定租户自己的收款材料和固定版本，发布规定的环境、工作区、所有者、使用模式及版本标签。应用通过确定性名称读取元数据。`POST` 提交本次所有者确认，`DELETE` 携带 `GET` 或 `POST` 返回的 `ETag`。本入口不接收租户提交的 ARN、版本或 Secret 值。 [授权实现](../ops/platform-hosting-v1/tenant-payment-authorization.ts)
+
+获准后，开通子进程按本环境、工作区及审批时点读取准确的 Secret 版本。它在读取前后和写入租户运行 Secret 前复核授权，失效或版本不符时停止。付款凭据留在子进程和该租户的运行 Secret 中。 [验收与边界](saas-platform-deployment-tenant-opening-separation-change.md#separation-tenant-payment-fixed-version)
+
+删除预览另外盘点平台部署后动态创建的租户工作负载栈、媒体栈和执行角色栈，核对物理 ARN、Cell、实例、部署标记和 CloudFormation 角色。发现本平台仍有归属已核实的租户栈或归属不明的同名前缀资源时，整套删除在首次破坏性写入前停止。具体发现项列入待退役清册。
+
+### 租户管理 TLS 固定版本轮换
+
+部署操作员入口接收现行环境绑定、租户和操作员身份、准确堆栈和 ECS 服务、原始模板 SHA-256、当前 Secret ARN／版本／证书指纹，以及一个独立候选版本 ID。对于专属执行角色，计划还携带 `executionRole.fence` 及 `executionRole.role` 的准确回执。批准摘要使用规范化 JSON 的 SHA-256。`prepare` 在同一个 Secret 暂存候选，业务键值和 `AWSCURRENT` 标签保持原值。`activate` 先独立核对执行角色及原版本，再临时允许同一 ARN 的两个版本。只有角色回读通过才更新任务定义。旧任务排空后移除旧版本权限并回读。`rollback` 以同样次序恢复原版本。`READY` 或 `ALREADY_READY` 回执包含当前角色和版本，可作后续轮换输入。`PENDING` 表示可继续用原命令回读，`UNCONFIRMED` 时先核对栈和角色状态。初次开通记录保留。 [轮换入口](../scripts/rotate-tenant-management-tls.ts) · [操作计划字段](../ops/platform-hosting-v1/tenant-management-tls-aws.ts)
+
+### 单租户退役
+
+以已获准的清理身份和私有 TLS 控制库连接，从准确实例编号生成清单。数据库身份需要能担任已核实的该租户数据库所有者。预览不写入，执行检查批准摘要和实际状态。流程先锁定该租户的业务状态，排空并移除专属工作负载、数据库和角色、对象前缀及独占 Secret。Secret 使用七天恢复期，恢复期内显示待核销，在同一批准清单下独立确认消失后才结案。
+
+```powershell
+node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.mjs tenant '<appInstanceId>' plan --config '<deploy.json>' --profile '<cleanup-profile>' --out '<plan.json>'
+node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.mjs tenant '<appInstanceId>' apply --config '<deploy.json>' --profile '<cleanup-profile>' --plan '<plan.json>' --approve '<SHA256>' --evidence '<证据目录>'
+```
+
+```powershell
+node --experimental-strip-types scripts/rotate-tenant-management-tls.ts prepare $plan $approvedSha256 $profile | Set-Content -LiteralPath $receipt -Encoding utf8
+node --experimental-strip-types scripts/rotate-tenant-management-tls.ts activate $plan $approvedSha256 $profile $receipt
+node --experimental-strip-types scripts/rotate-tenant-management-tls.ts rollback $plan $approvedSha256 $profile $receipt
+```
+
+本步骤全新建时新增基础费用约 **USD 0.90/月**，包括首次 25 个内的一个标准公有托管区 USD 0.50 和一个 RDS CA Secret USD 0.40。公网 ALB 所用 ACM 公共证书无额外费用。DNS 查询、域名注册、Secrets Manager 请求、S3 和 KMS 用量单列。 [Route 53](https://aws.amazon.com/route53/pricing/) · [Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/) · [ACM](https://aws.amazon.com/certificate-manager/pricing/) · [基础运行月费](saas-first-open-shared-alb-rds-change.md#cost)
 
 **第 1 步生成配置并准备基础设施。** 在仓库根目录使用下面的短命令。`plan` 汇总目标资源、前置缺项和逐栈差异，`apply` 只执行已审定的计划。首次完成基础设施时，`ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED` 表示已到控制库检查点，退出码为 2。
 
@@ -164,6 +227,8 @@ node --experimental-strip-types "$Ops/deploy.mjs" apply --config "$Config" --pro
 ```
 
 已批准的首次安装中断后，仍用原配置、计划和摘要执行 `apply`。入口按该摘要核对对应变更集、物理栈 ID、模板和执行状态，确认已完成的创建步骤直接回读；仍待执行的原变更集沿用原审批。变更集归属或前次写入状态无法确认时，结果保留待核对状态。
+
+更新旧平台时，计划列出退役的 8443 监听器、跨栈出口和网络变化。先停止旧开通并核对在途任务，迁走仍依赖旧管理监听器的租户规则。工具检查导入方和监听器规则，遇到仍启用的旧开通、外部导入或活跃旧规则会报告阻塞。符合退役条件时，先更新 Cell 移除导入，再更新平台。旧 Trust Store 及其材料按实际依赖和独占归属单列处置。
 
 **第 2 步准备控制库。** 用实际栈 ID 将 `target.json` 切到 `update`，填入 `control`。控制库操作者从获批私网来源运行以下命令。`TECHLONG_PLATFORM_RDS_CA_FILE` 指向本轮区域 CA，`TECHLONG_PLATFORM_CONTROL_ADMIN_RDS_URL` 从私有进程环境读取目标管理员连接，要求 `sslmode=verify-full`。Web 和 Stripe 运行账号的 Secret 预先固定到实际版本，初始化时使用独立的 24–128 位字母、数字、下划线或连字符密码。`TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN` 由操作者私下生成 32 个随机字节并转换成 64 个小写十六进制字符。首次初始化用它为合成订单创建四小时验收会话，数据库只保存哈希。Web 验收在私有环境变量 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE` 中使用同一会话的 `saas_session=<token>`。
 
@@ -221,15 +286,29 @@ node --experimental-strip-types "$Ops/delete-platform.mjs" plan --config "$Delet
 node --experimental-strip-types "$Ops/delete-platform.mjs" apply --config "$DeleteConfig" --profile "$DeleteProfile" --plan "$DeletePlan" --approve $ApprovedDelete --evidence "$Evidence"
 ```
 
-逐项查看 `independentInventory`、`retained`、`remaining` 和 `blockers`。`DELETION_VERIFIED` 需要再次确认获批目标的状态和外部共享资源。部署失败的处理由部署工具回读本次结果与原 Web，独立删除入口只接受自己的计划。 [离线验收源文件](../tests/platform-deployment-portability.test.mjs)
+逐项查看 `independentInventory`、`retained`、`remaining` 和 `blockers`。保留材料目录里的准备回执并用上面的短命令生成删除配置。回执中的独占 Hosted Zone、证书、Trust Store 和本次创建的验证记录由删除预览复核实际标签、归属和引用后纳入范围。共享资源保留；无法完整枚举消费者的 RDS CA Secret 单列为保留。`DELETION_VERIFIED` 需要再次确认获批目标的状态和外部共享资源。部署失败的处理由部署工具回读本次结果与原 Web，独立删除入口只接受自己的计划。 [离线验收源文件](../tests/platform-deployment-portability.test.mjs)
 
 | 改动文件 | 职责 |
 |---|---|
+| [`prepare-foundation.mjs`](../ops/platform-hosting-deploy-v1/prepare-foundation.mjs) · [`foundation-prepare-cloud.mjs`](../ops/platform-hosting-deploy-v1/foundation-prepare-cloud.mjs) · [`foundation-prepare-receipt.mjs`](../ops/platform-hosting-deploy-v1/foundation-prepare-receipt.mjs) | 目标前置准备、批次确认、固定引用回填及归属回执。 |
 | [`build-permanent-foundation-config.mjs`](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) · [`permanent-target.mjs`](../ops/platform-hosting-deploy-v1/permanent-target.mjs) · [`permanent-target-cloud.mjs`](../ops/platform-hosting-deploy-v1/permanent-target-cloud.mjs) | 目录入口、目标身份与资源命名、前置资源读证。 |
 | [`permanent-cli.mjs`](../ops/platform-hosting-deploy-v1/permanent-cli.mjs) · [`permanent-deploy.mjs`](../ops/platform-hosting-deploy-v1/permanent-deploy.mjs) · [`permanent-cloud.mjs`](../ops/platform-hosting-deploy-v1/permanent-cloud.mjs) · [`permanent-acceptance.mjs`](../ops/platform-hosting-deploy-v1/permanent-acceptance.mjs) | 计划绑定、环境互斥、两栈差异、固定发布和 Web 回读。 |
 | [`first-open-shared-install-candidate.mjs`](../ops/aws-sandbox/first-open-shared-install-candidate.mjs) · [`first-open-shared-dedicated-network.mjs`](../ops/aws-sandbox/first-open-shared-dedicated-network.mjs) · [`first-open-rds-candidate.mjs`](../ops/aws-sandbox/first-open-rds-candidate.mjs) · [共享 RDS](../lib/deployments/execution/first-open-shared-rds.mjs) · [共享媒体](../lib/deployments/execution/first-open-shared-media.mjs) | 参数化同一 VPC 下的应用及私网、ALB、RDS、Cell 输出和共享媒体。 |
 | [`prepare-platform-control.mjs`](../ops/platform-hosting-deploy-v1/prepare-platform-control.mjs) · [`apply-reviewed-first-open-rds-0014.ts`](../scripts/apply-reviewed-first-open-rds-0014.ts) · [`ingress.mjs`](../ops/platform-hosting-v1/ingress.mjs) · [`rds-ca.mjs`](../ops/platform-hosting-v1/rds-ca.mjs) · [`control-database.mjs`](../ops/platform-hosting-v1/control-database.mjs) | 初始化和独立回读、迁移、Web Host 和目标区域证书。 |
 | [`delete-platform.mjs`](../ops/platform-hosting-deploy-v1/delete-platform.mjs) · [`platform-delete-inventory.mjs`](../ops/platform-hosting-deploy-v1/platform-delete-inventory.mjs) · [`platform-delete-drain.mjs`](../ops/platform-hosting-deploy-v1/platform-delete-drain.mjs) | 独立删除身份、目标归属、共享关联和资源排空。 |
+
+<a id="failed-first-open-retirement"></a>
+### 失败开通资源核销
+
+失败单使用准确的开通执行编号。控制库先通过独立的控制库准备流程具备 `0021`。操作身份使用目标配置内的独立清理身份，按单租户退役章节准备获准的私有 TLS 连接和区域 CA。清单里只有本单专属资源，保留共享实例、桶和其他租户。下面展示工具用法，当前真实部署、发布和核销继续暂停。
+
+```powershell
+$Delete = "ops/platform-hosting-deploy-v1/delete-platform.mjs"
+node --experimental-strip-types $Delete failed-first-open $ExecutionId plan --config "$Materials/deploy.json" --profile $CleanupProfile --out "$Materials/failed-open-plan.json"
+node --experimental-strip-types $Delete failed-first-open $ExecutionId apply --config "$Materials/deploy.json" --profile $CleanupProfile --plan "$Materials/failed-open-plan.json" --approve $ApprovedSha256
+```
+
+`$ExecutionId` 是失败单的 `exec_...`；`$CleanupProfile` 对应该环境的清理身份；`$ApprovedSha256` 来自审定的完整预览。预览列出查无、待删和未核实项目。运行中、激活结果不明、归属发生变化的项目保持阻塞。Secret 七天恢复期、写入回包丢失及删除中的栈均可用原清单复查；若协调表仍为 `ACTIVE`，先核对先前执行状态，工具保留原锁。 [验收与边界](saas-platform-deployment-tenant-opening-separation-change.md#separation-failed-first-open-retirement)
 
 ### 5.1 准备 AWS 身份、发布镜像、协调表和配置（Sandbox 历史用法）
 

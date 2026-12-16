@@ -21,9 +21,9 @@ const postgresIdentifierPattern = /^[a-z][a-z0-9_]{0,62}$/;
 const sha256Pattern = /^[a-f0-9]{64}$/;
 const idempotencyKeyPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
 const secretRefPattern =
-  /^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:techlong\/sandbox\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*-[A-Za-z0-9]{6}$/;
+  /^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:techlong\/[a-z0-9][a-z0-9-]{1,62}\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*-[A-Za-z0-9]{6}$/;
 const secretNamePattern =
-  /^techlong\/sandbox\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime$/;
+  /^techlong\/[a-z0-9][a-z0-9-]{1,62}\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime$/;
 const baselineArchivePattern =
   /^s3:\/\/[a-z0-9][a-z0-9.-]{1,62}\/_migration\/[A-Za-z0-9][A-Za-z0-9._/-]*\.dump$/;
 const baselineManifestPattern =
@@ -142,13 +142,13 @@ export async function deriveTenantResourceIdentity(
     productId: context.appInstance.productId,
     environmentId: context.environment.id,
     cellKey: context.environment.cellKey,
-  }, context.deployment.desiredPlan.resources.tenant.database);
+  }, context.deployment.desiredPlan.resources.tenant.database, context.environment.policy.firstOpenEnvironment?.environmentKey);
 }
 
 /** Shared immutable identity derivation; no ownership claim or provider call. */
 export async function deriveTenantResourceIdentityFromPlan(ownership: Pick<TenantResourceIdentity,
   "appInstanceId" | "workspaceId" | "productId" | "environmentId" | "cellKey">,
-  plannedDatabase: Pick<TenantResourceIdentity, "databaseName" | "roleName">) {
+  plannedDatabase: Pick<TenantResourceIdentity, "databaseName" | "roleName">, environmentKey = "sandbox") {
   const stableIdentityHash = await sha256Hex(ownership);
   const token = `${stableStem(ownership.appInstanceId)}_${stableIdentityHash.slice(0, 10)}`;
   // The immutable deployment plan is the audit source of truth for physical
@@ -162,7 +162,7 @@ export async function deriveTenantResourceIdentityFromPlan(ownership: Pick<Tenan
     ...ownership,
     databaseName: plannedDatabase.databaseName,
     roleName: plannedDatabase.roleName,
-    secretName: `techlong/sandbox/tenant/${token}/runtime`,
+    secretName: `techlong/${environmentKey}/tenant/${token}/runtime`,
     stableIdentityHash,
   };
   assertIdentity(identity);
@@ -492,6 +492,7 @@ function assertSecretReceipt(
       "secretRef",
       "ownershipMarker",
       "versionRef",
+      ...(receipt.managementTlsFingerprintSha256 !== undefined ? ["managementTlsFingerprintSha256"] : []),
     ],
     "Tenant secret receipt",
   );
@@ -501,7 +502,8 @@ function assertSecretReceipt(
   if (
     !["created", "already_exists"].includes(receipt.outcome) ||
     receipt.ownershipMarker !== fence.ownershipMarker ||
-    !receipt.versionRef
+    !receipt.versionRef ||
+    (receipt.managementTlsFingerprintSha256 !== undefined && !sha256Pattern.test(receipt.managementTlsFingerprintSha256))
   ) {
     throw new TenantDatabaseLifecycleError(
       "TENANT_SECRET_RECEIPT_INVALID",

@@ -1,4 +1,4 @@
-import { FIRST_ONBOARDING_HOLD_AT, FIRST_ONBOARDING_PREFIX, type FirstOnboardingReview } from "../first-onboarding.ts";
+import { eligibleFirstOpenEnvironment, FIRST_ONBOARDING_HOLD_AT, FIRST_ONBOARDING_PREFIX, type FirstOnboardingReview } from "../first-onboarding.ts";
 import type { InstanceBinding, InstanceReleaseObservation, SoftwareRelease } from "../releases/contract.ts";
 import type { ClaimedDeploymentJob, DeploymentExecutionContext } from "./contracts.ts";
 import type { EcsFirstOpenApproval } from "./ecs-first-open.ts";
@@ -103,7 +103,7 @@ export const COMPLETE_ECS_FIRST_OPEN = `WITH ${request}, locked AS MATERIALIZED 
     AND d.status='verifying' AND d.current_step='control_verify' AND d.ready_at IS NULL
     AND d.plan_hash=i.req#>>'{jobPayload,scope,planHash}' AND d.configuration_hash=i.req#>>'{jobPayload,scope,configurationHash}'
     AND d.desired_plan::jsonb=i.req->'desiredPlan' AND d.environment_id=i.req#>>'{jobPayload,scope,environmentId}'
-    AND d.mode='aws_sandbox' AND d.driver='aws_ecs_cell' AND d.workflow_version='v1' AND d.cell_key='cell-sandbox-1'
+    AND d.mode=e.kind AND d.driver='aws_ecs_cell' AND d.workflow_version='v1' AND d.cell_key=e.cell_key
     AND d.deployment_profile_key='standard-v1' AND d.artifact_ref=x.artifact_ref
     AND d.outputs::jsonb->>'stackId'=i.req#>>'{binding,stackId}' AND d.outputs::jsonb->>'stackOperation'='create'
     AND d.outputs::jsonb->>'workloadTemplateSha256'=i.req#>>'{binding,templateSha256}'
@@ -115,14 +115,14 @@ export const COMPLETE_ECS_FIRST_OPEN = `WITH ${request}, locked AS MATERIALIZED 
     AND NOT EXISTS (SELECT 1 FROM public.app_instance_deployments sibling WHERE sibling.app_instance_id=a.id AND sibling.id<>d.id)
     AND NOT EXISTS (SELECT 1 FROM public.deployment_jobs sibling WHERE sibling.deployment_id=d.id AND sibling.id<>j.id)
     AND a.status='pending' AND a.provisioning_source='payment_success' AND a.provisioned_at IS NULL AND a.access_url=''
-    AND a.slug || '.sandbox.techlong.cloud'=i.req#>>'{approval,hostname}'
+    AND a.slug || '.' || e.base_domain=i.req#>>'{approval,hostname}'
     AND a.tenant_key=i.req#>>'{jobPayload,scope,tenantKey}' AND a.product_id=i.req#>>'{jobPayload,scope,productId}'
     AND a.template_version_id=i.req#>>'{jobPayload,scope,templateVersionId}' AND a.template_version_id=s.template_version_id
     AND a.configuration_snapshot::jsonb=i.req->'configuration' AND s.instance_configuration::jsonb=a.configuration_snapshot::jsonb
     AND s.status='active' AND s.id=i.req#>>'{jobPayload,scope,subscriptionId}' AND s.plan_id=i.req#>>'{jobPayload,scope,planId}'
     AND s.deployment_profile_key='standard-v1' AND w.status='active'
-    AND e.key='aws-sandbox-ca-central-1' AND e.status='active' AND e.kind='aws_sandbox' AND e.apply_enabled=0
-    AND e.region='ca-central-1' AND e.cell_key='cell-sandbox-1' AND e.expected_account_id=i.req#>>'{jobPayload,scope,accountId}'
+    AND ${eligibleFirstOpenEnvironment("(i.req#>'{jobPayload,scope,environment}')")}
+    AND e.expected_account_id=i.req#>>'{jobPayload,scope,accountId}' AND e.region=i.req#>>'{binding,region}'
     AND r.generation=1 AND r.owner_deployment_id=d.id AND r.created_by_deployment_id=d.id AND r.lifecycle_status='verified'
     AND r.stable_identity_hash=i.req#>>'{fence,stableIdentityHash}' AND r.workspace_id=a.workspace_id AND r.product_id=a.product_id
     AND r.environment_id=e.id AND r.cell_key=e.cell_key AND r.ownership_marker=i.req#>>'{fence,ownershipMarker}'
@@ -243,7 +243,7 @@ async function completionRequest(input: EcsFirstOpenCompletionInput, child?: Web
 
   const binding: InstanceBinding = {
     instanceId: scope.appInstanceId, workspaceId: scope.workspaceId, productId: scope.productId, environmentId: scope.environmentId,
-    accountId: scope.accountId, region: "ca-central-1", stackId: runtime.stackId, initialized: true, status: "active",
+    accountId: scope.accountId, region: scope.environment?.region ?? "ca-central-1", stackId: runtime.stackId, initialized: true, status: "active",
     sourceRepository: release.source.repository, imageRepository: release.image.repository, runtimePlatform: release.image.runtimePlatform,
     applicationPort: release.compatibility.applicationPort, clientApiVersion, desiredCount: runtime.desiredCount,
     templateSha256: runtime.templateSha256, configurationSha256: runtime.configurationSha256, stateRevision: 0,

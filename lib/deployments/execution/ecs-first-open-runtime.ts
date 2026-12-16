@@ -1,7 +1,9 @@
-import { CLAIM_FIRST_ONBOARDING, SELECT_FIRST_ONBOARDING, type FirstOnboardingReviewRow } from "../first-onboarding.ts";
+import { CLAIM_FIRST_ONBOARDING, eligibleFirstOpenEnvironment, SELECT_FIRST_ONBOARDING, type FirstOnboardingReviewRow } from "../first-onboarding.ts";
 import type { SoftwareRelease } from "../releases/contract.ts";
 import { createEcsFirstOpenCompletion, type WebChildFirstOpenReceipt } from "./ecs-first-open-completion.ts";
-import type { EcsFirstOpenApproval, EcsFirstOpenPorts } from "./ecs-first-open.ts";
+import type { EcsFirstOpenApproval, EcsFirstOpenPorts, FirstOpenBoundResources } from "./ecs-first-open.ts";
+import { canonicalJson, sha256Hex } from "./hash.ts";
+import { LIFECYCLE_FIRST_OPEN_VERSION } from "../first-open-approval-snapshot.ts";
 
 const READ_APPROVAL = `SELECT opened.id AS "executionId", opened.approved_by AS "approvedBy",
   opened.approved_at AS "approvedAt", opened.job_id AS "jobId", instance.id AS "instanceId",
@@ -57,10 +59,36 @@ const READ_WEB_CHILD_APPROVAL = READ_APPROVAL.replace(
   "opened.dispatch_task_arn = $2 AND opened.dispatch_task_definition_arn = $3",
   `opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $2 AND opened.dispatch_host_task_definition_arn = $3
     AND opened.dispatch_child_pid = $4 AND opened.dispatch_child_token_sha256 = $5`);
+const READ_BOUND_WEB_CHILD_APPROVAL = READ_WEB_CHILD_APPROVAL
+  .replace("instance.slug || '.sandbox.techlong.cloud'", "instance.slug || '.' || e.base_domain")
+  .replace("WHERE opened.id", `JOIN app_instance_deployments d ON d.id=opened.deployment_id AND d.app_instance_id=instance.id
+    JOIN deployment_environments e ON e.id=d.environment_id AND d.cell_key=e.cell_key
+    JOIN deployment_jobs j ON j.id=opened.job_id AND j.deployment_id=d.id AND j.payload::jsonb#>'{scope,environment}'=$6::jsonb
+    WHERE opened.id`)
+  .concat(" AND " + eligibleFirstOpenEnvironment("($6::jsonb)"));
 const CLAIM_WEB_CHILD_APPROVED = CLAIM_APPROVED.replace(
   "opened.dispatch_task_arn = $19", "opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $19")
   .replace("opened.dispatch_task_definition_arn = $24",
     "opened.dispatch_host_task_definition_arn = $24 AND opened.dispatch_child_pid = $25 AND opened.dispatch_child_token_sha256 = $26");
+const CLAIM_LIFECYCLE_WEB_CHILD_APPROVED = CLAIM_WEB_CHILD_APPROVED.replace("WHERE opened.id = $2", `JOIN app_instance_deployments ordered
+      ON ordered.id = opened.deployment_id AND ordered.app_instance_id = opened.instance_id AND ordered.purchase_order_id = opened.purchase_order_id
+    JOIN subscription_purchase_orders purchase ON purchase.id = opened.purchase_order_id
+    JOIN payment_records payment ON payment.id = purchase.payment_record_id AND payment.workspace_id = purchase.workspace_id
+      AND payment.subscription_id = purchase.subscription_id
+    WHERE opened.binding_version = '${LIFECYCLE_FIRST_OPEN_VERSION}' AND opened.environment_id = $14
+    AND opened.environment_binding_sha256 = $27
+    AND opened.approved_scope = jsonb_build_object('jobId', $1::text, 'workspaceId', $11::text, 'deploymentId', $5::text,
+      'appInstanceId', $10::text, 'environmentId', $14::text, 'planHash', $8::jsonb->>'planHash',
+      'configurationHash', $8::jsonb->>'configurationHash', 'artifactRef', $8::jsonb->>'artifactRef')
+    AND purchase.workspace_id = $11 AND purchase.subscription_id = $12 AND purchase.plan_id = $16
+    AND purchase.template_version_id = $17 AND purchase.configuration_snapshot::jsonb = $6::jsonb
+    AND purchase.product_id = $9::jsonb#>>'{payload,scope,productId}' AND purchase.order_type = 'new_subscription'
+    AND purchase.status = 'paid' AND purchase.completed_at IS NOT NULL AND payment.status = 'paid' AND payment.paid_at IS NOT NULL
+    AND payment.amount = purchase.amount AND payment.currency = purchase.currency AND payment.provider = purchase.provider
+    AND payment.provider_payment_id = purchase.provider_payment_id
+    AND opened.id = $2`)
+  .replace("FOR SHARE OF opened, actor", "FOR SHARE OF opened, actor, ordered, purchase, payment")
+  .replace("AND EXISTS (SELECT 1 FROM approval)", "AND e.admission_state = 'open' AND EXISTS (SELECT 1 FROM approval)");
 const WRITE_WEB_CHILD_EVENT = WRITE_EVENT.replace(
   "opened.dispatch_task_arn = $3", "opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $3")
   .replace("opened.dispatch_task_definition_arn = $10",
@@ -70,28 +98,32 @@ const stepSequence = { database_initialization: 4, api_deployment: 6, self_check
 
 type TaskSettings = Pick<EcsFirstOpenApproval, "writeBefore" | "baselineDigest" | "databaseSchemaVersion" | "dnsTarget">;
 
-/** Bind the existing task entry to an injected database and task identity. */
-export function createEcsFirstOpenTaskPorts(input: TaskSettings & {
+type TaskPortInputs = TaskSettings & {
   db: ApplicationDatabase;
   readDb: ApplicationDatabase;
   taskArn: string;
   taskDefinitionArn: string;
   webChild?: Omit<WebChildFirstOpenReceipt, "taskArn" | "taskDefinitionArn">;
+  environment?: EcsFirstOpenPorts["environment"];
+  approvalLifecycle?: true;
   signal?: AbortSignal;
-  management: EcsFirstOpenPorts["management"];
-  reader: EcsFirstOpenPorts["reader"];
-}): EcsFirstOpenPorts {
-  const { db, readDb, taskArn, taskDefinitionArn, management, reader, writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget,
-    webChild, signal } = input;
+};
+
+/** Bind approval, claim, events and activation to the attested task and control database. */
+export function createEcsFirstOpenControlPorts(input: TaskPortInputs): Omit<EcsFirstOpenPorts, keyof FirstOpenBoundResources> {
+  const { db, readDb, taskArn, taskDefinitionArn, writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget,
+    webChild, signal, environment, approvalLifecycle } = input;
   const child = webChild && { taskArn, taskDefinitionArn, ...webChild };
   const childArgs = child ? [child.pid, child.tokenSha256] : [];
+  if (approvalLifecycle && (!child || !environment)) throw Error("ECS_FIRST_OPEN_APPROVAL_SCOPE");
   return {
-    management,
-    reader,
+    environment, approvalLifecycle,
     ...(signal && { signal }),
     async readApproval(executionId) {
       signal?.throwIfAborted();
-      const row = await db.prepare(child ? READ_WEB_CHILD_APPROVAL : READ_APPROVAL).bind(executionId, taskArn, taskDefinitionArn, ...childArgs)
+      const sql = environment ? READ_BOUND_WEB_CHILD_APPROVAL : child ? READ_WEB_CHILD_APPROVAL : READ_APPROVAL;
+      const row = await db.prepare(sql).bind(executionId, taskArn, taskDefinitionArn, ...childArgs,
+        ...(environment ? [canonicalJson(environment)] : []))
         .first<Omit<EcsFirstOpenApproval, keyof TaskSettings | "approvedAt"> & { approvedAt: number | string }>();
       if (!row) return null;
       const approvedAt = Number(row.approvedAt);
@@ -109,8 +141,10 @@ export function createEcsFirstOpenTaskPorts(input: TaskSettings & {
     async claimApproved(approval, sql, bindings) {
       signal?.throwIfAborted();
       if (sql !== CLAIM_FIRST_ONBOARDING) throw Error("ECS_FIRST_OPEN_CLAIM_QUERY");
-      const claim = await db.prepare(child ? CLAIM_WEB_CHILD_APPROVED : CLAIM_APPROVED).bind(...bindings, taskArn, approval.approvedBy,
-        approval.approvedAt, approval.reviewSha256, approval.releaseId, taskDefinitionArn, ...childArgs).first<{ jobId: string }>();
+      const statement = approvalLifecycle ? CLAIM_LIFECYCLE_WEB_CHILD_APPROVED : child ? CLAIM_WEB_CHILD_APPROVED : CLAIM_APPROVED;
+      const proof = approvalLifecycle && environment ? [await sha256Hex(environment)] : [];
+      const claim = await db.prepare(statement).bind(...bindings, taskArn, approval.approvedBy,
+        approval.approvedAt, approval.reviewSha256, approval.releaseId, taskDefinitionArn, ...childArgs, ...proof).first<{ jobId: string }>();
       return claim && { ...claim, executionId: approval.executionId };
     },
     lifecycle: {
@@ -124,4 +158,8 @@ export function createEcsFirstOpenTaskPorts(input: TaskSettings & {
       complete: createEcsFirstOpenCompletion({ db, readDb, child, signal }),
     },
   };
+}
+
+export function createEcsFirstOpenTaskPorts(input: TaskPortInputs & FirstOpenBoundResources): EcsFirstOpenPorts {
+  return { ...createEcsFirstOpenControlPorts(input), management: input.management, reader: input.reader };
 }

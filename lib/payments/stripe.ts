@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { sandboxCheckoutSessionIdFromUrl } from "../purchases/sandbox-first-purchase-config.ts";
+import { stripeCheckoutSessionIdFromUrl } from "../purchases/sandbox-first-purchase-config.ts";
 
 const STRIPE_API_BASE = "https://api.stripe.com/v1";
 const DEFAULT_SIGNATURE_TOLERANCE_SECONDS = 300;
@@ -71,23 +71,10 @@ export function hasStripePaymentConfiguration(): boolean {
   return hasStripeSecretKey() && Boolean(getStripeWebhookSecret());
 }
 
-export async function createStripeCheckoutSession(
-  input: StripeCheckoutSessionInput,
-  sandbox?: { testKey: string },
-): Promise<StripeCheckoutSession> {
-  const secretKey = sandbox ? sandbox.testKey : binding("STRIPE_SECRET_KEY");
-  if (!secretKey || (sandbox && !/^(?:sk|rk)_test_[A-Za-z0-9_]{8,}$/.test(secretKey))) {
-    throw new StripeGatewayError(
-      "STRIPE_NOT_CONFIGURED",
-      "在线支付尚未配置，请联系平台管理员。",
-      503,
-    );
-  }
-
+export function stripeCheckoutRequestBody(input: StripeCheckoutSessionInput, scoped: boolean): string {
   const body = new URLSearchParams();
   body.set("mode", "payment");
-  // The existing sandbox endpoint only supplies checkout.session.completed for this flow.
-  if (sandbox) body.set("payment_method_types[0]", "card");
+  if (scoped) body.set("payment_method_types[0]", "card");
   body.set("success_url", input.successUrl);
   body.set("cancel_url", input.cancelUrl);
   body.set("client_reference_id", input.checkoutId);
@@ -105,18 +92,37 @@ export async function createStripeCheckoutSession(
   const metadataKey = input.metadataKey ?? "payment_checkout_id";
   body.set(`metadata[${metadataKey}]`, input.checkoutId);
   body.set(`payment_intent_data[metadata][${metadataKey}]`, input.checkoutId);
+  return body.toString();
+}
+
+export async function createStripeCheckoutSession(
+  input: StripeCheckoutSessionInput,
+  scope?: { testKey: string } | { key: string; mode: "test" | "live"; verifyOrder?: boolean },
+): Promise<StripeCheckoutSession> {
+  const mode = scope && ("testKey" in scope ? "test" : scope.mode);
+  const strictOrder = scope && "verifyOrder" in scope && scope.verifyOrder === true;
+  const secretKey = scope ? ("testKey" in scope ? scope.testKey : scope.key) : binding("STRIPE_SECRET_KEY");
+  if (!secretKey || (mode && (!/^(?:sk|rk)_(?:test|live)_[A-Za-z0-9_]{8,}$/.test(secretKey) ||
+      secretKey.split("_")[1] !== mode))) {
+    throw new StripeGatewayError(
+      "STRIPE_NOT_CONFIGURED",
+      "在线支付尚未配置，请联系平台管理员。",
+      503,
+    );
+  }
 
   let response: Response;
   try {
     response = await fetch(`${STRIPE_API_BASE}/checkout/sessions`, {
       method: "POST",
-      ...(sandbox ? { redirect: "error" as const } : {}),
+      ...(scope ? { redirect: "error" as const } : {}),
+      ...(strictOrder ? { signal: AbortSignal.timeout(15_000) } : {}),
       headers: {
         authorization: `Bearer ${secretKey}`,
         "content-type": "application/x-www-form-urlencoded",
         "idempotency-key": `checkout_${input.checkoutId}`,
       },
-      body: body.toString(),
+      body: stripeCheckoutRequestBody(input, Boolean(scope)),
     });
   } catch {
     throw new StripeGatewayError(
@@ -129,8 +135,13 @@ export async function createStripeCheckoutSession(
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   const id = typeof payload?.id === "string" ? payload.id : "";
   const url = typeof payload?.url === "string" ? payload.url : "";
-  if (!response.ok || !id || (sandbox
-      ? payload?.livemode !== false || sandboxCheckoutSessionIdFromUrl(url) !== id
+  const metadata = payload?.metadata as Record<string, unknown> | null | undefined;
+  const matchingOrder = payload?.client_reference_id === input.checkoutId &&
+    metadata?.[input.metadataKey ?? "payment_checkout_id"] === input.checkoutId &&
+    payload.mode === "payment" && payload.status === "open" && payload.payment_status === "unpaid" &&
+    payload.amount_total === input.amount && payload.currency === input.currency.toLowerCase();
+  if (!response.ok || !id || (strictOrder && !matchingOrder) || (mode
+      ? payload?.livemode !== (mode === "live") || stripeCheckoutSessionIdFromUrl(url, mode) !== id
       : !isStripeCheckoutUrl(url))) {
     throw new StripeGatewayError(
       "STRIPE_CHECKOUT_FAILED",
@@ -140,7 +151,7 @@ export async function createStripeCheckoutSession(
   }
 
   const expiresAt =
-    typeof payload?.expires_at === "number" && Number.isSafeInteger(payload.expires_at)
+    typeof payload?.expires_at === "number" && Number.isSafeInteger(payload.expires_at) && Number.isSafeInteger(payload.expires_at * 1000)
       ? payload.expires_at * 1000
       : null;
 

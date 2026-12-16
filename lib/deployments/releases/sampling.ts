@@ -6,11 +6,13 @@ import type { ReleaseRuntimeFacts, ReleaseRuntimeReader } from "./inspection.ts"
 import { releaseRuntimeDigests, targetHealthMatches } from "./inspection.ts";
 import { canonicalJson, sha256Hex } from "../execution/hash.ts";
 import { bindSharedTenantMediaAccess, type SharedTenantMediaInputs } from "../execution/first-open-shared-media-access.ts";
+import { portableTenantListenerPriority } from "../execution/first-open-listener-priority.ts";
+import { isFirstOpenTenantHostname, type FirstOpenEnvironmentScope } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
 import {
   FIRST_OPEN_PRIVATE_CONTROL_LISTENER_OUTPUT as privateControlListener,
   FIRST_OPEN_PRIVATE_HTTPS_LISTENER_OUTPUT as privateHealthListener,
   FIRST_OPEN_SHARED_CONTROL_PATH_REGEX,
-  isFirstOpenRdsIngress, isFirstOpenSharedIngress, type FirstOpenRdsIngress, type FirstOpenSharedIngress,
+  isFirstOpenDirectIngress, isFirstOpenRdsIngress, isFirstOpenSharedIngress, type FirstOpenRdsIngress, type FirstOpenSharedIngress,
 } from "../execution/first-open-tenant-network.ts";
 
 /** Imported once into the authoritative instance binding, not workflow inputs or fixed job files. */
@@ -30,19 +32,25 @@ interface Stack { StackId: string; StackStatus: string; LastUpdatedTime?: string
   Outputs?: { OutputKey: string; OutputValue: string }[] }
 const map = (values: { key: string; value: string }[]) => Object.fromEntries(values.map(v => [v.key, v.value]));
 
-export type FirstOpenRdsIngressSampling = { ingress: FirstOpenRdsIngress | FirstOpenSharedIngress; trustStoreArn: string; publicDnsTarget: string };
+export type FirstOpenRdsIngressSampling = { ingress: FirstOpenRdsIngress | FirstOpenSharedIngress; trustStoreArn?: string;
+  publicDnsTarget: string; environment?: FirstOpenEnvironmentScope };
 export const FIRST_OPEN_RDS_TARGET_GROUPS = ["TenantTargetGroup", "TenantPrivateTargetGroup"] as const;
 export const FIRST_OPEN_RDS_INGRESS_RULES = ["TenantBusinessControlDenyRule", "TenantListenerRule", "TenantPrivateHealthListenerRule", "TenantControlListenerRule"] as const;
 export const FIRST_OPEN_SHARED_INGRESS_RULES = ["TenantBusinessControlDenyRule", "TenantListenerRule", "TenantControlListenerRule"] as const;
+export const FIRST_OPEN_DIRECT_INGRESS_RULES = ["TenantBusinessControlDenyRule", "TenantListenerRule"] as const;
 
-export function samplingBinding(binding: InstanceBinding, firstOpenRds = false): ReleaseSamplingBinding {
+export function samplingBinding(binding: InstanceBinding, firstOpenRds = false, direct = false, environment?: FirstOpenEnvironmentScope): ReleaseSamplingBinding {
   const s = (binding as InstanceBinding & { sampling?: ReleaseSamplingBinding }).sampling;
   const arnPrefix = `arn:aws:cloudformation:${binding.region}:${binding.accountId}:stack/`;
   if (!s || ![s.cellStackId, s.platformStackId].every(v => v.startsWith(arnPrefix)) ||
-    !s.hostedZoneId || !/^[a-z0-9.-]+$/.test(s.apiHostname) || !s.apiHostname.endsWith(".sandbox.techlong.cloud") ||
+    !(environment ? binding.accountId === environment.account && binding.region === environment.region &&
+      binding.environmentId === environment.environmentId && s.cellStackId === environment.cellStackId &&
+      s.platformStackId === environment.platformStackId && s.hostedZoneId === environment.hostedZoneId &&
+      isFirstOpenTenantHostname(s.apiHostname, environment.tenantDomain) :
+      s.hostedZoneId && /^[a-z0-9.-]+$/.test(s.apiHostname) && s.apiHostname.endsWith(".sandbox.techlong.cloud")) ||
     !s.database.identifier || !s.database.schemaVersion || !["cluster", "instance"].includes(s.database.kind) ||
     !s.persistence.bucket || !s.persistence.providerVariable || !s.persistence.bucketVariable || !/^[a-f0-9]{64}$/.test(s.persistence.verificationSha256) ||
-    !["HttpsListenerArn", ...(firstOpenRds ? [privateHealthListener, privateControlListener] : ["ControlListenerArn"]), "ClusterName"]
+    !["HttpsListenerArn", ...(firstOpenRds ? [privateHealthListener, privateControlListener] : direct ? [] : ["ControlListenerArn"]), "ClusterName"]
       .every(k => Object.values(s.cellOutputParameters).includes(k)) ||
     !s.secrets.length || s.secrets.some(r => !r.arn.startsWith(`arn:aws:secretsmanager:${binding.region}:${binding.accountId}:secret:`) || !r.versionId)) {
     throw new Error("RELEASE_SAMPLING_BINDING_REQUIRED");
@@ -84,20 +92,54 @@ function matchesRule(rule: Rule, listenerArn: string, hostname: string, paths: r
     (groups === undefined || (groups.length === 1 && groups[0].TargetGroupArn === targetGroupArn && groups[0].Weight !== 0));
 }
 
-/** This first shared-listener acceptance reserves a single reviewed tenant slot. */
+function forwardedTarget(rule: Rule) {
+  const action = rule.Actions?.[0];
+  return action?.TargetGroupArn ?? action?.ForwardConfig?.TargetGroups?.[0]?.TargetGroupArn;
+}
+
+function otherTenantListenerPairs(rules: Rule[], listenerArn: string, tenantDomain: string, reservedGroups: readonly string[], candidateHostname?: string) {
+  const hostRules = new Map<string, Rule[]>();
+  const targetPrefix = listenerArn.slice(0, listenerArn.indexOf("listener/")) + "targetgroup/";
+  for (const rule of rules) {
+    const condition = rule.Conditions?.find(row => row.Field === "host-header");
+    const host = (condition?.HostHeaderConfig?.Values ?? condition?.Values)?.[0];
+    if (!host || host === candidateHostname || !isFirstOpenTenantHostname(host, tenantDomain)) return false;
+    hostRules.set(host, [...(hostRules.get(host) ?? []), rule]);
+  }
+  const groups = new Set(reservedGroups);
+  for (const [host, pair] of hostRules) {
+    if (pair.length !== 2) return false;
+    const [deny, forward] = pair.sort((a, b) => Number(a.Priority) - Number(b.Priority));
+    const target = forwardedTarget(forward);
+    if (!target || !target.startsWith(targetPrefix) || !/^[A-Za-z0-9-]{1,32}\/[a-f0-9]{16}$/.test(target.slice(targetPrefix.length)) ||
+      groups.has(target) || !matchesRule(deny, listenerArn, host, [], undefined, FIRST_OPEN_SHARED_CONTROL_PATH_REGEX) ||
+      !matchesRule(forward, listenerArn, host, [], target)) return false;
+    groups.add(target);
+  }
+  return true;
+}
+
+/** Verify the platform entry and the exact reviewed tenant rule pair. */
 export function assertFirstOpenSharedListenerRoster({ Rules, NextMarker }: { Rules?: Rule[]; NextMarker?: string },
-  ingress: FirstOpenSharedIngress, listenerArn: string, expectedTenantRules: readonly Rule[] = []) {
+  ingress: FirstOpenSharedIngress, listenerArn: string, expectedTenantRules: readonly Rule[] = [],
+  environment?: FirstOpenEnvironmentScope, candidateHostname?: string) {
   const business = listenerArn === ingress.httpsListenerArn;
   const parent = listenerArn.replace(":listener/", ":listener-rule/") + "/";
   const defaults = Rules?.filter(rule => rule.IsDefault === true);
   const platform = (Rules ?? []).filter(rule => rule.Priority === "10");
   const baseCount = business ? 2 : 1;
+  const reservedGroups = [ingress.webTargetGroupArn, ...expectedTenantRules.map(forwardedTarget).filter((arn): arn is string => Boolean(arn))];
+  const otherRules = (Rules ?? []).filter(rule => !rule.IsDefault && rule.Priority !== "10" &&
+    !expectedTenantRules.some(expected => expected.RuleArn === rule.RuleArn));
+  const portable = environment && business && isFirstOpenDirectIngress(ingress);
   if ((!business && listenerArn !== ingress.controlListenerArn) || NextMarker || !Array.isArray(Rules) ||
-    Rules.length !== baseCount + expectedTenantRules.length || new Set(Rules.map(rule => rule.RuleArn)).size !== Rules.length ||
+    (portable ? !otherTenantListenerPairs(otherRules, listenerArn, environment.tenantDomain, reservedGroups, candidateHostname) :
+      Rules.length !== baseCount + expectedTenantRules.length) ||
+    new Set(Rules.map(rule => rule.RuleArn)).size !== Rules.length || new Set(Rules.map(rule => rule.Priority)).size !== Rules.length ||
     Rules.some(rule => rule.Transforms?.length || !rule.RuleArn?.startsWith(parent) || !/^[a-f0-9]{16}$/.test(rule.RuleArn.slice(parent.length))) ||
     defaults?.length !== 1 || defaults[0].Priority !== "default" || (defaults[0].Conditions?.length ?? 0) !== 0 ||
     defaults[0].Actions?.length !== 1 || !fixedNotFound(defaults[0].Actions[0]) ||
-    (business ? platform.length !== 1 || !matchesRule(platform[0], listenerArn, "console.sandbox.techlong.cloud", [], ingress.webTargetGroupArn) :
+    (business ? platform.length !== 1 || !matchesRule(platform[0], listenerArn, environment?.platformHost ?? "console.sandbox.techlong.cloud", [], ingress.webTargetGroupArn) :
       platform.length !== 0) || !expectedTenantRules.every(expected => Rules.some(actual => actual.RuleArn === expected.RuleArn && same(actual, expected)))) {
     throw Error("ECS_FIRST_OPEN_SHARED_LISTENER_ROSTER_UNVERIFIED");
   }
@@ -173,28 +215,33 @@ async function sampleFirstOpenRdsIngress({ ingress, trustStoreArn, publicDnsTarg
     targetGroup: await sha256Hex(groups), rules: await sha256Hex([deny, business, health, control]), dns: await sha256Hex(record) });
 }
 
-async function sampleFirstOpenSharedIngress({ ingress, trustStoreArn, publicDnsTarget }: FirstOpenRdsIngressSampling & { ingress: FirstOpenSharedIngress },
+async function sampleFirstOpenSharedIngress({ ingress, trustStoreArn, publicDnsTarget, environment }: FirstOpenRdsIngressSampling & { ingress: FirstOpenSharedIngress },
   sampling: ReleaseSamplingBinding, binding: InstanceBinding, facts: ReleaseRuntimeFacts, outputs: Record<string, string>,
   read: ReleaseMetadataApi["read"]) {
   const { albArn, vpcId, httpsListenerArn, controlListenerArn, clusterArn, albSecurityGroupId, tenantSecurityGroupId } = ingress;
+  const direct = ingress.topology === "shared-private-management-v1";
+  const ruleIds = direct ? FIRST_OPEN_DIRECT_INGRESS_RULES : FIRST_OPEN_SHARED_INGRESS_RULES;
   const groupArn = facts.resources.TenantTargetGroup?.physicalId;
-  const ruleArns = FIRST_OPEN_SHARED_INGRESS_RULES.map(id => facts.resources[id]?.physicalId);
+  const ruleArns = ruleIds.map(id => facts.resources[id]?.physicalId);
   const resources = Object.values(facts.resources);
   const [registration] = facts.service.loadBalancers ?? [];
   const port = binding.applicationPort;
-  requireIngress(outputs.VpcId === vpcId && outputs.HttpsListenerArn === httpsListenerArn && outputs.ControlListenerArn === controlListenerArn &&
+  requireIngress(outputs.VpcId === vpcId && outputs.HttpsListenerArn === httpsListenerArn &&
+    (direct ? !Object.hasOwn(outputs, "ControlListenerArn") && outputs.ControlPort === String(ingress.controlPort) &&
+      outputs.PlatformWebSecurityGroupId === ingress.webSecurityGroupId : outputs.ControlListenerArn === controlListenerArn) &&
     outputs.TaskSecurityGroupId === tenantSecurityGroupId && facts.service.clusterArn === clusterArn && groupArn && groupArn !== ingress.webTargetGroupArn &&
     facts.resources.TenantTargetGroup?.type === "AWS::ElasticLoadBalancingV2::TargetGroup" &&
     resources.filter(resource => resource.type === "AWS::ElasticLoadBalancingV2::TargetGroup").length === 1 &&
     resources.filter(resource => resource.type === "AWS::ElasticLoadBalancingV2::ListenerRule").length === ruleArns.length &&
     ruleArns.every(Boolean) && new Set(ruleArns).size === ruleArns.length &&
-    FIRST_OPEN_SHARED_INGRESS_RULES.every(id => facts.resources[id]?.type === "AWS::ElasticLoadBalancingV2::ListenerRule") &&
+    ruleIds.every(id => facts.resources[id]?.type === "AWS::ElasticLoadBalancingV2::ListenerRule") &&
     facts.service.loadBalancers?.length === 1 && registration.targetGroupArn === groupArn &&
     registration.containerName === "speedfeast-backend" && registration.containerPort === port);
+  const listenerArns = controlListenerArn ? [httpsListenerArn, controlListenerArn] : [httpsListenerArn];
   const { Listeners, NextMarker: nextListener } = await read<{ Listeners: Listener[]; NextMarker?: string }>("elbv2", "describe-listeners",
-    { ListenerArns: [httpsListenerArn, controlListenerArn] });
-  const listeners = [httpsListenerArn, controlListenerArn].map(arn => Listeners.find(listener => listener.ListenerArn === arn));
-  requireIngress(!nextListener && Listeners.length === 2 && listeners.every((listener, i) => listener?.LoadBalancerArn === albArn &&
+    direct ? { LoadBalancerArn: albArn } : { ListenerArns: listenerArns });
+  const listeners = listenerArns.map(arn => Listeners.find(listener => listener.ListenerArn === arn));
+  requireIngress(!nextListener && Listeners.length === listenerArns.length && listeners.every((listener, i) => listener?.LoadBalancerArn === albArn &&
     listener.Protocol === "HTTPS" && listener.Port === (i === 0 ? 443 : 8443) &&
     listener.DefaultActions?.length === 1 && fixedNotFound(listener.DefaultActions[0]) &&
     (i === 0 ? !listener.MutualAuthentication?.Mode || listener.MutualAuthentication.Mode === "off" :
@@ -220,13 +267,17 @@ async function sampleFirstOpenSharedIngress({ ingress, trustStoreArn, publicDnsT
   const { Rules, NextMarker: nextRule } = await read<{ Rules: Rule[]; NextMarker?: string }>("elbv2", "describe-rules", { RuleArns: ruleArns });
   const [deny, business, control] = ruleArns.map(arn => Rules.find(rule => rule.RuleArn === arn));
   const paths = ["/api/saas", "/api/saas/*"];
-  requireIngress(!nextRule && Rules.length === ruleArns.length && deny && business && control &&
+  const priority = environment && portableTenantListenerPriority(binding.instanceId);
+  requireIngress(!nextRule && Rules.length === ruleArns.length && deny && business &&
     matchesRule(deny, httpsListenerArn, sampling.apiHostname, [], undefined, FIRST_OPEN_SHARED_CONTROL_PATH_REGEX) &&
     matchesRule(business, httpsListenerArn, sampling.apiHostname, [], groupArn) && Number(deny.Priority) < Number(business.Priority) &&
-    matchesRule(control, controlListenerArn, sampling.apiHostname, paths, groupArn));
-  for (const [listenerArn, tenantRules] of [[httpsListenerArn, [deny, business]], [controlListenerArn, [control]]] as const) {
+    (!priority || Number(deny.Priority) === priority && Number(business.Priority) === priority + 1) &&
+    (direct || (control && controlListenerArn && matchesRule(control, controlListenerArn, sampling.apiHostname, paths, groupArn))));
+  const listenerRules: [string, Rule[]][] = [[httpsListenerArn, [deny, business]]];
+  if (controlListenerArn && control) listenerRules.push([controlListenerArn, [control]]);
+  for (const [listenerArn, tenantRules] of listenerRules) {
     const roster = await read<Parameters<typeof assertFirstOpenSharedListenerRoster>[0]>("elbv2", "describe-rules", { ListenerArn: listenerArn, PageSize: 100 });
-    assertFirstOpenSharedListenerRoster(roster, ingress, listenerArn, tenantRules);
+    assertFirstOpenSharedListenerRoster(roster, ingress, listenerArn, tenantRules, environment, sampling.apiHostname);
   }
   const { ResourceRecordSets } = await read<{ ResourceRecordSets: { Name: string; Type: string; SetIdentifier?: string;
     AliasTarget?: { DNSName: string; HostedZoneId: string } }[] }>("route53", "list-resource-record-sets",
@@ -245,12 +296,13 @@ async function sampleFirstOpenSharedIngress({ ingress, trustStoreArn, publicDnsT
 export async function sampleInstanceRelease(binding: InstanceBinding, release: SoftwareRelease, api: ReleaseMetadataApi,
   now: () => number, changeSetId?: string, firstOpenRds?: FirstOpenRdsIngressSampling): Promise<ReleaseRuntimeFacts> {
   const shared = isFirstOpenSharedIngress(firstOpenRds?.ingress);
+  const direct = isFirstOpenDirectIngress(firstOpenRds?.ingress);
   const privateMode = Boolean(firstOpenRds) && !shared;
-  const s = samplingBinding(binding, privateMode), read = api.read.bind(api);
-  const media = await bindSharedTenantMediaAccess(s.persistence, binding.instanceId);
+  const s = samplingBinding(binding, privateMode, direct, firstOpenRds?.environment), read = api.read.bind(api);
+  const media = await bindSharedTenantMediaAccess(s.persistence, binding.instanceId, firstOpenRds?.environment);
   if (media && privateMode) throw Error("FIRST_OPEN_MEDIA_SHARED_INGRESS_REQUIRED");
   if (firstOpenRds && (s.database.kind !== "instance" || s.database.profile !== "full_password" || changeSetId ||
-    (shared ? !["HttpsListenerArn", "ControlListenerArn", "VpcId", "TaskSecurityGroupId"].every(key => s.cellOutputParameters[key] === key) :
+    (shared ? !["HttpsListenerArn", ...(direct ? [] : ["ControlListenerArn"]), "VpcId", "TaskSecurityGroupId"].every(key => s.cellOutputParameters[key] === key) :
     !isFirstOpenRdsIngress(firstOpenRds.ingress) ||
     Object.hasOwn(s.cellOutputParameters, "ControlListenerArn") ||
     !["HttpsListenerArn", privateHealthListener, privateControlListener].every(key => s.cellOutputParameters[key] === key)))) {
@@ -295,7 +347,7 @@ export async function sampleInstanceRelease(binding: InstanceBinding, release: S
     database.DBClusters[0].Engine === "aurora-postgresql" && (s.database.profile !== "express_iam" || database.DBClusters[0].IAMDatabaseAuthenticationEnabled === true) :
     database.DBInstances?.length === 1 && database.DBInstances[0].DBInstanceIdentifier === s.database.identifier &&
     database.DBInstances[0].DBInstanceStatus === "available" && database.DBInstances[0].Engine === "postgres";
-  const listenerOutputs = privateMode ? [outputs[privateHealthListener], outputs[privateControlListener]] : [outputs.ControlListenerArn];
+  const listenerOutputs = privateMode ? [outputs[privateHealthListener], outputs[privateControlListener]] : direct ? [] : [outputs.ControlListenerArn];
   if (!resources.TenantService || !resources.TenantTaskDefinition || !outputs.HttpsListenerArn || listenerOutputs.some(listener => !listener) || !f.databaseAvailable) {
     f.observedAt = now(); return f; // STOPPED is a refusal, never an implicit restore or missing-positive default.
   }

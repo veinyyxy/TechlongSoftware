@@ -4,6 +4,8 @@
 
 **2026-11-27 网络与数据库更新。** 本文规定 Web 按单启动子进程的执行方式。当前基础设施采用同一 VPC、共享公网 ALB 和单 RDS 实例双业务库。下文 11 月 26 日的内部 ALB、私网出站和端点费用留作历史，现行访问、费用和阶段边界见[正式变更](saas-first-open-shared-alb-rds-change.md)。
 
+**生命周期分离已离线验收。** 付款登记待审批作业。管理员批准时固化同环境审批快照，事务提交后的 Web 启动权只对一个执行编号生效。领取后自动准备实际资源，按本单绑定执行角色及固定版本。两环境均从正式 CLI 零客户订单安装，各自用同一 Web 进程完成三单。 [生命周期变更](saas-platform-deployment-tenant-opening-separation-change.md) · [本轮检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-lifecycle-separation)
+
 ## 一笔订单怎样执行
 
 | 对象 | 执行方式 |

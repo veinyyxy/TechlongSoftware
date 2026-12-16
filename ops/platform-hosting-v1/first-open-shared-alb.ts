@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
+import { isFirstOpenTenantHostname, type FirstOpenEnvironmentScope } from "./first-open-environment.ts";
 
 export const firstOpenTenantHostname = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sandbox\.techlong\.cloud$/;
 export const firstOpenSharedAlbDnsName = /^(?!internal-)[a-z0-9][a-z0-9-]{1,127}\.ca-central-1\.elb\.amazonaws\.com$/;
@@ -17,8 +18,9 @@ function isPublicV4(address: string): boolean {
 }
 
 /** Read the buyer hostname and the attested ALB's DNS separately before opening a socket. */
-export async function resolveFirstOpenSharedAlbV4(hostname: string, albDnsName: string, resolve = lookupFirstOpenV4) {
-  if (!firstOpenTenantHostname.test(hostname) || !firstOpenSharedAlbDnsName.test(albDnsName)) {
+export async function resolveFirstOpenSharedAlbV4(hostname: string, albDnsName: string, resolve = lookupFirstOpenV4, environment?: FirstOpenEnvironmentScope) {
+  if (!(environment ? isFirstOpenTenantHostname(hostname, environment.tenantDomain) && albDnsName === environment.ingress.dnsName :
+    firstOpenTenantHostname.test(hostname) && firstOpenSharedAlbDnsName.test(albDnsName))) {
     throw Error("ECS_FIRST_OPEN_SHARED_ALB_DNS_SCOPE");
   }
   const [buyer, alb] = await Promise.all([resolve(hostname), resolve(albDnsName)]).catch(() => {

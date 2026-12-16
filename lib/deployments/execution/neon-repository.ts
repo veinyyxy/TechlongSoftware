@@ -31,6 +31,7 @@ import type {
   TenantResourceIdentity,
 } from "./contracts.ts";
 import { canonicalJson, sha256Hex } from "./hash.ts";
+import type { FirstOpenEnvironmentScope } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
 import { awsSandboxTenantStackName } from "../cloudformation/tenant-stack.ts";
 import {
   singleDeploymentClaimPredicate, validateSingleDeploymentScope,
@@ -970,7 +971,7 @@ export class NeonDeploymentExecutionRepository
     environmentId: string;
     maxTenants: number;
     now: number;
-  }): Promise<boolean> {
+  }, portable?: FirstOpenEnvironmentScope): Promise<boolean> {
     if (
       !Number.isSafeInteger(input.maxTenants) ||
       input.maxTenants < 1 ||
@@ -996,7 +997,17 @@ export class NeonDeploymentExecutionRepository
         SELECT environment.id,
           environment.admission_state = 'open' AS admission_open
         FROM deployment_environments AS environment
-        WHERE environment.id = $2 AND environment.kind = 'aws_sandbox'
+        WHERE environment.id = $2 AND (
+            ($8::jsonb IS NULL AND environment.kind = 'aws_sandbox') OR
+            ($8::jsonb IS NOT NULL AND environment.kind IN ('aws_sandbox','aws_production')
+              AND environment.status = 'active' AND environment.apply_enabled = 0
+              AND environment.policy::jsonb->'firstOpenEnvironment' = $8::jsonb
+              AND environment.id = ($8::jsonb)->>'environmentId'
+              AND environment.expected_account_id = ($8::jsonb)->>'account'
+              AND environment.region = ($8::jsonb)->>'region'
+              AND environment.cell_key = ($8::jsonb)->>'cellKey'
+              AND environment.base_domain = ($8::jsonb)->>'tenantDomain')
+          )
           AND EXISTS (SELECT 1 FROM owned_job)
         FOR UPDATE OF environment
       ), existing AS MATERIALIZED (
@@ -1054,6 +1065,7 @@ export class NeonDeploymentExecutionRepository
         input.lease.workerId,
         input.lease.leaseToken,
         input.lease.attempt,
+        portable ? canonicalJson(portable) : null,
       ],
     );
     return rows.length === 1;
@@ -1163,7 +1175,7 @@ export class NeonDeploymentExecutionRepository
     now: number;
     leaseDurationMs: number;
     notAfter?: number;
-  }): Promise<boolean> {
+  }, keepExactDeadline = false): Promise<boolean> {
     const rows = await query(
       this.sql,
       `WITH db_clock AS MATERIALIZED (
@@ -1177,10 +1189,12 @@ export class NeonDeploymentExecutionRepository
            AND job.lease_token = $5 AND job.attempts = $6
            AND job.lease_expires_at > db_clock.now_ms
            AND ($7::bigint IS NULL OR db_clock.now_ms < $7::bigint)
+           AND (NOT $8::boolean OR job.lease_expires_at = $7::bigint)
          FOR UPDATE OF job
        )
        UPDATE deployment_jobs AS job
-       SET lease_expires_at = LEAST(owned_job.now_ms + $1, $7::bigint),
+       SET lease_expires_at = CASE WHEN $8::boolean THEN job.lease_expires_at
+                                   ELSE LEAST(owned_job.now_ms + $1, $7::bigint) END,
            updated_at = owned_job.now_ms
        FROM owned_job
        WHERE job.id = owned_job.id
@@ -1193,6 +1207,7 @@ export class NeonDeploymentExecutionRepository
         input.lease.leaseToken,
         input.lease.attempt,
         input.notAfter ?? null,
+        keepExactDeadline,
       ],
     );
     return rows.length === 1;

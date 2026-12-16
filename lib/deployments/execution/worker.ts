@@ -1,4 +1,7 @@
 import {
+  validateDeploymentEnvironment,
+} from "../environment.ts";
+import {
   awsSandboxTenantStackName,
   renderAwsSandboxTenantStack,
   tenantStackExternalOperationTagKeys,
@@ -55,6 +58,8 @@ import {
   type EcsFirstOpenRdsAuthority,
 } from "./gates.ts";
 import { canonicalJson, sha256Hex } from "./hash.ts";
+import { portableTenantListenerPriority } from "./first-open-listener-priority.ts";
+import { firstOpenTenantStackName } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
 import { finalizeTenantStackForApply } from "./parameters.ts";
 import {
   assertTenantResourceFence,
@@ -129,6 +134,23 @@ export interface DeploymentWorkerDependencies {
   now?: () => number;
 }
 
+type LeaseDependencies = Pick<DeploymentWorkerDependencies, "repository" | "now" | "leaseHeartbeatIntervalMs">;
+export type FirstOnboardingAdmissionDependencies = LeaseDependencies &
+  Pick<DeploymentWorkerDependencies, "sharedCellSecurityPreflight" | "tenantExternalOperationCoordinator"> & {
+    aws: Pick<AwsDeploymentPort, "region" | "getCallerIdentity" | "describeTenantStack">;
+  };
+type FirstOnboardingAdmissionScope = {
+  dependencies: FirstOnboardingAdmissionDependencies;
+  context: DeploymentExecutionContext;
+  config: ReviewedLeaseConfig;
+  workerId: string;
+};
+const admittedProvisioning = new WeakSet<FirstOnboardingResourceAdmission>();
+export type FirstOnboardingResourceAdmission = Readonly<{
+  context: DeploymentExecutionContext;
+  assertCurrent(signal: AbortSignal): Promise<void>;
+}>;
+
 export type DeploymentWorkerRunResult =
   | { status: "disabled"; failures: string[] }
   | { status: "idle" }
@@ -163,13 +185,22 @@ function assertFirstOnboardingGate(config: ReviewedLeaseConfig, context: Deploym
   if (rds && (secondSlot || config.workerRoleArn !== rds.roleArn || config.firstOnboardingDeadline !== rds.writeBefore)) {
     throw Error("ECS_FIRST_OPEN_RDS_CONTEXT_SCOPE");
   }
-  const gateConfig = rds ? { ...config, workerRoleArn: assertEcsFirstOpenRdsContext(rds, context).workerRoleArn } : config;
-  const gate = evaluatePersistedExecutionGate({ config: gateConfig, environment: context.environment, binding: context.binding, firstOpenSecondSlot: secondSlot });
+  const approvedBinding = rds && assertEcsFirstOpenRdsContext(rds, context);
   const intentionallyClosed = ["worker_disabled", "aws_apply_disabled", "database_apply_disabled", "execution_confirmation_missing"];
   if (config.workerEnabled || config.applyEnabled || context.environment.applyEnabled ||
-    !isFirstOnboardingScope(context.environment, context.appInstance.productId, context.deployment.desiredPlan.deploymentProfileKey)) {
+    !isFirstOnboardingScope(context.environment, context.appInstance.productId, context.deployment.desiredPlan.deploymentProfileKey, rds?.environment)) {
     throw Error("FIRST_ONBOARDING_REQUIRES_CLOSED_QUEUE");
   }
+  if (rds?.environment) {
+    const errors = validateDeploymentEnvironment(context.environment);
+    if (errors.length || config.environmentKey !== rds.environment.environmentKey ||
+      config.expectedAccountId !== rds.environment.account || config.expectedRegion !== rds.environment.region ||
+      context.deployment.desiredPlan.cellKey !== rds.environment.cellKey ||
+      context.deployment.desiredPlan.region !== rds.environment.region) throw Error("ECS_FIRST_OPEN_RDS_CONTEXT_SCOPE");
+    return;
+  }
+  const gateConfig = approvedBinding ? { ...config, workerRoleArn: approvedBinding.workerRoleArn } : config;
+  const gate = evaluatePersistedExecutionGate({ config: gateConfig, environment: context.environment, binding: context.binding, firstOpenSecondSlot: secondSlot });
   const failures = gate.failures.filter(code => !intentionallyClosed.includes(code));
   assertExecutionGate({ ok: failures.length === 0, failures });
 }
@@ -225,7 +256,8 @@ function assertContextIntegrity(
     );
   }
   if (
-    context.deployment.desiredPlan.mode !== "aws_sandbox" ||
+    (context.deployment.desiredPlan.mode !== "aws_sandbox" &&
+      !(context.environment.policy.firstOpenEnvironment && context.deployment.desiredPlan.mode === context.environment.kind)) ||
     context.deployment.desiredPlan.safety.createsAwsResources ||
     context.deployment.desiredPlan.safety.storesSecretValues
   ) {
@@ -541,7 +573,7 @@ async function persistTenantLifecycleCheckpoint(input: {
  * adapter. A superseded deployment therefore fails before the adapter call.
  */
 async function claimAndReloadTenantResource(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies;
   context: DeploymentExecutionContext;
   config: ReviewedLeaseConfig;
   workerId: string;
@@ -616,6 +648,7 @@ function tenantHostname(context: DeploymentExecutionContext): string {
 }
 
 function listenerPriority(context: DeploymentExecutionContext): number {
+  if (context.environment.policy.firstOpenEnvironment) return portableTenantListenerPriority(context.appInstance.id);
   if (context.environment.kind === "aws_sandbox") return 100;
   throw new DeploymentExecutionError(
     "LISTENER_PRIORITY_ALLOCATOR_MISSING",
@@ -873,7 +906,7 @@ async function ensureApplyCleanupSchedule(input: {
 }
 
 async function heartbeat(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies;
   context: DeploymentExecutionContext;
   config: ReviewedLeaseConfig;
   workerId: string;
@@ -898,7 +931,7 @@ async function heartbeat(input: {
 }
 
 async function withLeaseGuard<T>(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies;
   context: DeploymentExecutionContext;
   config: ReviewedLeaseConfig;
   workerId: string;
@@ -1006,7 +1039,7 @@ async function withLeaseGuard<T>(input: {
 }
 
 async function checkpoint<T extends object>(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies;
   context: DeploymentExecutionContext;
   config: ReviewedLeaseConfig;
   workerId: string;
@@ -1103,11 +1136,11 @@ async function moveState(input: {
 }
 
 async function validateIdentity(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies;
   context: DeploymentExecutionContext;
   config: ReviewedLeaseConfig;
   workerId: string;
-  aws: AwsDeploymentPort;
+  aws: Pick<AwsDeploymentPort, "region" | "getCallerIdentity">;
   phase?: "initial" | "prewrite";
 }): Promise<void> {
   if (!input.context.binding) throw new Error("Execution binding is missing.");
@@ -1138,7 +1171,7 @@ async function validateIdentity(input: {
 }
 
 async function validateSharedCellSecurity(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies & Pick<DeploymentWorkerDependencies, "sharedCellSecurityPreflight">;
   context: DeploymentExecutionContext;
   config: DeploymentWorkerRuntimeConfig;
   workerId: string;
@@ -1174,7 +1207,7 @@ async function validateSharedCellSecurity(input: {
 }
 
 async function reserveEnvironmentCapacity(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies;
   context: DeploymentExecutionContext;
   workerId: string;
 }): Promise<void> {
@@ -1194,7 +1227,7 @@ async function reserveEnvironmentCapacity(input: {
 }
 
 async function requireActiveProvisionEpoch(input: {
-  dependencies: DeploymentWorkerDependencies;
+  dependencies: LeaseDependencies & Pick<DeploymentWorkerDependencies, "tenantExternalOperationCoordinator">;
   context: DeploymentExecutionContext;
   config: DeploymentWorkerRuntimeConfig;
   workerId: string;
@@ -1274,6 +1307,47 @@ async function requireActiveProvisionEpoch(input: {
   return context;
 }
 
+async function admitFirstOnboardingWorkload(input: FirstOnboardingAdmissionScope): Promise<DeploymentExecutionContext> {
+  const { context, config, dependencies } = input;
+  await validateIdentity({ ...input, aws: dependencies.aws });
+  await validateSharedCellSecurity(input);
+  const environment = config.firstOpenRdsAuthority?.environment;
+  const stackName = environment ? firstOpenTenantStackName(environment, context.appInstance.id) :
+    awsSandboxTenantStackName(context.appInstance.id);
+  const check = await checkpoint({ ...input, stepKey: "first_onboarding_stack_absence", stepInput: { stackName },
+    execute: async signal => ({ missing: (await dependencies.aws.describeTenantStack(stackName, { signal })).state === "missing" }) });
+  if (!check.missing) throw Error("FIRST_ONBOARDING_STACK_ALREADY_EXISTS");
+  await reserveEnvironmentCapacity(input);
+  return requireActiveProvisionEpoch({ ...input, context: (await claimAndReloadTenantResource(input)).context });
+}
+
+/** Admit one claimed Web execution before it obtains tenant credentials or creates a database. */
+export async function admitFirstOnboardingResources(input: FirstOnboardingAdmissionScope & {
+  assertScope(context: DeploymentExecutionContext): void | Promise<void>;
+}): Promise<FirstOnboardingResourceAdmission> {
+  const { config, workerId, dependencies } = input;
+  if (config.firstOpenRdsAuthority?.transport !== "web_child" || config.firstOpenRdsAuthority.executionId !== workerId ||
+    input.context.job.attempt !== 1 || !input.context.job.leaseToken || input.context.deployment.status !== "planned" ||
+    input.context.tenantResources || input.context.tenantExternalOperation) throw Error("FIRST_ONBOARDING_NOT_FRESH");
+  assertContextIntegrity(input.context, { destructive: false });
+  await assertHashes(input.context, { configuration: true });
+  assertFirstOnboardingContext(config, input.context);
+  await input.assertScope(input.context);
+  const context = await admitFirstOnboardingWorkload(input);
+  const lease = deploymentLease(context, workerId);
+  const fence = context.tenantExternalOperation!;
+  const admission = Object.freeze({ context,
+    async assertCurrent(signal: AbortSignal) {
+      signal.throwIfAborted();
+      if (!await dependencies.repository.assertTenantExternalOperation({ lease, externalFence: fence,
+        requiredState: "active", now: (dependencies.now ?? Date.now)() })) throw Error("TENANT_PROVISION_EXTERNAL_EPOCH_LOST");
+      signal.throwIfAborted();
+    },
+  });
+  admittedProvisioning.add(admission);
+  return admission;
+}
+
 async function guardProvisionEpochBeforeAdapterFactory(input: {
   dependencies: DeploymentWorkerDependencies;
   context: DeploymentExecutionContext;
@@ -1327,7 +1401,8 @@ async function handleApply(input: {
   workerId: string;
   aws: AwsDeploymentPort;
   stack?: WorkerTenantStack;
-  firstOnboarding?: { baselineDigest: string; window?: FirstOpenExecutionWindow; onWorkloadStart?(): Promise<void> };
+  firstOnboarding?: { baselineDigest: string; window?: FirstOpenExecutionWindow; admitted?: FirstOnboardingResourceAdmission; permanent?: true;
+    onWorkloadStart?(): Promise<void> };
 }): Promise<{ stack: WorkerTenantStack; stackId: string } | void> {
   if (["planned", "retry_wait"].includes(input.context.deployment.status)) {
     await moveState({
@@ -1345,18 +1420,15 @@ async function handleApply(input: {
       currentStep: "preflight",
     });
   }
-  await validateIdentity(input);
-  await validateSharedCellSecurity(input);
   if (input.firstOnboarding) {
-    const stackName = awsSandboxTenantStackName(input.context.appInstance.id);
-    const check = await checkpoint({ ...input, stepKey: "first_onboarding_stack_absence", stepInput: { stackName },
-      execute: async signal => ({ missing: (await input.aws.describeTenantStack(stackName, { signal })).state === "missing" }) });
-    if (!check.missing) throw Error("FIRST_ONBOARDING_STACK_ALREADY_EXISTS");
+    if (!input.firstOnboarding.admitted) input.context = await admitFirstOnboardingWorkload({ ...input,
+      dependencies: { ...input.dependencies, aws: input.aws } });
+  } else {
+    await validateIdentity(input);
+    await validateSharedCellSecurity(input);
+    input.context = await requireActiveProvisionEpoch(input);
     await reserveEnvironmentCapacity(input);
-    input.context = (await claimAndReloadTenantResource(input)).context;
   }
-  input.context = await requireActiveProvisionEpoch(input);
-  if (!input.firstOnboarding) await reserveEnvironmentCapacity(input);
   if (["waiting_healthy", "configuring", "verifying", "ready"].includes(input.context.deployment.status)) {
     if (input.firstOnboarding) throw Error("FIRST_ONBOARDING_CANNOT_RESUME");
     const reconcileJob = await input.dependencies.repository.enqueueJob({
@@ -1494,7 +1566,7 @@ async function handleApply(input: {
   const expiresAt =
     input.firstOnboarding?.window?.workloadExpiresAt ??
     (input.context.deployment.createdAt + input.context.environment.policy.ttlSeconds * 1_000);
-  if (expiresAt <= currentTime + 5 * 60_000) {
+  if (!input.firstOnboarding?.permanent && expiresAt <= currentTime + 5 * 60_000) {
     if (input.firstOnboarding) throw Error("FIRST_ONBOARDING_WINDOW_CLOSED");
     const existing = await checkpoint({
       ...input,
@@ -1820,6 +1892,7 @@ export async function runFirstOnboardingManagement(input: {
   checkWindow(): void;
   baselineDigest: string;
   window?: FirstOpenExecutionWindow;
+  admitted?: FirstOnboardingResourceAdmission;
   onWorkloadStart?(): Promise<void>;
 }) {
   const { dependencies, config, workerId, loadContext, checkWindow, baselineDigest, window } = input;
@@ -1838,10 +1911,20 @@ export async function runFirstOnboardingManagement(input: {
   };
   const context = await loadClaimedContext();
   if (context.job.attempt !== 1 || !context.job.leaseToken) throw Error("FIRST_ONBOARDING_CONTEXT_CHANGED");
-  if (context.deployment.status !== "planned" || context.tenantResources || context.tenantExternalOperation) {
+  if (context.deployment.status !== "planned") {
     throw Error("FIRST_ONBOARDING_NOT_FRESH");
   }
   const lease = canonicalJson(deploymentLease(context, workerId));
+  if (input.admitted) {
+    if (!admittedProvisioning.delete(input.admitted) ||
+      lease !== canonicalJson(deploymentLease(input.admitted.context, workerId)) ||
+      canonicalJson(context.tenantExternalOperation) !== canonicalJson(input.admitted.context.tenantExternalOperation)) {
+      throw Error("FIRST_ONBOARDING_ADMISSION_CHANGED");
+    }
+    await input.admitted.assertCurrent(config.firstOnboardingSignal ?? new AbortController().signal);
+  } else if (context.tenantResources || context.tenantExternalOperation) {
+    throw Error("FIRST_ONBOARDING_NOT_FRESH");
+  }
   const reload = async () => {
     const current = await loadClaimedContext();
     if (canonicalJson(deploymentLease(current, workerId)) !== lease) throw Error("FIRST_ONBOARDING_CONTEXT_CHANGED");
@@ -1852,7 +1935,9 @@ export async function runFirstOnboardingManagement(input: {
   checkWindow();
   const aws = await dependencies.awsFactory({ region: context.environment.region,
     workerRoleArn: config.firstOpenRdsAuthority?.roleArn ?? context.binding!.workerRoleArn });
-  const applied = await handleApply({ ...base, context, aws, firstOnboarding: { baselineDigest, window, onWorkloadStart: input.onWorkloadStart } });
+  const applied = await handleApply({ ...base, context, aws, firstOnboarding: {
+    baselineDigest, window, admitted: input.admitted, permanent: dependencies.tenantWorkloadStrategy?.permanent,
+    onWorkloadStart: input.onWorkloadStart } });
   if (!applied) throw Error("FIRST_ONBOARDING_CREATE_NOT_PROVED");
   await handleReconcile({ ...base, context: await reload(), aws, stack: applied.stack, firstOnboarding: { stackId: applied.stackId } });
   return { ...applied, context: await reload() };

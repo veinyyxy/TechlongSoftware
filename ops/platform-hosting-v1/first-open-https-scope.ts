@@ -25,10 +25,8 @@ export function firstOpenPrivateLookup(expected: string): LookupFunction {
   };
 }
 
-const regionalInterfaceHosts = new Set([
-  "sts", "cloudformation", "ecs", "api.ecr", "elasticloadbalancing", "rds", "secretsmanager",
-].map(service => `${service}.ca-central-1.amazonaws.com`));
-const regionalGatewayHosts = new Set(["s3.ca-central-1.amazonaws.com", "dynamodb.ca-central-1.amazonaws.com"]);
+const regionalInterfaceServices = ["sts", "cloudformation", "ecs", "api.ecr", "elasticloadbalancing", "rds", "secretsmanager", "ec2"];
+const regionalGatewayServices = ["s3", "dynamodb"];
 
 export function isFirstOpenRoute53Endpoint(value: string) {
   return /^https:\/\/vpce-[a-z0-9-]{9,95}\.route53\.us-east-1\.vpce\.amazonaws\.com$/.test(value);
@@ -38,11 +36,15 @@ export const FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT = "https://route53.amazonaws.com
 export type FirstOpenAwsRouting = "private" | "official";
 
 /** Limit the final serialized SDK request before DNS resolution or socket creation. */
-export function createFirstOpenHttpsHandler(endpoint: string, routing: FirstOpenAwsRouting = "private"): NodeHttpHandler {
+export function createFirstOpenHttpsHandler(endpoint: string, routing: FirstOpenAwsRouting = "private", region = "ca-central-1"): NodeHttpHandler {
+  if (!/^[a-z]{2}(?:-[a-z]+)+-\d$/.test(region) || /^(cn|us-gov|us-iso)/.test(region)) throw Error("ECS_FIRST_OPEN_AWS_ENDPOINT_SCOPE");
   const url = new URL(endpoint);
   const hostname = url.hostname;
+  const regionalInterfaceHosts = new Set(regionalInterfaceServices.map(service => `${service}.${region}.amazonaws.com`));
+  const regionalGatewayHosts = new Set(regionalGatewayServices.map(service => `${service}.${region}.amazonaws.com`));
   const usePrivateDns = routing === "private" && (regionalInterfaceHosts.has(hostname) || isFirstOpenRoute53Endpoint(endpoint));
-  const isOfficial = routing === "official" && (regionalInterfaceHosts.has(hostname) || endpoint === FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT);
+  const isOfficial = routing === "official" && (regionalInterfaceHosts.has(hostname) || endpoint === FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT ||
+    endpoint === "https://iam.amazonaws.com");
   // The S3 and DynamoDB gateway routes use the regional service's ordinary DNS.
   if (endpoint !== `https://${hostname}` || (!usePrivateDns && !isOfficial && !regionalGatewayHosts.has(hostname))) {
     throw Error("ECS_FIRST_OPEN_AWS_ENDPOINT_SCOPE");

@@ -1,9 +1,12 @@
+import { X509Certificate } from "node:crypto";
 import { canonicalJson, sha256Hex } from "./hash.ts";
+import tenantManagementTls from "../../../ops/platform-hosting-v1/tenant-management-tls.cjs";
 import {
   assertTenantRuntimeSecretName,
   createTenantSecretProviderEvidenceHash,
   createTenantSecretProviderReceiptHash,
   tenantRuntimeSecretExactJsonKeys,
+  tenantRuntimeManagementSecretExactJsonKeys,
   type TenantRuntimeSecretJsonKey,
   type TenantRuntimeSecretOwnershipEvidence,
   type TenantRuntimeSecretProviderApi,
@@ -27,7 +30,8 @@ type AwsSdkCommandConstructor = new (
   input: Record<string, unknown>,
 ) => unknown;
 
-type TenantRuntimeSecretMaterial = Record<TenantRuntimeSecretJsonKey, string>;
+type TenantRuntimeSecretMaterial = Record<(typeof tenantRuntimeSecretExactJsonKeys)[number], string> &
+  Partial<Record<"management_tls_certificate" | "management_tls_private_key", string>>;
 
 /**
  * Trusted, in-process generator capability. It is intentionally below the
@@ -59,10 +63,11 @@ export interface AwsSdkTenantRuntimeSecretConfig {
   expectedAccountId: string;
   expectedRegion: string;
   expectedWorkerRoleArn: string;
+  expectedEnvironmentKey?: string;
 }
 
 const secretArnPattern =
-  /^arn:aws:secretsmanager:([a-z]{2}(?:-gov)?-[a-z]+-\d):(\d{12}):secret:(techlong\/sandbox\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*)-([A-Za-z0-9]{6})$/;
+  /^arn:aws:secretsmanager:([a-z]{2}(?:-gov)?-[a-z]+-\d):(\d{12}):secret:(techlong\/[a-z0-9][a-z0-9-]{0,62}\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*)-([A-Za-z0-9]{6})$/;
 const secretNameGenerationPattern = /\/runtime\/g([1-9][0-9]*)$/;
 const idempotencyKeyPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -166,14 +171,15 @@ function exactKeys(value: object, expected: readonly string[]): boolean {
   );
 }
 
-function assertExactJsonKeys(keys: readonly string[]): void {
+function assertExactJsonKeys(keys: readonly string[], expected?: readonly TenantRuntimeSecretJsonKey[]): void {
+  const sorted = canonicalJson([...keys].sort());
+  const allowed = expected ? [expected] : [tenantRuntimeSecretExactJsonKeys, tenantRuntimeManagementSecretExactJsonKeys];
   if (
-    canonicalJson([...keys].sort()) !==
-    canonicalJson([...tenantRuntimeSecretExactJsonKeys].sort())
+    !allowed.some(schema => sorted === canonicalJson([...schema].sort()))
   ) {
     fail(
       "TENANT_SECRET_SCHEMA_INVALID",
-      "Tenant runtime Secret must contain exactly the reviewed five JSON keys.",
+      "Tenant runtime Secret must contain exactly the reviewed JSON keys.",
     );
   }
 }
@@ -223,10 +229,11 @@ function assertSecretNameOwnership(
 
 function expectedTags(
   ownership: TenantRuntimeSecretOwnershipEvidence,
+  keys: readonly TenantRuntimeSecretJsonKey[],
 ): Record<(typeof ownershipTagKeys)[number], string> {
   return {
     ManagedBy: "techlong-deployment-worker",
-    SecretSchema: "techlong-runtime-five-key-v1",
+    SecretSchema: keys.includes("management_tls_certificate") ? "techlong-runtime-management-tls-v1" : "techlong-runtime-five-key-v1",
     ResourceGeneration: String(ownership.resourceGeneration),
     OwnershipMarker: ownership.ownershipMarker,
   };
@@ -248,9 +255,10 @@ function tagsFromResponse(value: unknown): Record<string, string> {
 function assertTags(
   value: unknown,
   ownership: TenantRuntimeSecretOwnershipEvidence,
+  keys: readonly TenantRuntimeSecretJsonKey[],
 ): void {
   const actual = tagsFromResponse(value);
-  const expected = expectedTags(ownership);
+  const expected = expectedTags(ownership, keys);
   if (
     !exactKeys(actual, ownershipTagKeys) ||
     canonicalJson(actual) !== canonicalJson(expected)
@@ -294,7 +302,19 @@ function currentVersion(value: unknown): string {
   return current[0][0];
 }
 
-function parseSecretMaterial(value: unknown): readonly TenantRuntimeSecretJsonKey[] {
+function checkManagementTlsMaterial(material: Readonly<Record<string, unknown>>, expected: readonly TenantRuntimeSecretJsonKey[]) {
+  if (!expected.includes("management_tls_certificate")) return {};
+  try {
+    const certificate = new X509Certificate(material.management_tls_certificate as string);
+    const { managementTlsFingerprintSha256 } = tenantManagementTls.inspectTenantManagementTls(material,
+      certificate.subjectAltName?.slice(4) ?? "");
+    return { managementTlsFingerprintSha256 };
+  } catch {
+    return fail("TENANT_SECRET_MANAGEMENT_TLS_INVALID", "Tenant runtime Secret has invalid TLS material.");
+  }
+}
+
+function parseSecretMaterial(value: unknown, expected: readonly TenantRuntimeSecretJsonKey[]) {
   if (typeof value !== "string" || value.length < 5 || value.length > 32_768) {
     fail("TENANT_SECRET_SCHEMA_INVALID", "Tenant runtime Secret value is not valid JSON text.");
   }
@@ -305,7 +325,7 @@ function parseSecretMaterial(value: unknown): readonly TenantRuntimeSecretJsonKe
     fail("TENANT_SECRET_SCHEMA_INVALID", "Tenant runtime Secret value is not valid JSON.");
   }
   const material = record(decoded);
-  assertExactJsonKeys(Object.keys(material));
+  assertExactJsonKeys(Object.keys(material), expected);
   if (
     Object.values(material).some(
       (item) => typeof item !== "string" || item.length < 1 || item.length > 8_192,
@@ -316,14 +336,14 @@ function parseSecretMaterial(value: unknown): readonly TenantRuntimeSecretJsonKe
       "Tenant runtime Secret contains an empty, non-text, or oversized field.",
     );
   }
-  return [...tenantRuntimeSecretExactJsonKeys];
+  return { jsonKeys: [...expected], ...checkManagementTlsMaterial(material, expected) };
 }
 
-function serializeSecretMaterial(material: TenantRuntimeSecretMaterial): string {
+function serializeSecretMaterial(material: TenantRuntimeSecretMaterial, expected: readonly TenantRuntimeSecretJsonKey[]): string {
   if (!material || typeof material !== "object" || Array.isArray(material)) {
     fail("TENANT_SECRET_GENERATOR_INVALID", "Tenant Secret generator returned an invalid value.");
   }
-  assertExactJsonKeys(Object.keys(material));
+  assertExactJsonKeys(Object.keys(material), expected);
   if (
     Object.values(material).some(
       (item) => typeof item !== "string" || item.length < 1 || item.length > 8_192,
@@ -345,6 +365,7 @@ async function observationReceipt(input: {
   state: "missing" | "present";
   secretArn: string | null;
   versionRef: string | null;
+  managementTlsFingerprintSha256?: string;
   jsonKeys: readonly TenantRuntimeSecretJsonKey[];
   ownership: TenantRuntimeSecretOwnershipEvidence;
 }): Promise<TenantRuntimeSecretProviderObservation> {
@@ -361,6 +382,7 @@ async function mutationReceipt(input: {
   outcome: "created" | "already_exists";
   secretArn: string;
   versionRef: string;
+  managementTlsFingerprintSha256?: string;
   jsonKeys: readonly TenantRuntimeSecretJsonKey[];
   ownership: TenantRuntimeSecretOwnershipEvidence;
 }): Promise<TenantRuntimeSecretProviderMutationReceipt> {
@@ -389,11 +411,14 @@ export class AwsSdkTenantRuntimeSecretProvider
     config: AwsSdkTenantRuntimeSecretConfig,
     sdk: AwsSdkTenantRuntimeSecretDependencies,
   ) {
+    const role = config.expectedWorkerRoleArn.split(":role/")[1];
     if (
       !/^\d{12}$/.test(config.expectedAccountId) ||
       !/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(config.expectedRegion) ||
-      config.expectedWorkerRoleArn !==
-        `arn:aws:iam::${config.expectedAccountId}:role/${sandboxProvisionerRoleName}` ||
+      (config.expectedEnvironmentKey === undefined ?
+        config.expectedWorkerRoleArn !== `arn:aws:iam::${config.expectedAccountId}:role/${sandboxProvisionerRoleName}` :
+        !/^[a-z0-9][a-z0-9-]{0,62}$/.test(config.expectedEnvironmentKey) || !/^[A-Za-z0-9+=,.@_/-]{1,512}$/.test(role ?? "") ||
+        config.expectedWorkerRoleArn !== `arn:aws:iam::${config.expectedAccountId}:role/${role}`) ||
       !sdk.stsClient ||
       typeof sdk.stsClient.send !== "function" ||
       typeof sdk.commands.getCallerIdentity !== "function"
@@ -414,18 +439,16 @@ export class AwsSdkTenantRuntimeSecretProvider
       signal.throwIfAborted();
       const accountId = text(identity.Account);
       const callerArn = text(identity.Arn);
-      const expectedCallerPattern = new RegExp(
-        `^arn:aws:sts::${this.config.expectedAccountId}:assumed-role/` +
-          `${sandboxProvisionerRoleName}/[A-Za-z0-9+=,.@_-]{2,64}$`,
-      );
+      const roleName = this.config.expectedWorkerRoleArn.split("/").at(-1);
+      const callerPrefix = `arn:aws:sts::${this.config.expectedAccountId}:assumed-role/${roleName}/`;
       if (
         accountId !== this.config.expectedAccountId ||
         !callerArn ||
-        !expectedCallerPattern.test(callerArn)
+        !callerArn.startsWith(callerPrefix) || !/^[A-Za-z0-9+=,.@_-]{2,64}$/.test(callerArn.slice(callerPrefix.length))
       ) {
         fail(
           "TENANT_SECRET_CALLER_IDENTITY_MISMATCH",
-          "AWS Secret creation requires the exact Sandbox provisioner role and account.",
+          "AWS Secret creation requires the exact reviewed provisioner role and account.",
         );
       }
     } catch (error) {
@@ -443,6 +466,7 @@ export class AwsSdkTenantRuntimeSecretProvider
   }): Promise<{
     secretArn: string;
     versionRef: string;
+    managementTlsFingerprintSha256?: string;
     jsonKeys: readonly TenantRuntimeSecretJsonKey[];
   }> {
     input.signal.throwIfAborted();
@@ -459,7 +483,7 @@ export class AwsSdkTenantRuntimeSecretProvider
     // Secret tags bind only the immutable generation owner. The DynamoDB
     // authority and tenant database marker remain the sole mutable epoch
     // fences, so same-generation reconciles never rewrite Secret tags.
-    assertTags(described.Tags, input.expectedOwnership);
+    assertTags(described.Tags, input.expectedOwnership, input.expectedJsonKeys);
     const versionRef = currentVersion(described.VersionIdsToStages);
     const value = await this.sdk.client.send(
       new this.sdk.commands.getSecretValue({
@@ -481,9 +505,7 @@ export class AwsSdkTenantRuntimeSecretProvider
         "AWS returned a different tenant Secret or binary secret material.",
       );
     }
-    const jsonKeys = parseSecretMaterial(value.SecretString);
-    assertExactJsonKeys(input.expectedJsonKeys);
-    return { secretArn, versionRef, jsonKeys };
+    return { secretArn, versionRef, ...parseSecretMaterial(value.SecretString, input.expectedJsonKeys) };
   }
 
   async inspectSecret(input: {
@@ -492,7 +514,7 @@ export class AwsSdkTenantRuntimeSecretProvider
     expectedOwnership: TenantRuntimeSecretOwnershipEvidence;
     signal: AbortSignal;
   }): Promise<TenantRuntimeSecretProviderObservation> {
-    assertTenantRuntimeSecretName(input.secretName);
+    assertTenantRuntimeSecretName(input.secretName, this.config.expectedEnvironmentKey);
     assertExactJsonKeys(input.expectedJsonKeys);
     assertOwnership(input.expectedOwnership);
     assertSecretNameOwnership(input.secretName, input.expectedOwnership);
@@ -507,6 +529,7 @@ export class AwsSdkTenantRuntimeSecretProvider
         state: "present",
         secretArn: observed.secretArn,
         versionRef: observed.versionRef,
+        ...(observed.managementTlsFingerprintSha256 && { managementTlsFingerprintSha256: observed.managementTlsFingerprintSha256 }),
         jsonKeys: observed.jsonKeys,
         ownership: input.expectedOwnership,
       });
@@ -533,7 +556,7 @@ export class AwsSdkTenantRuntimeSecretProvider
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<TenantRuntimeSecretProviderMutationReceipt> {
-    assertTenantRuntimeSecretName(input.secretName);
+    assertTenantRuntimeSecretName(input.secretName, this.config.expectedEnvironmentKey);
     assertExactJsonKeys(input.requiredJsonKeys);
     assertOwnership(input.ownership);
     assertSecretNameOwnership(input.secretName, input.ownership);
@@ -551,6 +574,7 @@ export class AwsSdkTenantRuntimeSecretProvider
         outcome: "already_exists",
         secretArn: observed.secretArn as string,
         versionRef: observed.versionRef as string,
+        ...(observed.managementTlsFingerprintSha256 && { managementTlsFingerprintSha256: observed.managementTlsFingerprintSha256 }),
         jsonKeys: observed.jsonKeys,
         ownership: input.ownership,
       });
@@ -562,6 +586,8 @@ export class AwsSdkTenantRuntimeSecretProvider
     await this.assertExactCallerIdentity(input.signal);
 
     let createdByThisCall = true;
+    let createdVersion: string | undefined;
+    let createdFingerprint: string | undefined;
     try {
       input.signal.throwIfAborted();
       const material = await this.sdk.materialGenerator.generate({
@@ -570,7 +596,8 @@ export class AwsSdkTenantRuntimeSecretProvider
         signal: input.signal,
       });
       input.signal.throwIfAborted();
-      const secretString = serializeSecretMaterial(material);
+      const secretString = serializeSecretMaterial(material, input.requiredJsonKeys);
+      createdFingerprint = checkManagementTlsMaterial(material, input.requiredJsonKeys).managementTlsFingerprintSha256;
       const clientRequestToken = await sha256Hex(input.idempotencyKey);
       const created = await this.sdk.client.send(
         new this.sdk.commands.createSecret({
@@ -578,7 +605,7 @@ export class AwsSdkTenantRuntimeSecretProvider
           Description: "Techlong generation-owned tenant runtime secret",
           ClientRequestToken: clientRequestToken,
           SecretString: secretString,
-          Tags: Object.entries(expectedTags(input.ownership)).map(
+          Tags: Object.entries(expectedTags(input.ownership, input.requiredJsonKeys)).map(
             ([Key, Value]) => ({ Key, Value }),
           ),
         }),
@@ -596,6 +623,7 @@ export class AwsSdkTenantRuntimeSecretProvider
         fail("TENANT_SECRET_RECEIPT_INVALID", "AWS CreateSecret returned incomplete metadata.");
       }
       assertSecretArn(secretArn, { ...this.config, secretName: input.secretName });
+      createdVersion = versionRef;
     } catch (error) {
       rethrowAbort(input.signal);
       if (!isAlreadyExists(error)) {
@@ -605,7 +633,7 @@ export class AwsSdkTenantRuntimeSecretProvider
       createdByThisCall = false;
     }
 
-    // Independent readback proves both the exact tags and the five-key schema,
+    // Independent readback proves both the exact tags and the selected schema,
     // including response-loss and ResourceExists retry paths.
     const after = await this.inspectSecret({
       secretName: input.secretName,
@@ -613,7 +641,8 @@ export class AwsSdkTenantRuntimeSecretProvider
       expectedOwnership: input.ownership,
       signal: input.signal,
     });
-    if (after.state !== "present" || !after.secretArn || !after.versionRef) {
+    if (after.state !== "present" || !after.secretArn || !after.versionRef || (createdVersion !== undefined &&
+      (after.versionRef !== createdVersion || after.managementTlsFingerprintSha256 !== createdFingerprint))) {
       fail(
         "TENANT_SECRET_CREATE_UNVERIFIED",
         "Tenant Secret was not independently observed after CreateSecret.",
@@ -623,6 +652,7 @@ export class AwsSdkTenantRuntimeSecretProvider
       outcome: createdByThisCall ? "created" : "already_exists",
       secretArn: after.secretArn,
       versionRef: after.versionRef,
+      ...(after.managementTlsFingerprintSha256 && { managementTlsFingerprintSha256: after.managementTlsFingerprintSha256 }),
       jsonKeys: after.jsonKeys,
       ownership: input.ownership,
     });
@@ -635,7 +665,7 @@ export class AwsSdkTenantRuntimeSecretProvider
     signal: AbortSignal;
   }): Promise<TenantRuntimeSecretProviderDeleteReceipt> {
     input.signal.throwIfAborted();
-    assertTenantRuntimeSecretName(input.secretName);
+    assertTenantRuntimeSecretName(input.secretName, this.config.expectedEnvironmentKey);
     assertOwnership(input.expectedOwnership);
     assertSecretNameOwnership(input.secretName, input.expectedOwnership);
     if (!idempotencyKeyPattern.test(input.idempotencyKey)) {

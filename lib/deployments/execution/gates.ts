@@ -9,6 +9,8 @@ import type {
 } from "./contracts.ts";
 import { FIRST_OPEN_BASELINE_BINDING } from "./first-onboarding-baseline-versions.ts";
 import { FIRST_OPEN_SECOND_SLOT, type FirstOpenSecondSlotApproval } from "./first-open-second-slot.ts";
+import { matchesFirstOpenEnvironment } from "../first-onboarding.ts";
+import type { FirstOpenEnvironmentScope } from "../../../ops/platform-hosting-v1/first-open-environment.ts";
 
 export const AWS_SANDBOX_CONFIRMATION_PHRASE =
   "I_ACKNOWLEDGE_AWS_SANDBOX_COST_AND_TTL";
@@ -38,7 +40,7 @@ type EcsFirstOpenExecutionScope = Readonly<{
 }>;
 type EcsFirstOpenTaskScope = Readonly<{ taskArn: string; taskDefinitionArn: string; roleArn: string }>;
 export type EcsFirstOpenRdsAuthority = EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope &
-  { readonly [ecsFirstOpenAuthorityBrand]: true; readonly transport?: "web_child" };
+  { readonly [ecsFirstOpenAuthorityBrand]: true; readonly transport?: "web_child"; readonly environment?: FirstOpenEnvironmentScope };
 
 /** Only the prepared ECS entry calls this after local task attestation, the
  * exact durable dispatch ACK and reviewed resource binding. */
@@ -47,18 +49,27 @@ export function createEcsFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope
 }
 
 /** The Web host may be shared by many approved executions. */
-export function createWebChildFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope): EcsFirstOpenRdsAuthority {
-  return bindFirstOpenRdsAuthority(input, "web_child");
+export function createWebChildFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope,
+  environment?: FirstOpenEnvironmentScope): EcsFirstOpenRdsAuthority {
+  return bindFirstOpenRdsAuthority(input, "web_child", environment);
 }
 
-function bindFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope, transport?: "web_child"): EcsFirstOpenRdsAuthority {
+function bindFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstOpenTaskScope, transport?: "web_child",
+  environment?: FirstOpenEnvironmentScope): EcsFirstOpenRdsAuthority {
   const { taskArn, taskDefinitionArn, roleArn, executionId, jobId, instanceId, workspaceId, writeBefore } = input;
+  const definitionPrefix = environment &&
+    `arn:aws:ecs:${environment.region}:${environment.account}:task-definition/${environment.webTaskFamily}:`;
+  const taskPrefix = environment ? environment.webClusterArn.replace(":cluster/", ":task/") + "/" :
+    "arn:aws:ecs:ca-central-1:402010193138:task/techlong-sandbox-platform/";
   const transportMatches = transport === "web_child"
-    ? roleArn === ECS_FIRST_OPEN_WEB_CHILD_ROLE && ecsFirstOpenWebDefinition.test(taskDefinitionArn)
+    ? environment && definitionPrefix
+      ? roleArn === environment.webRoleArn && taskDefinitionArn.startsWith(definitionPrefix) &&
+        /^[1-9][0-9]{0,8}$/.test(taskDefinitionArn.slice(definitionPrefix.length))
+      : roleArn === ECS_FIRST_OPEN_WEB_CHILD_ROLE && ecsFirstOpenWebDefinition.test(taskDefinitionArn)
     : roleArn === ecsFirstOpenRdsRole &&
       /^arn:aws:ecs:ca-central-1:402010193138:task-definition\/techlong-sandbox-first-open-v1:[1-9][0-9]{0,8}$/.test(taskDefinitionArn);
   if (!transportMatches ||
-      !/^arn:aws:ecs:ca-central-1:402010193138:task\/techlong-sandbox-platform\/[a-f0-9]{32}$/.test(taskArn) ||
+      !taskArn.startsWith(taskPrefix) || !/^[a-f0-9]{32}$/.test(taskArn.slice(taskPrefix.length)) ||
       !/^exec_[a-f0-9]{32}$/.test(executionId) || !/^job_[a-f0-9]{24}$/.test(jobId) ||
       jobId === FIRST_OPEN_BASELINE_BINDING.jobId || jobId === FIRST_OPEN_SECOND_SLOT.jobId ||
       ![taskArn, taskDefinitionArn, executionId, jobId, instanceId, workspaceId].every(value => typeof value === "string" && value.trim() === value) ||
@@ -67,6 +78,7 @@ function bindFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstO
   const authority: EcsFirstOpenRdsAuthority = Object.freeze({
     taskArn, taskDefinitionArn, roleArn, executionId, jobId, instanceId, workspaceId, writeBefore,
     ...(transport && { transport }),
+      ...(environment && { environment }),
     [ecsFirstOpenAuthorityBrand]: true as const,
   });
   ecsFirstOpenAuthorities.add(authority);
@@ -75,9 +87,11 @@ function bindFirstOpenRdsAuthority(input: EcsFirstOpenExecutionScope & EcsFirstO
 
 export function assertEcsFirstOpenRdsApproval(authority: EcsFirstOpenRdsAuthority | undefined,
   config: DeploymentWorkerRuntimeConfig, approval: EcsFirstOpenExecutionScope, now: number) {
+  const environment = authority?.environment;
   if (!authority || !ecsFirstOpenAuthorities.has(authority) || config.workerEnabled !== false || config.applyEnabled !== false ||
-      config.expectedAccountId !== ecsFirstOpenAccount || config.expectedRegion !== ecsFirstOpenRegion ||
-      config.environmentKey !== ecsFirstOpenEnvironmentKey || config.workerRoleArn !== authority.roleArn ||
+      config.expectedAccountId !== (environment?.account ?? ecsFirstOpenAccount) ||
+      config.expectedRegion !== (environment?.region ?? ecsFirstOpenRegion) ||
+      config.environmentKey !== (environment?.environmentKey ?? ecsFirstOpenEnvironmentKey) || config.workerRoleArn !== authority.roleArn ||
       !Number.isSafeInteger(now) || authority.writeBefore <= now || authority.writeBefore > now + 3_600_000 ||
       authority.executionId !== approval.executionId || authority.jobId !== approval.jobId ||
       authority.instanceId !== approval.instanceId || authority.workspaceId !== approval.workspaceId ||
@@ -88,11 +102,16 @@ export function assertEcsFirstOpenRdsApproval(authority: EcsFirstOpenRdsAuthorit
 /** Preserve the stored environment binding for ordinary and Express workers. */
 export function assertEcsFirstOpenRdsContext(authority: EcsFirstOpenRdsAuthority, context: DeploymentExecutionContext) {
   const { environment, binding, job, deployment, appInstance, workspace } = context;
-  if (!ecsFirstOpenAuthorities.has(authority) || environment.id !== ECS_FIRST_OPEN_RDS_ENVIRONMENT_ID ||
-      environment.key !== ecsFirstOpenEnvironmentKey || environment.kind !== "aws_sandbox" ||
-      environment.expectedAccountId !== ecsFirstOpenAccount || environment.region !== ecsFirstOpenRegion ||
-      environment.cellKey !== "cell-sandbox-1" || environment.applyEnabled !== false || environment.status !== "active" ||
-      binding?.environmentId !== environment.id || binding.status !== "active" || binding.workerRoleArn !== ecsFirstOpenSharedRole ||
+  const scope = authority.environment;
+  const exactEnvironment = scope ? matchesFirstOpenEnvironment(environment, scope) :
+    environment.id === ECS_FIRST_OPEN_RDS_ENVIRONMENT_ID && environment.key === ecsFirstOpenEnvironmentKey &&
+    environment.kind === "aws_sandbox" && environment.expectedAccountId === ecsFirstOpenAccount &&
+    environment.region === ecsFirstOpenRegion && environment.cellKey === "cell-sandbox-1" &&
+    !environment.applyEnabled && environment.status === "active";
+  if (!ecsFirstOpenAuthorities.has(authority) || !exactEnvironment ||
+      binding?.environmentId !== environment.id || binding.status !== "active" ||
+      binding.workerRoleArn !== (scope?.provisionerRoleArn ?? ecsFirstOpenSharedRole) ||
+      (scope && binding.cloudFormationRoleArn !== scope.cloudFormationRoleArn) ||
       job.id !== authority.jobId || job.jobType !== "apply" || job.attempt !== 1 || job.maxAttempts !== 1 ||
       job.leaseExpiresAt !== authority.writeBefore || !job.leaseToken || deployment.id !== job.deploymentId ||
       deployment.environmentId !== environment.id || deployment.appInstanceId !== authority.instanceId ||

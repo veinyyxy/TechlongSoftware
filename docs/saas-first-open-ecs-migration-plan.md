@@ -1,12 +1,14 @@
 # SaaS 租户首次开通总方案
 
-**2026-11-27（温尼伯）**　Web 容器按单启动独立 Node.js 子进程。基础设施定稿为单 VPC、共享公网 ALB、平台与租户独立 Fargate 服务、一个私有 RDS 实例内两个业务库。T1–T3、T4.1 原完成记录及 Web 子进程离线证据保留。T4.2「安装候选」进行中。[共享 ALB 与 RDS 变更定稿](saas-first-open-shared-alb-rds-change.md) · [Web 子进程变更](saas-first-open-web-child-process-change.md) · [当前继续点](#first-open-current)
+**当前独立改造。** 正式调用链、逐单清理权限、失败开通资源核销、首单付款草稿恢复及正式租户收款固定版本消费已完成离线检查。平台部署与租户开通生命周期分离，离线验收通过。真实部署与镜像发布保持暂停。T4.2 保留历史收尾及现场双库免测记录，T4.3 正式切换继续暂停。 [当前复核](#tenant-opening-separation-local-audit) · [真实准备暂停台账](#sandbox-live-preparation-paused)
+
+**2026-11-27（温尼伯）历史架构记录。** Web 容器按单启动独立 Node.js 子进程。基础设施定稿为单 VPC、共享公网 ALB、平台与租户独立 Fargate 服务、一个私有 RDS 实例内两个业务库。T1–T3、T4.1 原完成记录及 Web 子进程离线证据保留。 [共享 ALB 与 RDS 变更定稿](saas-first-open-shared-alb-rds-change.md) · [Web 子进程变更](saas-first-open-web-child-process-change.md)
 
 ## 1. 改什么，为什么改
 
 客户只和 SaaS 交互：付款后看见待开通，开通后在同一平台取得访问地址。如果开通中断，平台应能指出卡在哪一步，而不需要客户找 GitHub run，也不应让客户再买一次。
 
-原有 Sandbox 路径把合格的 Stripe 付款登记为一条待审任务，由 GitHub dispatcher 配对启动 Management、RunOnce 和 Inspect。T1–T3 已按原独立 ECS 方案离线验收。现行单笔首开改由 Web 子进程承载。部署到 AWS 时，将获批的 SaaS 控制数据从 Neon、租户业务数据从 Aurora PostgreSQL 分别迁至同一私有 RDS for PostgreSQL 实例内的独立业务库。两库分别切换。开通子进程从 Web 宿主访问私有数据库和共享公网 ALB。本地 SaaS 继续使用 Neon。[原 Sandbox 入口](../.github/workflows/sandbox-first-open-v1.yml) · [数据库迁移范围](#rds-migration)
+原有 Sandbox 路径把合格的 Stripe 付款登记为一条待审任务，由 GitHub dispatcher 配对启动 Management、RunOnce 和 Inspect。T1–T3 已按原独立 ECS 方案离线验收。现行单笔首开改由 Web 子进程承载。两库正式切换继续暂停。本地 SaaS 继续使用 Neon。当前架构中，开通子进程从 Web 宿主访问私有数据库和本单租户任务的私网 TLS 9443。Inspector 通过共享公网 ALB 的 443 业务入口另行检查租户健康和就绪。 [原 Sandbox 入口](../.github/workflows/sandbox-first-open-v1.yml) · [数据库迁移范围](#rds-migration) · [现行网络架构](saas-first-open-shared-alb-rds-change.md)
 
 **规则：GitHub 只参与软件交付，不参与任何一笔客户订单的开通。**
 
@@ -120,8 +122,8 @@
 | I1 Web ECS 服务、平台及租户镜像 | 复用 Web 任务定义和固定平台镜像，内含正式子入口及固定依赖。租户 API 使用单独的后端摘要。 | 核对默认 Web 启动、同容器子进程、资源容量和 Web 可用。平台及租户 ECS 的候选定义均关闭容器日志转发。 |
 | I2 Web 本地启动入口 | 批准事务提交后，仅一个 Web 副本按执行编号启动固定模块。 | 核对子进程身份绑定、单次领取及启动失败／未知回执。旧 Lambda ZIP、专用任务定义及每单 ECS 启动回包属于历史。 |
 | I3 执行角色、任务角色及分库登录 | 平台和租户的执行、应用角色分别绑定。Web 与其子进程共享 Web 任务角色，数据库登录按 Web、支付、开通、租户应用、只读核验和迁移用途授权。 | 同一 RDS 实例、不同库和角色；核对跨库拒绝、固定版本 Secret。采用 IAM 数据库认证时绑定该实例的 DbiResourceId 与数据库用户名。 |
-| I4 公网入口、出站与私有数据 | 一个 VPC；Web／租户任务公网出站，共用公网 ALB 443／8443。RDS 5432 保持私有。 | 核对实际路由、业务端口的 ALB 来源、证书、Host／路径、目标组、GitHub 应用与网络两层结果。见第 5.2 节。 |
-| I5 费用与退出 | 一平台一租户、平均合计 1 LCU、两套独立 ECS 服务与一个共享 RDS 实例，基础小计 USD 98.82/月。 | 清单注明共享资源的唯一归属、保留依赖和撤回边界，另列过滤、流量等未计费用及实际试装预算。[费用明细](saas-first-open-shared-alb-rds-change.md#cost) |
+| I4 公网入口、出站与私有数据 | 一个 VPC。Web 和租户任务公网出站，共用公网 ALB HTTPS 443。管理通过同一 VPC 的租户任务私网 TLS 9443。RDS 5432 保持私有。 | 核对实际路由、安全组来源、443 管理路径拒绝、ECS/ENI 归属、私网服务器身份、业务目标组及 GitHub 应用与网络两层结果。见第 5.2 节。 |
+| I5 费用与退出 | 一平台一租户、平均合计 1 LCU、两套独立 ECS 服务与一个共享 RDS 实例，基础小计 USD 94.80/月。原 8443 方案 USD 98.82/月保留作历史。 | 清单注明共享资源归属、旧监听器消费方和撤回边界，另列未计费用及实际试装预算。 [费用明细](saas-first-open-shared-alb-rds-change.md#cost) |
 
 **安装审批材料**列明复用的资源、每个栈的模板差异、每项权限的调用方与目标，以及失败后如何核对已生效的变更。若验证需要恢复当前停用的资源，将资源、费用和启停时段列入本次审批。
 
@@ -135,7 +137,7 @@
 |---|---|
 | 平台用户、管理员及 Stripe 回调 → Web | 平台域名的公网 HTTPS 443 路由至 Web 目标组。Stripe 验签并去重。 |
 | 买家及 Inspector → 租户 API | 同一公网 ALB 的 443 按租户 Host 路由。Inspector 经该入口读取 `/health` 和 `/ready`。租户域名下的 `/api/saas` 及子路径优先返回 404。 |
-| Management → 租户管理接口 | 同一 ALB 的 8443 验证客户端证书，仅转发匹配本租户 Host 和管理路径的请求。后端再验签名、租户及执行授权。两个监听器复用该租户的目标组。 |
+| Management／Inspector → 租户管理接口 | Web 子进程绑定已审租户栈和 ECS 服务，核对任务定义、运行任务及 ENI 后，通过私网 IPv4 的 TLS 9443 访问对应 API 容器。临时地址逐次核对。后端校验 JWT 签名、实例和执行授权。 |
 | Web／开通子进程、租户 API → 数据库 | 走同一 RDS 私有端点 5432，验 TLS、实例、数据库与角色。租户登录不可连接控制库，管理角色只初始化本单获准的空库。 |
 | ECS、Web／子进程 → AWS 服务及 Stripe | 执行角色拉私有 ECR 固定摘要并取固定版本 Secret；公网 HTTPS 访问批准的 AWS 服务端点（含 Route 53 API），区域 S3／DynamoDB 走网关端点。仅 Web 支付功能访问 Stripe API。 |
 
@@ -149,7 +151,7 @@
 
 <a id="t4-sequence"></a>
 
-T1 和 T2 可分别开发，两项通过后进入 T3。T1–T3 已按原执行模型完成，T4.1 双库适配及本地范围的合成迁移演练已完成。后续依次为 T4.2、T4.3、T4.4 和 T5，Sandbox SaaS 控制库测试数据盘点已完成，本次仅恢复该库测试数据导入。T4.2 试装已撤回，用户已明确跳过尚未执行的两项双库现场测试，凭已有实证和免测决定进入下一阶段的准备。表内已完成项和下方历史回执仅证明当时的模型。T4.1 分别登记无需数据库的断网检查、SaaS 的 Neon 联网测试和租户服务端的本地库测试。RDS 私网实连从获批的 T4.2 云上验证开始。真实读取、安装、切库、公私网环境验证和退役的授权，以覆盖该对象和动作的当轮批准为准。T5 单独批准一条已付款且仍可领取的 Sandbox 任务。
+下表保留原实施顺序和各阶段验收口径。T1–T3 已按原执行模型完成，T4.1 双库适配及本地合成迁移演练已完成。T4.2 已收尾，试装已撤回，双库现场测试按用户决定跳过。T4.3 的 Sandbox SaaS 控制库测试数据导入已完成，正式切换暂停。独立 TLS 和多环境开通改造按第 6.1 节单独登记。真实读取、安装、切库、公私网验证和退役的授权，以覆盖对应对象和动作的当轮批准为准。
 
 | 阶段 | 唯一交付 | 怎样算通过 |
 |---|---|---|
@@ -157,7 +159,7 @@ T1 和 T2 可分别开发，两项通过后进入 T3。T1–T3 已按原执行�
 | T2 实例审批与日志（已完成） | 按实例提供审批、状态和只读过程日志。 | 两人并发批准 A 只产生一条启动意图，B 继续待开通。失败日志定位到步骤，查看日志无副作用，越权请求被拒绝。 |
 | T3 模拟 ECS 串联一单（已完成） | 把 T1 和 T2 接成从批准到激活、回读的一条离线流程。 | 一个执行编号只启动并领取一次。重复调度、回包丢失、迁移失败、自检不符及提交后回读失败，均显示已查实的状态。 |
 | T4.1 双库适配与迁移演练 | 用合成数据验证第 4.2 节的两套迁移及按环境选择连接的行为。 | 本地 SaaS 在现有 Neon 测试库验证 Web、调度、领取与独立连接回读。租户服务端在用户已有的本地数据库验证可用的隔离样本、目标归属和基线。逐库记录实际测试环境、版本、恢复、对账和回退结果。复验改动涉及的 T1–T3 行为。 |
-| T4.2 安装目标环境并验证切库前置条件（试装已收尾，本次双库测试按用户指示跳过） | 本地完成新版安装候选，获批后交付共享 RDS 双业务库及必要环境。 | Web 子进程按原证据做受影响回归。新 I1–I5 候选合批离线验证；另批安装后核对单 VPC、共享 ALB、私有数据库、跨库授权、恢复及迁移通路。业务写入端仍指源库。T4 云端只验环境。GitHub Actions 按各仓选择的分支构建、扫描，经用户本人批准发布作业后推送到各自私有 ECR。安装阶段是否继续由用户另行指示。 |
+| T4.2 安装目标环境并验证切库前置条件（历史已收尾） | 共享 RDS 和必要环境的安装候选及现场回执。 | 试装已撤回，双库现场测试按用户决定跳过。原候选验证、试装与撤回证据保留作历史回执。 |
 | T4.3 逐库切换与对账（Sandbox SaaS 测试数据导入已完成，正式切换暂停） | 按获批窗口为两套库分别交付唯一写入目标及切换回执。 | 按第 4.2 节最终同步和核对，再切换该库的应用。分别记录租户业务回读、控制库订单和开通记录回读。第一库及“一新一旧”的过渡状态通过后才切下一库。 |
 | T4.4 切库后网络环境验收 | 在最终 Web 和租户网络及角色下复核公网入口、出站与私有数据库。 | 按第 5.2 节从已有获批位置区分配置、程序拒绝及实际网络结果，核对 GitHub 网络层阻断。第 5.3 节获批退役项做完并复验。客户任务领取数为零。 |
 | T5 单实例真实技术验收 | T4 通过后，另批一条已付款且仍可领取的 Sandbox 订单完成正式首开。 | 停用该单的旧来源。管理员批准一次，同一 Web 容器内一个子进程依次执行 Worker → Management → Inspector，一次领取。核对实际租户资源、配置、就绪和激活回读，记录子进程退出及 Web 可用。 |
@@ -167,6 +169,261 @@ T1 和 T2 可分别开发，两项通过后进入 T3。T1–T3 已按原执行�
 <a id="first-open-current"></a>
 
 ### 6.1 跟踪表：每次推进更新哪一行
+
+<a id="tenant-opening-lifecycle-separation"></a>
+#### 平台部署与租户开通生命周期分离的历史验收记录
+
+此前登记“离线验收通过”。现行结论见[第 1–7 节本地复核](#tenant-opening-separation-local-audit)。以下保留原回执及当时的继续点。
+
+- **配置、审批和时限。** 继续复用 `foundation:prepare`、`foundation:config`、`deploy.mjs` 和 `delete-platform.mjs`。正式校验移除逐单数组和八单上限，改由 Web 使用环境级安装绑定。付款提供 `jobId` 和 `workspaceId`，审批事务冻结 `scope`，失败清理取环境策略与权限证据。`0017` 存储环境、快照和摘要，`0018` 添加租户支付的固定版本授权引用。未决旧执行阻止升级，历史执行仍可查且不会因升级再启动。旧迁移文件及校验和保留。 [实施依据](saas-platform-deployment-tenant-opening-separation-change.md) · [0017](../db/postgres-migrations/0017_first_open_approval_snapshots.sql) · [0018](../db/postgres-migrations/0018_tenant_payment_authorizations.sql)
+- **按单准备和清册。** `persistence` 取共享桶、确定性前缀及本单媒体角色独立回读，`payment` 使用获批的测试支付 Secret，或读取正式环境与工作区的租户授权。IAM 候选适配 `process-lease/v1` 并按本单收紧 STS 与 CloudFormation 权限。整套删除发现动态工作负载栈、媒体栈和执行角色栈时先核实物理归属，待退役或归属不明时在首次删除前停止。 [媒体与执行角色](../ops/platform-hosting-v1/first-open-tenant-media.ts) · [删除盘点](../ops/platform-hosting-deploy-v1/platform-delete-tenant-stacks.mjs)
+- **完成的离线检查。** 两区域各用一个持续运行的本机 Web 从零笔合成付款开始，动态登记三单，各启动三个真实子进程，按单领取、配置、核验和激活回读。两套环境各模拟三个独立数据库、ECS 服务和运行 Secret，实际生成三个独立 TLS 身份，各使用一个共享桶和三个不同前缀。真实本机 TLS 1.3 校验管理域名和证书指纹，AWS、数据库、Stripe 与公网买家入口使用替身。Sandbox 模拟环境第九单在同一 Web PID 下通过。运行时复跑 181 项通过、1 项历史流程跳过，可移植性与删除整组 48 项通过，媒体及 IAM 18 项通过，租户后端 TLS 与 JWT 7 项通过，各组 0 失败。 [逐项证据与命令](../outputs/platform-tenant-opening-separation/verification.md)
+- **前次检查点。** 当时正式 CLI 的零订单环境和控制库准备可生成并独立回读，启用开通的 Web 预览以 `PLATFORM_PERMANENT_TENANT_EXECUTION_INJECTION_UNVERIFIED` 在首次发布写入前停止。当时尚缺租户专属执行角色接线、正式租户收款授权写入、单租户退役和连贯双环境验收。 [前次 CLI 回执](../outputs/platform-tenant-opening-separation/control-cli.log)
+- **范围。** AWS、Stripe 实连、真实数据库连接及启停、GitHub 推送及派发、镜像发布、云资源创建或删除和真实开通均为零。真实 `target.json` 摘要保持原值。T4.2 保留收尾记录，T4.3 正式切换暂停。
+- **前次继续点。** 当时需补齐并离线验收正式按单资源授权闭环，再从正式 CLI 的零订单安装贯通两环境各三单，复核配置、平台栈、Web 任务定义、镜像和 Web PID 的前后证据。
+
+##### 按单授权闭环续作
+
+- **角色和版本。** 租户独立 ECS 执行角色接到开通子进程、任务定义、Management、Inspector 和私网目标。按本单固定 Secret 版本登记物理 RoleId、所属栈及边界证据。正式 Web 计划复核托管策略版本和角色信任，有漂移即在首次发布写入前停止。TLS 轮换先建立同一 Secret 的双版本授权，验证新任务及旧任务排空后才收窄，回退沿同一机制。长租户域名由精确 DNS SAN 匹配。 [账号角色及轮换证据](../outputs/platform-tenant-opening-separation/continuation-authority.log)
+- **付款与退役。** `0019` 为正式工作区所有者加入固定租户收款版本的受限登记和撤销，用可信账号凭据管理端的标签核对租户和版本。`0020` 为单租户退役加有批准摘要的控制库锁定及防重建记录。现有环境的控制库可只补这两个迁移。单租户删除复核当前任务、固定 Secret、独占逻辑库和租户 S3 前缀，覆盖同一 Secret 完成轮换后的核销。Secret 使用七天恢复窗口。 [控制库 CLI](../outputs/platform-tenant-opening-separation/continuation-control-cli.log) · [退役测试](../outputs/platform-tenant-opening-separation/tenant-retirement-next.log)
+- **连续验收。** 两套环境使用相同的平台镜像摘要及相同的租户镜像摘要。每个环境的正式 CLI 完成一次基础设施安装和一次 Web 发布，再以实际任务绑定启动本机 Web。两边各新增三笔合成付款、审批、单次领取和激活回读。平台与 Cell 栈、Web 任务定义、目标材料原始 SHA-256、固定镜像、Web PID 前后一致，新增平台部署写入为零，再次生成计划为 `noop`。Sandbox 模拟环境的第九单在同一 PID 激活。Web、子进程和 TLS 握手实际运行，AWS、Stripe、数据库和公网入口由本地替身提供。 [双环境 CLI 与 Web 证据](../outputs/platform-tenant-opening-separation/continuation-formal-web.log) · [验收清单与命令](../outputs/platform-tenant-opening-separation/continuation-verification.md)
+- **范围与剩余项。** 用户真实目标配置原始 SHA-256 保持不变。本轮实际 AWS、Stripe、数据库、GitHub、镜像发布、现场开通和退役操作均为零，新增实际云费用为 USD 0。真实启用需要另审环境 IAM 和部署范围。正式收款需已有可信凭据管理端授权。真实退役需已批准的清理身份和对精确逻辑库及租户角色获权的私网 DBA 会话。
+- **真实只读预检的本地准备。** 唯一现有目标材料 `aws_deploy_materials/target.json` 指向 Sandbox `402010193138 / ca-central-1`、身份 `techlong-sandbox-dev`，本机可见 `techlong-sandbox-user` Profile。材料仍为 `install`，缺公有托管区 ID、ACM 证书 ARN、RDS CA Secret ARN 和版本。控制库绑定与就绪回执、固定发布及首开配置尚未提供。正式配置生成器的本地 `--read-scope` 返回 `PLATFORM_TARGET_DOMAIN_OR_EDGE`，AWS 请求为零。旧基础设施预览保留，当前 `foundation:prepare` 可能读取特定公共 CA Secret 的值，因此下面先限定为元数据核对。
+  - **已批准范围。** `techlong-sandbox-user` 仅用于该 Sandbox，共最多 19 个 AWS 请求，每项不自动重试。STS `GetCallerIdentity` 1 次，先核对账号及用户。CloudFormation `DescribeStacks` 各 1 次，仅限 `techlong-sandbox-platform-hosting-v1` 和 `techlong-sandbox-cell-sandbox-1`。RDS `DescribeDBInstances` 1 次，仅限 `techlong-sandbox-control-pg16`。DynamoDB `DescribeTable` 1 次，仅限 `techlong-platform-operation-coordination`。IAM `GetRole` 各 1 次，仅限 `TechlongSandboxPlatformStackExecutionRole`、`TechlongSandboxPlatformWebExecutionRole`、`TechlongSandboxT42PlatformEcrPublisherRole`。ECR `DescribeRepositories` 1 次，仅限 `techlong-sandbox-platform-web`。Route 53 定向公有区查找 1 次，只在 `sandbox.techlong.cloud` 有唯一匹配时再分别用 `GetHostedZone` 和 `ListTagsForResource` 核对 1 次。ACM 已签发及待验证证书列表 1 次，最多对 5 张可能覆盖 `console.sandbox.techlong.cloud` 与 `*.sandbox.techlong.cloud` 的证书分别执行一次 `DescribeCertificate`。Secrets Manager `DescribeSecret` 1 次，仅限 `techlong-sandbox/foundation/rds-ca`。
+  - **停止条件。** STS 身份不符即停止后续请求。列表不完整、匹配不唯一、对象不存在或缺权时记录具体缺项，其余独立查询仍可完成。只保留与目标相关的归属、状态和版本元数据。批准范围不包含 Secret 值、数据库连接、GitHub 或 AWS 写入。
+- **真实元数据回执。** 身份匹配 `402010193138` 的 `techlong-sandbox-dev`，区域 `ca-central-1`。共发起 12／19 次，7 次返回观察结果、5 次直接返回指定对象不存在、其他错误 0。公有区和证书均无匹配，随之跳过两项托管区详情和最多五项证书详情。该批已结束。 [脱敏请求与回执](../outputs/platform-tenant-opening-separation/sandbox-metadata-approved-preflight.jsonl)
+  - **现存对象。** 协调表 `ACTIVE`，TableId 与材料一致。CloudFormation 执行角色和 Web 执行角色存在，观察到各自的服务信任。平台 ECR 仓库存在且标签不可变。角色有效权限和当前镜像摘要未包含在本批核对。
+  - **新安装缺项。** 指定的平台栈、Cell 栈、控制 RDS 实例、ECR 发布角色和 RDS CA Secret 不存在。`sandbox.techlong.cloud` 无匹配公有托管区，ACM 未见匹配候选。指定控制库就绪条件未达到，当前材料缺少固定发布和首开绑定，正式部署计划尚未生成。真实目标文件摘要保持不变。实际 AWS 写入、Secret 值读取、数据库连接和 GitHub 操作为零。
+- **当时的唯一下一步。** 按 Sandbox 新安装整理缺失基础资源和 ECR 发布角色的准备清单，供审批。T4.2 保留历史收尾，T4.3 正式切换继续暂停。
+
+<a id="sandbox-install-preparation-review"></a>
+##### Sandbox 新安装准备清单待审批
+
+- **目标与完成项。** `402010193138 / ca-central-1 / aws-sandbox-ca-central-1`，使用 `techlong-sandbox-user` 核对准确 IAM 用户及物理 ID。依据上一批元数据，列出 `sandbox.techlong.cloud.` 公有托管区、平台和租户域名 ACM 证书、公开 RDS CA Secret，以及显式锁定的 `TechlongSandboxT42PlatformEcrPublisherRole`。复用现有 `foundation:prepare`、目标校验器和 ECR 策略生成器。基础部分及角色锁定候选分别最多 5 次与 2 次写入，待后续审批。父区 NS 委派需获权管理者用实际四个 NS 处理。新增基础月费估算 USD 0.90，另计请求等用量。 [审批清单](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-review.md)
+- **证据与范围。** 本地校验新安装目标、历史回执及平台仓库绑定，生成准确的初始 Deny 信任和最小内联策略。基础准备、云端适配和 ECR 发布校验的离线回归共 25 项通过、0 项失败。真实目标和隔离副本 SHA-256 一致。审批清单 SHA-256 `eadbfab56e7c31dee59663c2bf943eca3880c2e5834c7f1c4a24de525d967092`。本次 AWS 账户调用、AWS 写入、GitHub 请求、真实库连接、镜像发布和部署均为零。上一批 12／19 次读取已结案。 [范围与策略 JSON](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-candidate.json) · [离线回归](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-local.tap) · [原回执](../outputs/platform-tenant-opening-separation/sandbox-metadata-approved-preflight.jsonl)
+- **剩余项。** 待批范围为最多 7 次 AWS 服务定向只读，另含公开 CA 下载和父子域 NS 查询。旧范围未用次数不续用。仍缺本轮现场预览和 OIDC provider 回读、父区 DNS 控制和委派信息、固定发布及控制库就绪证据。后续准备写入、发布角色信任启用、镜像发布、基础设施及 Web 部署各按实际范围审批。
+- **当时的继续点。** 获批后，在隔离材料目录执行 Sandbox 基础资源的限额只读预览及平台 ECR 仓库、锁定发布角色和 OIDC 定向预检，回填实际计划与摘要。 [审批清单](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-review.md)
+
+<a id="sandbox-install-preparation-live-preview"></a>
+##### Sandbox 新安装真实只读预览已完成
+
+- **实际执行及范围。** 用户批准 `eadbfab56e7c31dee59663c2bf943eca3880c2e5834c7f1c4a24de525d967092` 的预览范围，刷新同一 Profile 后，2026-12-15 本机 22:19:41–22:19:45（UTC−05:00）核对 Sandbox `402010193138 / ca-central-1` 的用户 ARN 和物理 ID。实际发起 7／7 次，4 次返回查询结果、3 次返回准确对象不存在。限额入口本地验证拒绝额外 Secret 值、错资源、错区域和重复请求，模拟 4 次基础读取生成原生 v2 计划。现网写入、Secret 值读取、GitHub 请求、实库连接、镜像发布和部署均为零。真实 `target.json` 与副本的原始摘要一致。 [脱敏执行日志](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-live-preview.jsonl)
+- **基础资源预览。** 在隔离目录生成原生 `foundation:prepare` v2，绑定 `techlong-sandbox-user`。计划批准摘要 `c82ee2648749cff81b4e525bcd55ae43770cacb031b89cfc1d87dc8dc5c338f3`。发现问题 0 项，计划创建 `sandbox.techlong.cloud.` 公有托管区、一张覆盖平台及租户通配符的 ACM 公共证书，以及 `techlong-sandbox/foundation/rds-ca` 公开 CA Secret。CA HTTPS 下载一次，4,604 字节与固定 SHA-256 一致。基础预计新增 USD 0.90/月，另计请求用量。 [原生计划](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-materials/foundation-prepare.plan.json)
+- **发布和委派缺项。** 平台 ECR 仓库准确匹配且为 `IMMUTABLE`。平台发布角色和 `arn:aws:iam::402010193138:oidc-provider/token.actions.githubusercontent.com` 均返回 `NoSuchEntity`。创建 provider 需要新的批准，发布角色继续阻塞，基础准备可独立推进。已各做一次公开 NS 查询，父域返回 `dns1.registrar-servers.com` 和 `dns2.registrar-servers.com`，子域返回 `SERVFAIL`，现行委派仍未确认。父域管理授权和待新增的四个 NS 须按实际托管区核实。固定镜像及控制库就绪仍是后续 Web 部署前置条件。 [公开读证](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-public-result.json)
+- **当时的继续点。** 将已生成的基础准备计划和新增 OIDC provider 补件合并为一份待批清单，分别标明可独立执行的基础准备与发布角色的前置条件。 [审查回填](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-review.md#现场预览结果)
+
+<a id="sandbox-foundation-oidc-apply-review"></a>
+##### Sandbox 基础准备与 GitHub OIDC 合并清单待审批
+
+- **完成项与目标。** 为 `402010193138 / ca-central-1 / aws-sandbox-ca-central-1` 生成合并清单，固定 `techlong-sandbox-user`、原生计划、实际回执、隔离材料与已核验 CA。合并清单 SHA-256 `40b51fa33cfe5d175fe7db9d013a7e3bf23e7ec3371ae5bae3fdf7e1817ad083`。本机离线校验输入摘要、身份、两部分的 API 明细和上限。AWS 账户请求、云写入、GitHub 账户操作、数据库和发布均为零。 [审批清单](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-apply-review.md) · [准确范围 JSON](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-apply-review.json)
+- **待批范围。** 一次共用 STS，A `foundation:prepare` 最多 5 写、38 读，含一次仅对本次创建确认的公开 CA 固定版本值读取。A 停在子区委派交接和证书签发等待前。B 最多 1 写、6 读，创建前按准确 ARN 回读并完整检查现有角色信任，创建后按 ARN 回读。旧角色信任可能继续引用同一发行者，发现可恢复的 Allow 或无法判定的信任时暂停 B。A 独立。两部分共最多 6 写、45 读，另有子域 NS 查询最多 5 次。基础月费估算 USD 0.90，另计用量。 [范围及费用](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-apply-review.md#时序停止与费用)
+- **剩余项。** 待用户批准与执行时身份、事实新鲜度和精确限额复核。保留请求上限和两部分的物理回执。父区委派、ACM 签发终态、平台发布角色及信任启用、固定发布及控制库就绪在各自条件齐备后继续。现有 ECR 仓库保留。 [上一批现场读证](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-live-preview.jsonl)
+- **当时的继续点。** 获批后按同一清单执行并分别回读 A 基础准备与 B GitHub OIDC provider。B 未通过现有角色信任核对时只暂停 B，父区委派与发布角色留待后续。 [审批清单](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-apply-review.md)
+
+<a id="sandbox-foundation-oidc-applied"></a>
+##### Sandbox 基础准备与 GitHub OIDC 合并清单已执行
+
+- **批准与范围。** 用户批准 `40b51fa33cfe5d175fe7db9d013a7e3bf23e7ec3371ae5bae3fdf7e1817ad083` 并刷新 `techlong-sandbox-user`。2026-12-15 本机 22:50:37–22:51:22（UTC−05:00），首次 STS 匹配 Sandbox 用户和物理 ID。实际 AWS 读取 28／45，写入 6／6 且均获确认。A 读 24、写 5，B 读 3、写 1，共用 STS 1。独立公开 NS 查询 4／5。公开 CA 固定版本值读取 1 次，其余 Secret 值、父区写入、角色或角色信任变更、GitHub 与 ECR 操作、数据库连接及部署均为零。模拟全链和越界拦截先于真实执行通过。 [真实执行日志](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-live-apply.jsonl) · [离线验证](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-apply-offline.json)
+- **A 基础准备已交接，签发待完成。** Route 53 公有子区 `Z021631824OJUNUEZBZZ7` 的归属及四个 NS 已核对。ACM 证书 `97b2c1ea-a167-4d55-9690-e0ffbe5d79ea` 为 `PENDING_VALIDATION`，变更 `/change/C041445219VGZPG5219CG` 的两条 CNAME 已逐条读回。公开 CA Secret `techlong-sandbox/foundation/rds-ca-lS74ho` 的初始版本、归属和 SHA-256 已校验，版本见实物回执。原生入口返回 `FOUNDATION_PREPARE_WAITING_FOR_DNS_OR_ACM`，同次计划和日志保留。原 `target.json` 和隔离副本摘要一致，待委派与签发终态才能回填。当前新建资源的基础月费估算 USD 0.90，另计用量。 [实物及 NS 回执](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-live-apply-result.json)
+- **B GitHub OIDC 已独立回读。** 一页共核对 10 个角色，可能因恢复该 provider 生效的角色信任匹配数为零。一次创建 `arn:aws:iam::402010193138:oidc-provider/token.actions.githubusercontent.com`，按同 ARN 独立一次证实发行者和唯一 audience `sts.amazonaws.com`。按账户共享登记，平台发布角色仍未创建。 [B 回执](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-live-apply-result.json)
+- **当时的继续点。** 依据实际四个 NS 和 provider 回执，合并整理父区委派、ACM 签发回读与平台发布角色锁定的后续待批范围。 [现场结果与交接](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-apply-review.md#现场结果与交接)
+
+<a id="sandbox-delegation-acm-ecr-lock-review"></a>
+##### Sandbox 父区委派、签发回读与平台发布角色锁定待审批
+
+- **完成项和目标。** 为 `402010193138 / ca-central-1 / aws-sandbox-ca-central-1` 生成合并清单，SHA-256 `0b1aab86326172a45f1f61799708f8a3c56597fcf19e165fa1061fc538dad2d0`。固定最近实物回执、原生计划、五个已确认写入日志、公开 CA 版本及四个新 NS。复用历史 Namecheap 管理入口和真实退役回执核定旧区 `Z01473621BTTHKXBGOOEJ` 对应的四个备用判断值。基础准备及 ECR 校验 20 项离线测试通过、0 失败。AWS 账户查询和写入、目标 DNS 修改、GitHub、ECR、数据库和发布均为零。 [合并清单](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md) · [准确范围 JSON](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.json) · [测试](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-local.tap)
+- **待批范围。** A 在有权父域管理者核实准确子区记录和用途后最多改一组 `sandbox` NS，既有新值复用。空白可新增，只有实际精确匹配已退役旧区四值、再确认旧区仍不存在且无在用业务和 DS 冲突时才可替换。A 最多 2 AWS 读、15 公开 DNS 查询。B 公开 NS 与两条 CNAME 核验通过后至多 17 AWS 读，含一次准确的公开 CA 版本读取，签发后只在隔离目录完成原计划。C 至多 8 AWS 读、2 写，绑定新 RoleId 和 `ExactEcrRepository`，只保留 `Deny` 信任。三项共最多 30 AWS 读、2 AWS 写。其中 STS 最多 3 次，同会话复用。 [执行边界](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md)
+- **剩余项。** 父区当前可操作会话、同名记录及委派仍待现场核对。ACM 仍以来自上一批的 `PENDING_VALIDATION` 为最后确认状态。固定发布和控制库就绪留到各自范围。预计本步新增 AWS 固定月费 USD 0，现有基础估算 USD 0.90/月，另计用量。 [已有实物](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-live-apply-result.json)
+- **当时的继续点。** 获批后核对父区并只处理 `sandbox` 的准确 NS 组，DNS 通过后回读签发并完成隔离材料。发布角色锁定可独立执行，信任开启与镜像发布另审。 [审批清单](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md)
+
+<a id="sandbox-delegation-acm-ecr-lock-partial"></a>
+##### 合并清单 C 已回读，A 旧委派现场条件待核对
+
+- **批准、时点与执行范围。** 用户批准当前清单 `0b1aab86326172a45f1f61799708f8a3c56597fcf19e165fa1061fc538dad2d0`。2026-12-15 本机 23:06:42–23:06:56（UTC−05:00）取得公开 DNS 及 AWS 回执。累计 AWS 9／30 读、2／2 写，公开 DNS 5／15。C 含 1 次 STS、8 次 AWS 元数据读取及 2 次已确认 IAM 写入。A 仅取得公开读证，父区 DNS 写入、A 的 AWS 读取及 B 请求均为零。GitHub、ECR 写入、Secret 值、数据库和部署均为零。限额代码完成 DNS 8 个离线场景及 3 条协议断言、ACM 3 项及发布角色 10 项离线检查。 [离线验证](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-offline.json)
+- **C 平台角色已锁定。** 回读 OIDC provider 和准确不可变 ECR，角色首次为空。单次创建 `TechlongSandboxT42PlatformEcrPublisherRole`，实际 RoleId `AROAV3GNMXTZLTMBFTITO`。读回同一 RoleId 后一次写入 `ExactEcrRepository`，独立核对唯一内联策略、零托管策略和单条 `Deny` 信任。策略摘要 `eeb68988b4018a59359001691c0b8867147e745e1504bcf1aecd452a41d8e3cd`。C 已结案。 [角色回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-C.json) · [逐项日志](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-C.jsonl)
+- **A 与 B 剩余。** 两台父区权威均返回已知退役旧区的完整四个 NS，目标子区没有 DS。仍需在有权的父区面板确认同一旧值、子树用途和记录冲突，再按原清单点查 Route 53 变更 `INSYNC` 及旧物理区 `NoSuchHostedZone`，才可按准确值替换。B 等公开 NS 和两条 CNAME 验证通过。ACM 最后已知 `PENDING_VALIDATION`，后续只在签发后回填隔离材料。 [公开读证](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-dns-pre.json)
+- **当时的继续点。** 在有权的父区管理面板核对清册，沿用已批准的 A 条件完成 `sandbox` 委派。DNS 核对通过后续 B 签发回读及隔离材料回填。 [执行进度](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md#执行进度)
+
+<a id="sandbox-delegation-parent-panel-ready"></a>
+##### 父区面板及 AWS 条件已复核
+
+- **已完成。** 从已登录 Namecheap 的 `techlong.cloud` Advanced DNS 核对面板。`sandbox` 只有四条准确的退役旧 NS，未见子树、通配记录或 CAA 冲突，其他 Host Record 的 `client` CNAME 保留。两台权威父服务器已分别确认无子区 DS。已按原 A 范围用一次 STS、一次 `GetChange`、一次旧区 `GetHostedZone`，确认 CNAME 变更 `INSYNC`、旧区仍不存在。 [面板核对](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-parent-panel-before.json) · [AWS 回读](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-A.json)
+- **实际范围及剩余项。** 四条准确新 NS 已在同一父区面板填好，TTL `Automatic`。等待浏览器委派变更的提交确认，保存次数 0。合并清单累计 AWS 12／30 读、2／2 写，公开 DNS 5／15。两次 AWS 写入均为此前锁定的 C 发布角色，父区未提交，B 尚未请求 ACM。 [待保存值](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-parent-panel-staged.json)
+- **当时的继续点。** 保存准确的 `sandbox` NS 组并独立核对公开 DNS，随后按原 B 范围检查 ACM 和隔离材料。 [批准清单](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md)
+
+<a id="sandbox-delegation-parent-saved"></a>
+##### 父区 NS 已保存，等待公开传播
+
+- **保存与面板回读。** 用户确认保存四条 NS，2026-12-15 本机约 23:19（UTC−05:00）使用 Namecheap `SAVE ALL CHANGES` 一次提交，准确将 `sandbox.techlong.cloud.` 的退役旧委派换成本次 Route 53 四个值。刷新面板后可见四个已保存值，原 `client` CNAME 保留。实际一次父区保存，涉及一组 NS。 [保存回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-parent-panel-after.json) · [重载回凭](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-parent-panel-reload.json)
+- **首轮公开回读及范围。** 本机 23:19:45 两台父区权威仍返回旧四值，`1.1.1.1` 的子域 NS 和两条精确 CNAME 仍为 `SERVFAIL`。记录为传播待验证。累计公开 DNS 10／15、AWS 12／30 读和 2／2 写，AWS 写入均为此前的锁定角色，B 尚未请求 ACM 或读 CA。 [首轮 DNS 回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-dns-1.json)
+- **当时的继续点。** 使用批准范围内剩余的一轮公开 NS 与 CNAME 回读。通过后检查同一 ACM 的签发并完成隔离材料。 [批准清单](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md)
+
+<a id="sandbox-delegation-acm-pending"></a>
+##### Sandbox 委派公开回读完成，ACM 签发待复核
+
+- **A 完成。** 本机 2026-12-15 23:27:13（UTC−05:00）的第二轮公开回读中，两个父区权威均返回新 Route 53 四个 NS，`8.8.8.8` 返回同一组值及两条准确的 ACM CNAME。此前一次 Namecheap 保存已经重载面板确认。公开 DNS 累计 15／15，父区保存 1 次，仅改 `sandbox` 一组 NS。 [公开回读](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-dns-2.json) · [父区保存](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-parent-panel-after.json)
+- **B 进行中。** 本机 23:27:33 按准确 ARN 核对 `console.sandbox.techlong.cloud` 与 `*.sandbox.techlong.cloud`，证书状态为 `PENDING_VALIDATION`。等待间隔后，短凭据已进入本机防自动续期的预留区间，第二次 `DescribeCertificate` 被本地拦截。B 实际 1 次 STS、1 次 ACM 读，公开 CA 值读取、原生回填和 AWS 写入均为零。原件和隔离配置仍是原摘要，无基础准备完成回执。合并清单累计 AWS 14／30 读（含 STS 3／3）、2／2 写（此前 C 锁定角色）。 [B 实际回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-B.json) · [逐项日志](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-B.jsonl)
+- **当时的继续点。** 原合并清单的身份查询额度已用完，待回查同一证书并确认 `ISSUED` 后完成隔离材料。C 已结案。 [批准清单及执行进度](../outputs/platform-tenant-opening-separation/sandbox-delegation-acm-ecr-lock-review.md)
+
+<a id="sandbox-acm-aggregate-resume"></a>
+##### 按整批限额续查 ACM 和回填基础材料
+
+- **审批方式。** 用户明确允许已获批的同账户、同身份、同资源内必要的身份复核、凭据续期、状态轮询及结果回读，共用合理的整批次数与时间上限。不因单项 API 额度提前拆分审批。资源变更、费用、权限和破坏性操作仍按准确范围集中审批，原有审批与历史回执保留。 [执行手册第 5 节](aws-auto-deployment-execution-runbook.md#5-时间授权与证据规则)
+- **本批范围。** 沿用 `402010193138 / ca-central-1 / techlong-sandbox-user`，核对同一用户 ARN 与物理 ID。使用已确认的父区 NS、两个 CNAME、子区 `Z021631824OJUNUEZBZZ7`、ACM `97b2c1ea-a167-4d55-9690-e0ffbe5d79ea` 和同一个公开 CA 固定版本。自首次身份复核起最多 12 分钟，合计最多 24 次 AWS 服务读取和最多两次同 Profile 原生续期。读取总额内保留原生完成回读预算，公开 CA 值最多一次。AWS 写入、DNS 改动、GitHub、ECR 及实库操作为零。只在同一证书签发后完成隔离材料。 [公开 DNS 回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-dns-2.json) · [原生计划](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-materials/foundation-prepare.plan.json)
+- **当时的继续点。** 曾拟沿用同一账户、身份和已核验资源续查 ACM，并准备后续发布及部署待批范围。该继续点已由用户暂停。 [上次证书状态](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-B.json)
+
+<a id="tenant-opening-separation-local-audit"></a>
+##### 生命周期分离正式调用链续作，完整离线验收进行中
+
+**当前继续点｜平台部署与租户开通生命周期分离，离线验收通过。** 两套环境中 A 开通失败或退役后，B、C 的业务与管理入口均继续可用，六类资源对调均无越权写入。以生命周期分离变更文档为唯一实施依据。离线任务已收尾，真实 AWS、数据库连接和部署均为零。T4.3 正式切换继续暂停。 [本轮证据](saas-platform-deployment-tenant-opening-separation-change.md#separation-dynamic-tenant-isolation)
+
+**前次逐项审核记录。** 以下三条保留当时的结果。
+
+- **已完成与证据。** 环境级配置、零订单安装、六组逐单材料、审批与实际绑定迁移、真实本机 Node.js 子进程及本机 TLS 均有实现或定向证据。定向复跑 38 项通过、0 失败；两环境联合测试首次本地 HTTP 超时（0／1），独立复跑 1 通过、0 失败。后者证明现有替身路径可运行。 [定向复跑](../outputs/platform-tenant-opening-separation/hold-audit-focused.tap) · [首次超时](../outputs/platform-tenant-opening-separation/hold-audit-formal-web.tap) · [独立复跑](../outputs/platform-tenant-opening-separation/hold-audit-formal-web-rerun.tap)
+- **遗漏和未通过。** 联合测试用替身绕过正式 Web 审批复核、由 IPC 触发付款，并用内存租户路由模拟下发及回读。正式审批与同一快照、正式租户处理链、生产支付授权引用和动态三租户隔离缺连贯证据；清理权限需核对本单真实范围，部分创建失败的资源缺核销路径。付款创建或附加失败后的草稿缺对账恢复入口。此前总体“离线验收通过”归入历史，以本次复核为准。 [规范与实际差距](saas-platform-deployment-tenant-opening-separation-change.md#separation-local-audit)
+- **实际范围。** 本轮修改本地文档并复跑离线用例。AWS 调用、实库连接、凭据续期、DNS 变更、GitHub 操作、镜像发布、真实客户开通及云资源变更均为 0。真实 `target.json` 和隔离副本的 SHA-256 均保持 `bc821c7f6522dfff79422c7e7e413e12d92ca12930a2640bdd70791c8bf5ca15`。 [真实准备暂停台账](#sandbox-live-preparation-paused)
+
+- **续作完成项。** 两套从零订单模拟安装的环境均通过正式购买、Stripe 回调、真实审批与派发存储、本机 Node.js 子进程、正式租户路由及真实本机 TLS，各三单开通并独立回读。每单领取一次；同单并发复用同一执行；跨环境请求零写入。两边目标材料摘要、平台与 Cell 栈、Web 定义、镜像和 Web PID 均无订单引起的变化，重算部署为 `noop`；Sandbox 第九单开通。修复私网首次探测在新租户无运行绑定时被拒绝的问题。逐单清理改用本单栈和清理角色的权限证据，遇越权或拒绝时在首次租户资源写入前停止。 [双环境日志](../outputs/platform-tenant-opening-separation/formal-chain-two-environments.tap) · [定向组](../outputs/platform-tenant-opening-separation/formal-chain-focused.tap) · [权限测试](../outputs/platform-tenant-opening-separation/order-cleanup-permissions-acceptance.tap)
+- **范围与缺项。** AWS 调用、真实数据库、DNS、IAM 安装、镜像发布和真实租户操作均为 0。真实材料摘要未变。剩余失败资源核销、付款草稿恢复、正式租户授权消费串联、A 失败或退役后 B、C 的业务与管理可用性。仅继续本地工作。 [复跑命令及边界](saas-platform-deployment-tenant-opening-separation-change.md#separation-formal-chain)
+
+- **失败开通资源核销。** `delete-platform.mjs failed-first-open <executionId>` 接到现有计划、批准摘要、独立身份和逐写意图记录。增量 `0021` 以已退出的子进程、准确租约、审批快照及活跃创建纪元锁定本单，支持没有完整绑定的失败订单。用控制库与独立 DynamoDB 回读交叉核验归属。对已批准的工作负载及角色栈、独占数据库与角色、固定 Secret 和媒体对象逐项核对并撤回。包括创建或撤回回包丢失、待删恢复、同一清单重复执行和误绑其他租户。对照保留共享 RDS、S3、平台及 Cell 和其他租户。 [实现与命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-failed-first-open-retirement) · [正式 CLI 与定向回归](../outputs/platform-tenant-opening-separation/failed-first-open-final.tap)
+- **证据与范围。** 核销及现有退役回归 32 项、控制库首次安装和增量升级 1 项、双环境各三单的联测回归 1 项均通过，失败及跳过均为 0。ESLint 与差异检查通过。真实 AWS、实库连接、IAM、发布及资源处置为零，真实目标配置摘要保持原值。归属、进程退出和最终状态不明时保留待核对；若执行进程被强制终止而协调表锁仍为 `ACTIVE`，保留原锁。 [迁移回执](../outputs/platform-tenant-opening-separation/failed-tenant-retirement-control-install.tap) · [双环境回归](../outputs/platform-tenant-opening-separation/failed-first-open-portability.tap)
+
+- **付款草稿恢复。** 复用正式购买 HTTP、Stripe v1 幂等键和原订单。新增控制库受限函数，在预留事务固定同一环境、模式、凭据和请求正文摘要。有效窗口沿用原草稿十分钟。首次创建失败、回包丢失和会话附加未提交可用同一原请求恢复；附加结果不明时独立读回同一会话。旧草稿缺摘要、原时限已过、请求或凭据改变均保持待核对。Stripe 成功回调继续原验签与付款去重。已有控制库只需正式入口审批后增量升级目录，保留原五个函数、旧订单和迁移账本。 [实现、边界和复跑命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-checkout-draft-recovery)
+- **证据与范围。** HTTP 与目录结构断言 30 项、控制库正式安装与升级 2 项、双环境真实 Web/TLS 串联 1 项均通过。原支付与账单回归 28 项通过、1 项临时 PostgreSQL 用例跳过，各组失败为 0。双环境分别验证三种故障后各恢复三单，每单一个 Stripe 会话和一次付款登记。Stripe、数据库及 AWS 使用替身。真实 Stripe、数据库、AWS、发布、资源变更及客户操作均为零。 [HTTP](../outputs/platform-tenant-opening-separation/payment-draft-recovery-http.tap) · [控制库升级](../outputs/platform-tenant-opening-separation/checkout-recovery-control-catalog.tap) · [双环境](../outputs/platform-tenant-opening-separation/checkout-recovery-two-environments.tap) · [回归及跳过](../outputs/platform-tenant-opening-separation/checkout-recovery-baseline-with-loader.tap)
+
+- **正式租户收款授权。** 复用工作区所有者同源授权、`0019` 的环境与审批时点检查、Web 角色的固定版本权限，以及现有租户运行 Secret。子进程按环境、工作区、实例及审批时点取得固定 ARN 和版本，读取前后及写入前复核授权。每单只读取一次获准版本，核对两项收款字段写进本租户运行 Secret 后继续原开通链路。新增安全错误码记录写入前授权无法确认。无新迁移、云权限或常驻资源。 [实现与命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-tenant-payment-fixed-version)
+
+- **证据与范围。** 定向测试 23 通过、0 失败。双环境联测 1 通过、0 失败，各三单复用同一平台部署和 Web 进程，租户固定版本读取及运行 Secret 写入各三次，另验证加拿大小组第九单。六个负例停止，运行 Secret、工作负载栈和激活均为零。使用真实本机 Web、子进程和租户后端 TLS，AWS、Stripe、数据库和镜像使用替身。真实 AWS、支付、实库、IAM 和云资源变更、GitHub、镜像发布及客户开通均为零。首次联合运行因落盘前撤销的安全错误被通用 AWS 错误包装而未通过，保留回执。 [定向](../outputs/platform-tenant-opening-separation/tenant-live-payment-focused.tap) · [联测](../outputs/platform-tenant-opening-separation/tenant-live-payment-two-environments.tap) · [首次联测](../outputs/platform-tenant-opening-separation/tenant-live-payment-two-environments-first.tap)
+
+- **当时的剩余项。** 完整生命周期验收保持**进行中**。唯一下一步是在两套环境验证 A 失败或退役后 B、C 的业务及管理入口仍可用，并核对跨租户资源对调不会产生越权写入。
+
+
+- **动态租户隔离。** 两套环境从零订单模拟安装后各开通 A、B、C，另用独立合成订单 A′ 注入自检失败，再用 A 的实际绑定经正式 CLI 预览、模拟退役及独立回读。两个阶段后，B、C 原进程、业务及管理入口均可用，店铺、配置和写入计数保持原值。每环境 A 专属退役操作 12 次，B、C 与共享资源写入 0。两套环境共 12 个跨租户对调反例，均无越权写入。
+
+- **改动、证据和范围。** 退役校验兼容当前 v3 绑定的工作区来源，旧字段冲突仍拒绝。真实本机 Web、开通与租户进程、HTTPS 和正式路由，AWS、Stripe、数据库、镜像及公网使用替身。双环境联测 1 项、定向回归 42 项、Worker 22 项通过，失败和跳过均为 0。AWS、数据库实连、真实部署、云资源操作、GitHub 和真实开通均为 0。真实 `target.json` 摘要未变。 [变更文档及命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-dynamic-tenant-isolation) · [双环境](../outputs/platform-tenant-opening-separation/dynamic-tenant-isolation-two-environments.tap) · [定向](../outputs/platform-tenant-opening-separation/dynamic-tenant-isolation-focused.tap) · [Worker](../outputs/platform-tenant-opening-separation/dynamic-tenant-isolation-worker.tap)
+
+- **后续。** 独立改造的离线验收已收尾。当前无待执行云端步骤，T4.3 正式切换继续暂停。
+
+
+<a id="sandbox-live-preparation-paused"></a>
+##### Sandbox 真实部署准备暂停台账
+
+本表依据已封存的 `402010193138 / ca-central-1` 回执。最后一次目标 ACM 读取在本机 2026-12-15 23:27:33（UTC−05:00）。暂停后没有重新盘点，已创建对象按原状态保留。本表仅登记本次改造之后另行进行的真实准备。 [实物首次回执](../outputs/platform-tenant-opening-separation/sandbox-foundation-oidc-live-apply-result.json) · [最后 ACM 回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-B.json)
+
+| 对象 | 最后核实结果 | 本批新增固定月费估算 |
+| --- | --- | ---: |
+| Route 53 公有子区 `sandbox.techlong.cloud.`，`Z021631824OJUNUEZBZZ7` | 子区、归属和两条 ACM CNAME 已回读。Namecheap 父区内的 `sandbox` NS 组已换为本子区四个值。两台父区权威和公开递归已验证委派及两条 CNAME。 | USD 0.50，按标准托管区前 25 个计 |
+| ACM `97b2c1ea-a167-4d55-9690-e0ffbe5d79ea` | 覆盖 `console.sandbox.techlong.cloud` 和 `*.sandbox.techlong.cloud`。最后实读为 `PENDING_VALIDATION`，暂停后当前状态未查。 | USD 0，按 AWS 集成的公共证书口径 |
+| Secrets Manager `techlong-sandbox/foundation/rds-ca-lS74ho` | 内容为官方公开 RDS CA。创建后仅一次读取固定版本 `825b96401c70203d84aa76f62b7146e4cf028cf7644b6f0c542c068824138b51` 并核对字节摘要。 | USD 0.40 |
+| GitHub OIDC provider `token.actions.githubusercontent.com` | 创建并独立回读，唯一 audience `sts.amazonaws.com`。按账户共享身份提供方登记。 | USD 0 |
+| 平台发布角色 `TechlongSandboxT42PlatformEcrPublisherRole` | RoleId `AROAV3GNMXTZLTMBFTITO`，唯一内联策略 `ExactEcrRepository`，零托管策略，单条 `Deny` 锁定信任。 | USD 0 |
+
+本次准备新增基础费用估算 **USD 0.90/月**，DNS 查询、Secrets Manager API 用量等另计。该值是托管区和公开 CA Secret 的费率估算，未读取账单。已有平台 ECR `techlong-sandbox-platform-web`、协调表 `techlong-platform-operation-coordination`、栈执行角色及 Web 执行角色在早期只读中已观察到，已有资源的存储和用量未计入新增费用。 [已有对象回执](../outputs/platform-tenant-opening-separation/sandbox-metadata-approved-preflight.jsonl) · [锁定角色回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-aws-C.json) · [公开 DNS 回执](../outputs/platform-tenant-opening-separation/sandbox-delegation-executed-dns-2.json) · [Route 53](https://aws.amazon.com/route53/pricing/) · [Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/)
+
+**暂停位置。** 本轮真实准备保留了身份及基础资源回执和原生计划。尚无 ACM 签发回执、隔离材料回填或正式基础准备完成回执。此轮未安装平台或 Cell 栈、ALB、RDS、ECS Web，未连接数据库。平台发布角色信任开启、GitHub Actions 发布、ECR 新镜像、部署、真实客户开通及清理均未进入。暂停指示后 AWS 读写、凭据续期、DNS 改动、GitHub 和 ECR 操作均为零。真实准备留作独立记录。 [隔离目录的原生计划](../outputs/platform-tenant-opening-separation/sandbox-install-preparation-materials/foundation-prepare.plan.json)
+
+<a id="aws-legacy-secret-retirement-20261215"></a>
+#### Sandbox 旧 Secret 退役（2026-12-15，温尼伯）
+
+- 用户确认删除 CA-41、CA-43 至 CA-49、CA-51 至 CA-53，共 11 个 Secret。对历史栈按物理 ID 回读，确认 CA-09 与 CA-10 均已删除，其中五个保留 Secret 已解除栈绑定。其余目标均按完整 ARN 核对。
+- 统一退役工具提交 11 次删除，逐项按相同 ARN 独立回读，均已安排删除并停止访问。恢复窗口为 7 天，按提交时间预计于温尼伯 12 月 22 日结束，之后由 AWS 后台执行永久删除。Secret 值读取为零。 [执行与回读回执](../outputs/aws-residual-inventory-20261203/legacy-secret-retirement-2026-12-16T04-20-29-330Z.json)
+
+<a id="aws-legacy-cell-lambda-retirement-20261215"></a>
+#### Sandbox 旧 Cell Lambda 退役（2026-12-15，温尼伯）
+
+- 用户批准删除加拿大中部的 CA-28、CA-29 和 CA-30。退役前回读确认三个函数的原执行角色已查无，事件映射、EventBridge 规则和定时任务均为空。CloudWatch 最近 30 天记录的调用均为零。
+- 使用统一退役工具按原审核编号提交三次函数删除，AWS 均确认受理。温尼伯 21:48 逐项回读，排空协调器、生命周期协调器 v3 和到期撤回执行器 v3 均已查无。本批退役已核销。 [删除与回读回执](../outputs/aws-residual-inventory-20261203/delete-evidence/resources-0b60fe66-be42-47c3-9905-972f1840d3f2.json)
+
+<a id="aws-legacy-cloudformation-retirement-20261215"></a>
+#### Sandbox 旧 CloudFormation 栈退役（2026-12-15，温尼伯）
+
+- 用户指定删除加拿大中部的 `CA-01` 至 `CA-11`。旧栈 `CA-01`、`CA-02`、`CA-03` 及 `CA-05` 至 `CA-11` 均独立回读为 `DELETE_COMPLETE`。
+- 平台 Web ECR 按原 `Retain` 策略解绑。SpeedFeast ECR 第一次设置保留时因旧 IAM 角色已不存在而回滚。随后用精确变更集移除该栈旧 IAM 成员，仅为 ECR 增加保留策略，回读生效后删除栈。两座仓库 ARN、创建时间和镜像摘要均与删除前一致。 [变更回执](../outputs/aws-residual-inventory-20261203/legacy-stack-retirement-wave4-2026-12-16T03-05-47-510Z.json) · [最终回读](../outputs/aws-residual-inventory-20261203/legacy-stack-retirement-final-readback-2026-12-16T03-07-17-925Z.json)
+- 旧栈的 `Retain` 策略留下一个 Worker DynamoDB 账本和五个旧发布 Secret。独立查询确认物理资源仍存在。 [保留资源回读](../outputs/aws-residual-inventory-20261203/legacy-stack-retirement-retained-2026-12-16T03-03-51-609Z.json)
+- 首批回读时剩余空试验栈 `CA-04`。未执行变更集已删除，回读为 `REVIEW_IN_PROGRESS`，成员和变更集均为零。原服务角色已查无，现有角色的信任条件不覆盖该栈，AWS 拒绝两次删除尝试。 [首批回读](../outputs/aws-residual-inventory-20261203/legacy-stack-retirement-final-readback-2026-12-16T03-07-17-925Z.json)
+- 用户批准创建仅供该栈使用的临时 CloudFormation 服务角色。IAM 回读确认信任限定 CA-04 的完整栈 ARN，内联策略和附加策略均为零。AWS 确认 CA-04 为 `DELETE_COMPLETE` 后删除临时角色，温尼伯 21:30:13 回读 `NoSuchEntity`。11 个旧栈均已核销。 [CA-04 删除及临时角色回执](../outputs/aws-residual-inventory-20261203/legacy-stack-ca04-retirement-2026-12-16T03-29-47-427Z.json)
+
+<a id="aws-ca37-retirement-20261215"></a>
+#### Sandbox 旧证据桶 CA-37 退役（2026-12-15，温尼伯）
+
+- 用户确认删除加拿大中部的 `techlong-sandbox-cloud-worker-evidence-402010193138` 及其中所有对象版本。预检列出 98 个版本、零删除标记、零未完成上传，未启用对象锁或 MFA Delete。
+- 对照旧栈 Original 核验变更集，仅解除 `EvidenceBucket` 的栈绑定并删除 `EvidencePolicy`。回读栈为 `UPDATE_COMPLETE`，其余资源绑定与执行前一致。
+- S3 确认删除 98 个版本，逐项确认版本、删除标记、当前对象及未完成上传均为零后删除物理桶。温尼伯 20:52:36，两次独立读取均返回 `NoSuchBucket`。本次退役已核销。 [变更集与删除回执](../outputs/aws-residual-inventory-20261203/ca-37-retirement-2026-12-16T02-51-54-152Z.json)
+
+<a id="independent-tls-portable-first-open"></a>
+#### 部署工具与租户开通架构独立改造（本地验收通过，真实启用待批）
+
+- **初次 TLS 验证。** 使用 OpenSSL 为租户生成独立的 P-256 私钥和 90 天服务端证书。两个字段复用租户运行 Secret，和数据库、HMAC、JWT、支付字段固定到同一版本。写入后独立核对版本及 SHA-256 指纹，租户进程在业务 3000 之外监听管理 9443。Web 只访问已验证的本单任务私网 IP，核对证书、域名、有效期和对端，同时保留本单 JWT 校验。原轮换组件验证覆盖保留业务键、读取已有版本、等待旧任务退出和按原版本回退。 [证书实现](../ops/platform-hosting-v1/tenant-management-tls.cjs) · [轮换组件](../ops/platform-hosting-v1/tenant-management-tls-rotation.ts)
+- **可移植绑定已实现的部分。** 从单一 `target.json` 与实际部署回读生成 Web 环境绑定，在控制库独立核对同一环境及 Cell。支付建单、审批、单次预留、领取和激活校验使用目标环境、镜像仓库、域名、角色、栈和数据库归属。运行时按 `executionId` 和环境读 `0015` 兼容迁移新增的逐单绑定，缺绑定或证据冲突时停止；历史迁移未改。新环境 Web 开通开关保持关闭。 [部署绑定](../ops/platform-hosting-deploy-v1/permanent-first-open-environment.mjs) · [0015](../db/postgres-migrations/0015_first_open_resource_bindings.sql)
+- **起始验收记录。** 常驻部署及删除 CLI 44 通过，开通业务及运行时 176 通过、1 项旧实库流程跳过，正式子进程入口复验 23 通过，租户后端 18 通过，各组 0 失败。当时 Sandbox 已验证真实本机 Web 替身进程及子进程。第二环境已验证准备、配置、基础设施与 Web 模拟、控制库环境登记、绑定独立回读及跨环境拦截，业务链截止于激活之前。后续结果见下文。 [起始测试命令、结果与两仓文件](../outputs/platform-independent-tls-20261215/verification.md)
+- **范围和费用。** AWS 调用、真实数据库连接和启停、云资源创建或删除、GitHub 推送和派发、镜像发布及真实开通均为零。真实目标材料摘要不变。方案新增常驻资源与固定月费分别为 0 项和 USD 0；加拿大中部按 730 小时的基础估算仍为 USD 94.80/月。T4.3 正式切换保持暂停。 [费用口径](saas-first-open-shared-alb-rds-change.md#cost)
+- **上一轮记录。** 当时截止于逐单绑定只读入口及缺证停止，待接入领取后的受限数据库引导、租户 Secret、逐单绑定写入回读和固定版本轮换。
+
+##### 独立改造续作验收
+
+- 子进程领取后独立核验业务租约，受限数据库引导核对本单库及角色归属。应用使用原租户运行 Secret，管理和检查角色的凭据只在子进程内使用。逐单绑定由 0016 的受限入口写入 0015 表，随后通过独立只读连接核对同一份绑定。 [验收命令、断言和日志](../outputs/platform-independent-tls-20261215/architecture-followup/verification.md)
+- 加拿大中部和爱尔兰的 Web 测试宿主各启动一个真实 Node.js 子进程，使用不同环境绑定和同一租户镜像摘要。两笔合成订单分别完成一次领取、逐单绑定验证、Management、Inspector、激活提交和独立回读。两个进程均退出，原 Web 查询仍可响应，重复投递未再启动。AWS、数据库、外部访问及目标特定的凭据供给使用本地替身。入口回归 99 通过、0 失败、1 项旧实库流程跳过。平台私网 TLS 21 通过，租户后端 18 通过，各组 0 失败，租户后端以本机真实 HTTPS 验证证书和授权。 [进程及激活证据](../outputs/platform-independent-tls-20261215/architecture-followup/entry.log) · [分组结果](../outputs/platform-independent-tls-20261215/architecture-followup/verification.md)
+- TLS 轮换独立入口已实现。候选版本写入原 Secret，经现有 CloudFormation 栈更新固定任务版本，旧任务排空后确认结果。可使用同一回执请求回退到原版本。两区域的本地替身覆盖首次准备、重试、丢失响应、回退和越界拦截。 [轮换命令](saas-platform-aws-deploy-and-delete.md#租户管理-tls-固定版本轮换) · [轮换测试](../outputs/platform-independent-tls-20261215/tls-aws-rotation-offline.tap)
+- 本轮仅使用两套环境的合成配置及本地替身。AWS 调用、实际数据库连接、GitHub 推送、镜像发布和云端资源操作均为零。T4.2 历史回执、双库现场免测决定及 T4.3 暂停状态均可由本方案历史条目追溯。
+- **前一轮缺项。** 当时的合成订单验收使用预置的已付款记录，常驻模板和正式运行入口的 Stripe 绑定、受限付款登记与逐单材料供给尚未接通。 [前一轮证据](../outputs/platform-independent-tls-20261215/architecture-followup/verification.md)
+
+##### 正式 Web 首开入口离线接线
+
+- 常驻模板按同一目标的 Stripe API 密钥和回调密钥版本注入，只有付款专用入口使用。控制库 `platform_first_purchase` 通过受限函数分别授权 Web 和回调角色。签名、工作区、订单、金额币种、发布版本和环境范围均匹配才登记已付款并生成一条待审批作业。准备控制库时独立核对函数正文及权限，Web 发布缺就绪证明时停止。 [付款入口证据](../outputs/platform-independent-tls-20261215/formal-opening/portable-payment.log)
+- 部署从实际 Cell 与媒体角色生成逐单材料绑定。Web 在审批和启动预留前核对内容及有效期，子进程在领取前独立校验同一订单。Worker 取得容量和外部资源所有权后才创建租户 Secret 或数据库。加拿大中部及爱尔兰通过真实本机 Node.js 子进程替身验收，从审批、单次领取到激活独立回读。Cell 不符、容量已满或归属不符时，租户 Secret 和数据库写入为零。 [双环境回归](../outputs/platform-independent-tls-20261215/formal-admission.tap) · [独立进程取证](../outputs/platform-independent-tls-20261215/formal-opening/installed-runtime.tap)
+- 付款回归 15 项、开通回归 106 项、Web 入口 37 项、部署与删除命令 44 项，均通过且无失败。付款和开通组各跳过 1 项原实库测试。默认 Web 启动进程另验 1 项通过。模拟现有控制库补装付款函数仅写入一次，订单及迁移账本不变。 [验收命令与分组记录](../outputs/platform-independent-tls-20261215/formal-opening/verification.md)
+- **范围与继续点。** 本轮只涉及本地代码和替身验证。未调用真实 Stripe、AWS 或数据库，未启用真实环境的首开开关。现行真实材料保持原样。独立改造进入正式环境材料核对，唯一下一步是用指定环境的实际 Stripe、固定凭据和逐单物理证据生成独立上线清单，另行批准后才执行。T4.2 已收尾，T4.3 正式切换暂停。 [测试及权限边界](../outputs/platform-independent-tls-20261215/formal-opening/verification.md)
+
+以下保留各轮历史回执，状态、时限和审批均对应原记录。
+
+<a id="platform-private-tenant-control-20261215"></a>
+#### 租户管理私网 TLS 直连（2026-12-15，温尼伯，本地安装候选已验证）
+
+- **完成。** 平台 Web 开通子进程从本单已审栈解析租户 ECS 服务、任务定义、运行任务和 ENI，并校验账户、区域、VPC、安全组、Cell、实例、镜像和固定 Secret。Management 经私网 9443 下发，Inspector 使用同一目标边界另行回读，并保留公网 443 的 `/health` 和 `/ready`。平台与每个租户各有独立的业务目标组，公网 443 下的租户管理路径返回 404。现行任务以 JWT 核对授权，并从固定版本的租户运行 Secret 派生 TLS 服务端身份。存储、控制库、Stripe 和 Web 子进程原流程保留。 [现行架构](saas-first-open-shared-alb-rds-change.md#traffic)
+- **部署和退役。** `foundation:prepare` 接入新输入，`foundation:config`、常驻部署和删除兼容旧归属回执。现行前置准备范围为 DNS、ACM 和区域 RDS CA。旧环境预览列出 8443 和输出退役，核实没有在用旧规则、外部导入或启用中的旧开通后，先更新 Cell，再更新平台。历史 Trust Store 仍由独立删除流程按归属与消费者核对。 [命令与材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+- **证据。** 定向离线共 116 项通过。准备与可移植部署 38 项，模板/IAM/费用 17 项，私网解析、传输及安全组 18 项，Management/Inspector 35 项，真实本机 Web 子进程 1 项，租户 HTTPS 及 JWT 7 项。平台子进程构建和源类型检查通过。另查旧 Launcher 测试 3 通过、1 失败，同一失败在改造前快照复现。第二套账号和区域已跑准备、配置、部署与 Web 替身及私网解析。现有正式首开的审批与运行角色绑定仍为 Sandbox，第二套环境的完整订单链未在本轮验证。 [准备与可移植性](../outputs/platform-private-management-20261215/portability.log) · [解析与 TLS](../outputs/platform-private-tenant-control-20261215/transport.log) · [Management/Inspector](../outputs/platform-private-tenant-control-20261215/runtime-direct.log) · [本机 Web 子进程](../outputs/platform-private-tenant-control-20261215/web-child.log) · [租户 HTTPS](../outputs/platform-private-tenant-control-20261215/tenant-backend.log)
+- **范围、费用与继续点。** 两仓本地 JS/TS、配置、模板和文档有变更。真实 `aws_deploy_materials/target.json` 的 SHA-256 与开工前一致。AWS 账户调用、真实数据库连接、云端创建与删除、GitHub 推送、镜像发布、真实开通均为零。加拿大中部 730 小时基础月费 USD 94.80，移除旧 Trust Store 关联每月约节省 USD 4.02，新增常驻组件费用 USD 0。收到真实操作授权后，先按指定环境预览两仓固定版本、角色与旧入口依赖。T4.3 正式切换保持暂停。
+
+<a id="platform-foundation-prepare-20261213"></a>
+#### SaaS 常驻部署前置准备（2026-12-13，温尼伯，已实现并通过离线验收）
+
+- **完成。** 新增 `npm.cmd run foundation:prepare`。预览读取目标和身份，按同一计划执行托管区、证书、Trust Store 和官方区域 RDS CA Secret 准备。按已确认批次复核已完成写入，准确绑定固定版本和摘要。支持外部 NS／ACM CNAME 交接和等待状态。通过后备份原文件并回填五个引用和 CA SHA-256。`foundation:config` 读取准备回执，逐字段提示缺项或冲突。 [部署手册](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+- **离线结果。** 正式 npm 入口与 AWS 替身对照共 9 项，既有配置、部署、删除和 ECR 定向回归 112 项，正式可移植性 CLI 10 项，合计 131 通过、0 失败。覆盖五空引用计划、全新创建、已有全部复用、双环境 CA、外部 DNS、未知回执续跑、跨目标拦截及删除前外部引用变化拦截。准备完成后的回执实际进入 `deploy.json` 并可构造正式删除适配器。TLS 下载、DNS、AWS 和数据库取证在测试中使用本地替身。 [npm、适配器及配置回归](../outputs/platform-foundation-prepare-20261213/prepare-npm-final.log) · [定向回归](../outputs/platform-foundation-prepare-20261213/reused.log) · [双环境与删除 CLI](../outputs/platform-foundation-prepare-20261213/portability.log)
+- **静态检查。** ESLint 无错误，保留 `permanent-target.mjs` 的一处既有警告。全目录类型检查在本机达到 Node 堆上限。排除 `outputs/` 内历史副本后，源码类型检查通过。 [ESLint](../outputs/platform-foundation-prepare-20261213/lint.log) · [源码类型检查配置](../outputs/platform-foundation-prepare-20261213/source-tsconfig.json)
+- **范围与剩余项。** 真实 `aws_deploy_materials/target.json` 只做本地结构与摘要核对，五处原 `null` 及文件字节保持一致。AWS 账户调用、实际资源创建或删除、真实数据库连接、GitHub 推送和部署均为零。独占 DNS／证书／Trust Store 须在删除前核对实际归属与消费者。共享对象及消费者无法完整枚举的 RDS CA Secret 继续保留。新建 Trust Store 仍须提供获准的 CA PEM 和其私有 S3 固定版本。全新准备基础估算 USD 0.90/月，正式费率和未计项见部署手册。
+- **唯一下一步。** 收到明确的真实 AWS 操作授权后，为指定环境生成首次只读预览。T4.3 正式切换保持暂停。
+
+<a id="aws-virginia-default-vpc-retirement-20261210"></a>
+#### 美东默认 VPC 退役（2026-12-10，温尼伯，已删除并回读）
+
+- **范围与复核。** 用户指定删除 Sandbox 账户 `402010193138` 中美东区 `us-east-1` 的默认 VPC `vpc-0445f34991e9d03bb`。现场复核只剩六个默认子网、互联网网关、默认安全组、主路由表和默认网络 ACL。网卡、实例、VPC Lambda 配置、负载均衡器、RDS 子网组、API Gateway VPC Link、私有 DNS 和跨 VPC 关联均查无。首次预检查询旧安全组关联时未返回结果列表，写入为零。后续按准确 ID 独立查询，确认旧安全组 VA-01 `sg-0aa74032b233cfe0f` 在本批删除前已查无。 [首次预检](../outputs/aws-residual-inventory-20261203/virginia-default-vpc-retirement-2026-12-10T17-15-08-350Z.json)
+- **执行与回读。** 复用现有资源删除适配器。AWS 确认 9 次写入，删除六个默认子网，解除并删除互联网网关，再删除 VPC。默认安全组、主路由表和默认网络 ACL 随 VPC 清理。温尼伯 11:16:34，独立回读确认本批的 11 个网络对象均已查无。写入范围仅为本批美东网络。 [执行与回读回执](../outputs/aws-residual-inventory-20261203/virginia-default-vpc-retirement-2026-12-10T17-15-52-330Z.json)
+- **剩余项与下一步。** 本批无待删除项。等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。
+
+<a id="aws-tokyo-default-vpc-retirement-20261210"></a>
+#### 东京默认 VPC 退役（2026-12-10，温尼伯，已删除并回读）
+
+- **范围与复核。** 用户指定删除 Sandbox 账户 `402010193138` 中东京区 `ap-northeast-1` 的默认 VPC `vpc-04c0afb6e33038cec`。现场复核确认其附属网络只有三个默认子网、互联网网关、默认安全组、主路由表和默认网络 ACL。网卡、实例、流日志、负载均衡器、RDS 子网组、API Gateway VPC Link、私有 DNS 和跨 VPC 关联均查无。
+- **执行与回读。** 复用现有资源删除适配器。AWS 确认 6 次写入，依次删除三个子网、解除并删除互联网网关、删除 VPC。默认安全组、主路由表和默认网络 ACL 随 VPC 清理。温尼伯 11:12:59，独立回读确认全部 8 个对象已查无。写入范围仅为本批东京网络。 [执行与回读回执](../outputs/aws-residual-inventory-20261203/tokyo-default-vpc-retirement-2026-12-10T17-12-09-753Z.json)
+- **剩余项与下一步。** 本批无待删除项。等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。
+
+<a id="aws-mumbai-default-vpc-retirement-20261210"></a>
+#### 孟买默认 VPC 退役（2026-12-10，温尼伯，已删除并回读）
+
+- **范围与复核。** 用户指定删除 Sandbox 账户 `402010193138` 中孟买区 `ap-south-1` 的默认 VPC `vpc-01710b80e6d37104a` 及附属网络。现场复核只含三个默认子网、一个互联网网关、默认安全组、主路由表和默认网络 ACL。网卡、实例、负载均衡器、RDS 子网组、API Gateway VPC Link、私有 DNS 及跨 VPC 关联均查无。
+- **执行与回读。** 复用现有 AWS 请求和资源删除适配器。AWS 确认 6 次写入，依次删除三个子网、解除并删除互联网网关、删除 VPC。默认安全组、主路由表和默认网络 ACL 随 VPC 清理。温尼伯 10:31:41，独立回读确认全部 8 个对象均已查无。写入范围仅为本批孟买网络。 [执行与回读回执](../outputs/aws-residual-inventory-20261203/mumbai-default-vpc-retirement-2026-12-10T15-30-43-731Z.json)
+- **剩余项与下一步。** 本批无待删除项。等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。
+
+<a id="aws-default-vpc-retirement-20261209"></a>
+#### 默认 VPC 单项退役（2026-12-09 至 12-10，温尼伯，已删除并回读）
+
+- 用户指定删除 Sandbox `ca-central-1` 默认 VPC `vpc-011dab69fff93972b`。实时回读确认 3 个默认子网、主路由表、默认网络 ACL、默认安全组、1 个互联网网关和自定义安全组 `sg-084d9069df6da2062`。无 EC2、RDS 实例或集群、ALB、NAT、VPC 端点或私有托管区。旧 ELB 目标组 `speedfeast-backend-prod-tg` 无负载均衡器、无目标，RDS 子网组 `default-vpc-011dab69fff93972b` 无实例或集群使用。 [VPC 回执](../outputs/aws-residual-inventory-20261203/default-vpc-dependencies-2026-12-09T19-28-40-759Z.json)
+- **API 依赖。** `api.techlong.cloud` 仍映射 API `d5kdj3a0ai` 的自动部署 `$default`。路由 `nmitv56`（`ANY /{proxy+}`）引用集成 `3jkkbw2`，后者使用 VPC Link `73s8tg`，两张 AWS 托管 ENI 仍在用。Cloud Map 后端 `srv-gxg5zoptrcqudxch` 已查无。 [API 与后端回执](../outputs/aws-residual-inventory-20261203/default-vpc-api-dependencies-2026-12-09T19-29-39-288Z.json)
+- **12 月 9 日授权和首次检查。** 用户确认同时删除上述具体路由、集成、VPC Link、旧目标组和 RDS 子网组。执行前 STS 返回 Sandbox CLI 会话已到期，当日 AWS 写入为零。批准范围包括该 VPC 的附属网络，排除 API 容器、公网域名映射和证书。
+- **12 月 10 日执行及回读。** 刷新同一 `techlong-sandbox-user` 后，确认账户 `402010193138`、区域 `ca-central-1` 和资源绑定。删除路由、集成、VPC Link 和目标组。AWS 释放两张托管网卡后，删除自定义安全组、三个子网、互联网网关和 VPC。温尼伯 10:14:00 的独立回读确认上述网络对象、默认安全组、主路由表和默认网络 ACL 均已查无，API `d5kdj3a0ai` 及域名映射 `bp6bbz` 仍存在。本批复用统一删除入口和现有资源适配器。 [API 删除回执](../outputs/aws-residual-inventory-20261203/default-vpc-retirement-api-2026-12-10T15-10-53-428Z.json) [网络独立回读](../outputs/aws-residual-inventory-20261203/default-vpc-retirement-network-2026-12-10T15-12-53-207Z.json)
+- **RDS 子网组补核。** 网络回执内 RDS 查询名重复拼接了 `vpc-`。后续按准确名称 `default-vpc-011dab69fff93972b` 查到该组，确认无 RDS 实例或集群依赖后删除一次，温尼伯 10:15:46 独立回读查无。 [RDS 删除与独立回读](../outputs/aws-residual-inventory-20261203/default-vpc-retirement-rds-2026-12-10T15-15-35-682Z.json)
+- **剩余项与下一步。** 本批无待删除项。等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。
 
 <a id="platform-portability-review-fixes-20261208"></a>
 #### 可移植性六项审核修复（2026-12-08，温尼伯）

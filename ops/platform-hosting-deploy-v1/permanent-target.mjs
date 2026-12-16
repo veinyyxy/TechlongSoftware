@@ -1,6 +1,7 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { isFirstOpenSharedRdsEndpoint } from '../../lib/deployments/execution/first-open-shared-rds.mjs'
 import { branchEcrTarget } from '../releases/branch-ecr-target.mjs'
+import { ipv4Range } from '../aws-sandbox/first-open-shared-dedicated-network.mjs'
 
 export const TARGET_SCHEMA = 'techlong/platform-deployment-target/v1'
 export const OWNER_TAG = 'TechlongPlatformOwner'
@@ -13,8 +14,9 @@ export const publicHostname = new RegExp(`^(?=.{1,253}$)(?:${label}\\.)+[a-z]{2,
 const stackName = /^[A-Za-z][A-Za-z0-9-]{1,127}$/
 const ecrName = /^(?=.{2,256}$)[a-z0-9]+(?:[._/-][a-z0-9]+)*$/
 const resourceName = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
-const fields = (value, allowed) => value && typeof value === 'object' && !Array.isArray(value) &&
-  Object.keys(value).every(key => allowed.includes(key))
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const fields = (value, allowed) => isRecord(value) && Object.keys(value).every(key => allowed.includes(key))
+const matches = (pattern, value) => typeof value === 'string' && pattern.test(value)
 const within = (host, zone) => host === zone || host.endsWith('.' + zone)
 export const ec2Id = (prefix, value) => new RegExp(`^${prefix}-(?:[a-f0-9]{8}|[a-f0-9]{17})$`).test(value ?? '')
 
@@ -22,14 +24,21 @@ function check(ok, field) {
   if (!ok) throw Error('PLATFORM_TARGET_' + field)
 }
 
-export function targetSecretPin(scope, pin, extra = []) {
+const secretPinFields = ['arn', 'jsonKey', 'versionId', 'kmsKeyArn']
+const secretVersionId = value => matches(/^[A-Za-z0-9-]{32,64}$/, value)
+const secretJsonKey = value => matches(/^[A-Za-z0-9_-]{0,64}$/, value)
+
+function secretArn(scope, arn) {
   const { account, region } = scope
-  const secretResource = typeof pin?.arn === 'string' ? pin.arn.split(':') : []
-  check(fields(pin, ['arn', 'jsonKey', 'versionId', 'kmsKeyArn', ...extra]) && secretResource?.length === 7 &&
+  const secretResource = typeof arn === 'string' ? arn.split(':') : []
+  return secretResource.length === 7 &&
     secretResource.slice(0, 6).join(':') === `arn:aws:secretsmanager:${region}:${account}:secret` &&
-    /^[A-Za-z0-9/_+=.@!-]+-[A-Za-z0-9]{6}$/.test(secretResource[6]) &&
-    typeof pin.jsonKey === 'string' && /^[A-Za-z0-9_-]{0,64}$/.test(pin.jsonKey) &&
-    /^[A-Za-z0-9-]{32,64}$/.test(pin.versionId ?? '') &&
+    /^[A-Za-z0-9/_+=.@!-]+-[A-Za-z0-9]{6}$/.test(secretResource[6])
+}
+
+export function targetSecretPin(scope, pin, extra = []) {
+  check(fields(pin, [...secretPinFields, ...extra]) && secretArn(scope, pin.arn) &&
+    secretJsonKey(pin.jsonKey) && secretVersionId(pin.versionId) &&
     (pin.kmsKeyArn === undefined || scopedArn(scope, 'kms', pin.kmsKeyArn, `key/${uuid}`)), 'SECRET_PIN')
   return pin
 }
@@ -55,73 +64,396 @@ export function targetImage(target, image) {
   return typeof image === 'string' && image.startsWith(prefix) && digest.test(image.slice(prefix.length))
 }
 
-export function readPermanentTarget(raw) {
-  check(fields(raw, ['schema', 'mode', 'account', 'region', 'environment', 'principalArn', 'principalId', 'prefix', 'repository',
-    'network', 'edge', 'rds', 'roles', 'names', 'coordinationTableId', 'stackIds', 'release', 'control', 'deletion', 'publication']) &&
-    raw.schema === TARGET_SCHEMA && ['install', 'update'].includes(raw.mode), 'SCHEMA_OR_MODE')
-  const { account, region, environment, principalArn, principalId, prefix, repository, network, edge, rds, roles } = raw
-  const iam = (arn, roleOnly = false) => new RegExp(`^arn:aws:iam::${account}:${roleOnly ? 'role' : '(?:user|role)'}/[A-Za-z0-9+=,.@_/-]+$`).test(arn ?? '')
-  check(/^\d{12}$/.test(account ?? '') && regionName.test(region ?? '') && !/^(cn|us-gov|us-iso)/.test(region) &&
-    resourceName.test(environment ?? '') && environment.length <= 63 &&
-    resourceName.test(prefix ?? '') && prefix.length <= 25 && iam(principalArn), 'ACCOUNT_REGION_OR_IDENTITY')
-  check(fields(raw.names ?? {}, ['platform', 'cell', 'cluster', 'cellCluster', 'service', 'taskFamily', 'alb', 'mediaBucket',
-    'mediaViewer', 'mediaOrigin', 'exports', 'coordination']), 'RESOURCE_NAMES')
+const targetKeys = ['schema', 'mode', 'account', 'region', 'environment', 'principalArn', 'principalId', 'prefix', 'repository',
+  'network', 'edge', 'rds', 'roles', 'names', 'coordinationTableId', 'stackIds', 'release', 'control', 'deletion', 'publication', 'firstOpen']
+const nameKeys = ['platform', 'cell', 'cluster', 'cellCluster', 'service', 'taskFamily', 'alb', 'mediaBucket',
+  'mediaViewer', 'mediaOrigin', 'exports', 'coordination']
+const iamPrincipal = /^arn:aws:iam::(\d{12}):(user|role)\/[A-Za-z0-9+=,.@_/-]+$/
+const iamInAccount = (account, arn, roleOnly = false) => {
+  const parts = typeof arn === 'string' && iamPrincipal.exec(arn)
+  return parts && parts[1] === account && (!roleOnly || parts[2] === 'role')
+}
+
+function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
+  if (firstOpen === undefined) return undefined
+  const { add, shape } = diagnostics
+  const code = 'PLATFORM_TARGET_FIRST_OPEN'
+  const roles = ['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn']
+  shape(firstOpen, [...roles, 'cleanupCallerArn', 'tenantImage', 'tenantStackPrefix', 'tenantMediaRolePrefix',
+    'ownershipTableArn', 'baselineBucket', 'controlPublicKey', 'stripePublishableKey', 'stripe', 'installation', 'enabled'], 'firstOpen', code)
+  add(firstOpen?.enabled === undefined || typeof firstOpen.enabled === 'boolean', 'firstOpen.enabled',
+    'The opening switch must be a boolean.', 'Set true after supplying the approved environment bindings.', code)
+  if (firstOpen?.enabled === true) {
+    add(Boolean(firstOpen.stripe), 'firstOpen.stripe', 'Opening requires fixed platform payment references.',
+      'Supply both the platform payment and webhook Secret pins.', code)
+    add(Boolean(firstOpen.installation), 'firstOpen.installation', 'Opening requires environment installation references.',
+      'Supply the environment baseline, credential references, media boundary and cleanup policy.', code)
+  }
+  for (const name of roles) {
+    add(iamInAccount(scope.account, firstOpen?.[name], true), `firstOpen.${name}`,
+      'Role is missing or belongs to a different AWS account.', 'Supply the exact approved IAM role ARN.', code)
+  }
+  add(new Set(roles.map(name => firstOpen?.[name])).size === roles.length, 'firstOpen',
+    'Opening roles must have distinct identities.', 'Use separated roles for the Web task, provisioner, task execution and CloudFormation.', code)
+  add(iamInAccount(scope.account, firstOpen?.cleanupCallerArn), 'firstOpen.cleanupCallerArn',
+    'Cleanup identity is missing or belongs to a different AWS account.', 'Supply the exact approved cleanup identity.', code)
+  const registry = `${scope.account}.dkr.ecr.${scope.region}.amazonaws.com/`
+  const [repository, imageDigest] = (typeof firstOpen?.tenantImage === 'string' && firstOpen.tenantImage.startsWith(registry)
+    ? firstOpen.tenantImage.slice(registry.length) : '').split('@sha256:')
+  add(matches(ecrName, repository) && matches(digest, imageDigest) &&
+    firstOpen.tenantImage === `${registry}${repository}@sha256:${imageDigest}`, 'firstOpen.tenantImage',
+  'The tenant image has no pinned digest in the target registry.', 'Supply the immutable ECR image URI for this account and region.', code)
+  add(firstOpen?.tenantStackPrefix === undefined || matches(/^[A-Za-z][A-Za-z0-9-]{0,103}-$/, firstOpen.tenantStackPrefix),
+    'firstOpen.tenantStackPrefix', 'Tenant stack prefix cannot form safe stack names.', 'Use a stack name prefix ending in a hyphen.', code)
+  add(firstOpen?.tenantMediaRolePrefix === undefined || matches(/^[A-Za-z][A-Za-z0-9-]{0,30}-$/, firstOpen.tenantMediaRolePrefix),
+    'firstOpen.tenantMediaRolePrefix', 'Tenant media role prefix is invalid.', 'Use an IAM role name prefix ending in a hyphen.', code)
+  add(scopedArn(scope, 'dynamodb', firstOpen?.ownershipTableArn, 'table/[A-Za-z0-9_.-]{3,255}'), 'firstOpen.ownershipTableArn',
+    'Ownership table is missing or outside the target account and region.', 'Use the exact ARN of the approved tenant ownership table.', code)
+  add(matches(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/, firstOpen?.baselineBucket), 'firstOpen.baselineBucket',
+    'Baseline bucket name is invalid.', 'Supply the approved tenant baseline S3 bucket name.', code)
+  try {
+    targetSecretPin(scope, firstOpen?.controlPublicKey)
+  } catch {
+    add(false, 'firstOpen.controlPublicKey', 'The public-key Secret ARN or fixed version is invalid.',
+      'Supply arn, jsonKey and versionId in the target account and region.', code)
+  }
+  add(matches(/^pk_(test|live)_[A-Za-z0-9]+$/, firstOpen?.stripePublishableKey), 'firstOpen.stripePublishableKey',
+    'The public Stripe key is missing or invalid.', 'Use a Stripe publishable integration key.', code)
+  if (firstOpen?.stripe !== undefined) {
+    const stripe = firstOpen.stripe
+    shape(stripe, ['secretKey', 'webhookSecret'], 'firstOpen.stripe', code)
+    for (const name of ['secretKey', 'webhookSecret']) {
+      try {
+        const pin = targetSecretPin(scope, stripe?.[name])
+        if (pin.arn === firstOpen.controlPublicKey?.arn) throw Error('STRIPE_PIN_PURPOSE')
+      } catch {
+        add(false, `firstOpen.stripe.${name}`, 'The Stripe Secret pin is invalid, outside the environment, or used for the control key.',
+          'Supply an approved ARN, JSON key and exact version for this Stripe purpose.', code)
+      }
+    }
+    if (stripe?.secretKey?.arn && stripe.secretKey.arn === stripe.webhookSecret?.arn) {
+      add(stripe.secretKey.versionId === stripe.webhookSecret.versionId && stripe.secretKey.kmsKeyArn === stripe.webhookSecret.kmsKeyArn &&
+        stripe.secretKey.jsonKey && stripe.webhookSecret.jsonKey && stripe.secretKey.jsonKey !== stripe.webhookSecret.jsonKey,
+      'firstOpen.stripe', 'Both Stripe pins reference the same Secret without distinct keys in the same version.',
+      'Select distinct JSON keys at one version, or use separate Secrets.', code)
+    }
+  }
+  if (firstOpen?.installation !== undefined) {
+    const item = firstOpen.installation
+    shape(item, ['baselineVersions', 'control', 'bootstrapLogin', 'bootstrapSeed', 'tenantPayment', 'mediaRoleBoundaryArn',
+      'tenantExecutionRoleBoundaryArn', 'cleanup'],
+      'firstOpen.installation', code)
+    shape(item?.cleanup, ['failedResourceRetentionSeconds'], 'firstOpen.installation.cleanup', code)
+    const retention = item?.cleanup?.failedResourceRetentionSeconds
+    add(Number.isSafeInteger(retention) && retention >= 600 && retention <= 604_800, 'firstOpen.installation.cleanup.failedResourceRetentionSeconds',
+      'Failed-resource retention must be between 600 and 604800 seconds.', 'Set the approved retention applied after the execution window.', code)
+    add(typeof item?.mediaRoleBoundaryArn === 'string' && item.mediaRoleBoundaryArn.startsWith(`arn:aws:iam::${scope.account}:policy/`) &&
+      /^[A-Za-z0-9+=,.@_/-]+$/.test(item.mediaRoleBoundaryArn.split(':policy/')[1]), 'firstOpen.installation.mediaRoleBoundaryArn',
+    'The tenant media permission boundary is outside the target account or missing.', 'Supply the exact reviewed managed policy ARN.', code)
+    const executionBoundary = item?.tenantExecutionRoleBoundaryArn
+    add((firstOpen.enabled !== true && executionBoundary === undefined) ||
+      (typeof executionBoundary === 'string' && executionBoundary.startsWith(`arn:aws:iam::${scope.account}:policy/`) &&
+      /^[A-Za-z0-9+=,.@_/-]+$/.test(executionBoundary.split(':policy/')[1]) && executionBoundary !== item.mediaRoleBoundaryArn),
+    'firstOpen.installation.tenantExecutionRoleBoundaryArn', 'The tenant execution boundary must be separate and in the target account.',
+    'Supply the exact tenant runtime Secret injection permission boundary ARN.', code)
+    const payment = item?.tenantPayment
+    shape(payment, payment?.mode === 'test' ? ['mode', 'pin'] : ['mode'], 'firstOpen.installation.tenantPayment', code)
+    add(payment?.mode === 'tenant-authorized' || payment?.mode === 'test' && firstOpen.stripePublishableKey?.startsWith('pk_test_'),
+      'firstOpen.installation.tenantPayment.mode', 'Test tenant credentials require a test platform payment environment.',
+      'Use tenant-authorized for independently authorized tenant payments.', code)
+  }
+  return { tenantStackPrefix: `${prefix}-`, tenantMediaRolePrefix: `${prefix}-media-`, ...firstOpen }
+}
+
+export function platformStripePins(target) {
+  const config = target.firstOpen?.stripe
+  return config ? [config.secretKey, config.webhookSecret] : []
+}
+
+export function platformStripeMode(target) {
+  return target.firstOpen?.stripe ? target.firstOpen.stripePublishableKey.split('_')[1] : null
+}
+
+function targetDiagnostics() {
+  const issues = []
+  let firstCode
+  const add = (valid, field, reason, fix, code) => {
+    if (!valid) {
+      firstCode ??= code
+      issues.push({ field, reason, fix })
+    }
+    return valid
+  }
+  const shape = (value, keys, field, code) => add(fields(value, keys), field, 'Expected an object with only supported fields.',
+    `Use the documented object fields (${keys.join(', ')}).`, code)
+  const finish = prepare => {
+    if (issues.length) throw Object.assign(Error(prepare ? 'PLATFORM_TARGET_VALIDATION' : firstCode), { issues })
+  }
+  return { add, shape, finish }
+}
+
+function validateEdge(diagnostics, scope, edge, prepare) {
+  const { add, shape } = diagnostics
+  const code = 'PLATFORM_TARGET_DOMAIN_OR_EDGE'
+  shape(edge, ['domain', 'tenantDomain', 'hostedZoneId', 'zoneName', 'certificateArn', 'trustStoreArn'], 'edge', code)
+  const validZone = add(matches(publicHostname, edge?.zoneName), 'edge.zoneName', 'A valid public DNS zone name is required.',
+    'Use a lowercase zone such as example.net, without a trailing dot.', code)
+  for (const key of ['domain', 'tenantDomain']) {
+    const label = key === 'domain' ? 'platform hostname' : 'tenant wildcard base hostname'
+    add(matches(publicHostname, edge?.[key]) && (!validZone || within(edge[key], edge.zoneName)), `edge.${key}`,
+      `The ${label} must be a DNS hostname inside edge.zoneName.`, 'Use a lowercase hostname without a protocol, path or wildcard.', code)
+  }
+  add(edge?.domain === undefined || edge.domain !== edge.tenantDomain, 'edge.tenantDomain', 'Platform and tenant hostnames must differ.',
+    'Choose a separate wildcard base hostname for tenants.', code)
+  const relatedFields = [
+    ['hostedZoneId', matches(/^[A-Z0-9]{4,32}$/, edge?.hostedZoneId), 'Set a Route 53 hosted zone ID without a /hostedzone/ prefix.'],
+    ['certificateArn', scopedArn(scope, 'acm', edge?.certificateArn, `certificate/${uuid}`), 'Set an ACM certificate ARN in account and region.'],
+  ]
+  for (const [key, valid, fix] of relatedFields) {
+    add(valid || (prepare && edge?.[key] === null), `edge.${key}`, 'The foundation resource reference is missing or invalid.',
+      prepare ? `${fix} Use null to let foundation:prepare find it.` : `${fix} Run foundation:prepare if the field is null.`, code)
+  }
+  add(edge?.trustStoreArn == null || scopedArn(scope, 'elasticloadbalancing', edge.trustStoreArn,
+    'truststore/[A-Za-z0-9-]+/[a-f0-9]{16}'), 'edge.trustStoreArn',
+  'The optional historical ALB Trust Store ARN is outside the target account or region.',
+  'Omit the field for a fresh environment or retain the exact historical ARN for retirement.', code)
+}
+
+function validateNetwork(diagnostics, network, region) {
+  const { add, shape } = diagnostics
+  const code = 'PLATFORM_TARGET_NETWORK_SCOPE'
+  shape(network, ['vpcId', 'internetGatewayId', 'vpcCidr', 'zones', 'publicSubnets', 'databaseSubnets', 'gatewayEndpoints', 'applicationRouteTableId'],
+    'network', code)
+  add(ec2Id('vpc', network?.vpcId), 'network.vpcId', 'The VPC ID is missing or invalid.', 'Set the ID of an existing VPC in region.', code)
+  add(ec2Id('igw', network?.internetGatewayId), 'network.internetGatewayId', 'The Internet Gateway ID is missing or invalid.',
+    'Set the ID of the Internet Gateway attached to the VPC.', code)
+  const zonesValid = add(Array.isArray(network?.zones) && network.zones.length === 2 && new Set(network.zones).size === 2 &&
+    network.zones.every(zone => typeof zone === 'string' && typeof region === 'string' && zone.startsWith(region) &&
+      /^[a-z]$/.test(zone.slice(region.length))), 'network.zones', 'Two distinct availability zones in region are required.',
+    'Set the two availability zone names for the intended subnets.', code)
+  const parsedRange = (value, maximumPrefix, field) => {
+    try {
+      return ipv4Range(value, maximumPrefix)
+    } catch {
+      add(false, field, `The IPv4 CIDR must be aligned and have a prefix between 16 and ${maximumPrefix}.`,
+        'Supply a valid IPv4 CIDR with all host bits zero.', code)
+    }
+  }
+  const vpcRange = parsedRange(network?.vpcCidr, 28, 'network.vpcCidr')
+  const checkedSubnets = []
+  for (const [group, maximumPrefix] of [['publicSubnets', 27], ['databaseSubnets', 28]]) {
+    const key = `network.${group}`
+    const subnets = network?.[group]
+    if (!add(Array.isArray(subnets) && subnets.length === 2, key, 'Exactly two subnet definitions are required.',
+      'Provide a subnet in each selected availability zone.', code)) continue
+    for (const [position, subnet] of subnets.entries()) {
+      const item = `${key}.${position}`
+      shape(subnet, ['availabilityZone', 'cidrBlock'], item, code)
+      add(typeof subnet?.availabilityZone === 'string' && (!zonesValid || network.zones.includes(subnet.availabilityZone)) &&
+        !subnets.slice(0, position).some(other => other?.availabilityZone === subnet.availabilityZone), `${item}.availabilityZone`,
+      'Each subnet pair must use each configured availability zone once.', 'Set a distinct availability zone from network.zones.', code)
+      const cidr = parsedRange(subnet?.cidrBlock, maximumPrefix, `${item}.cidrBlock`)
+      if (cidr) {
+        add(!vpcRange || (cidr.start >= vpcRange.start && cidr.end <= vpcRange.end), `${item}.cidrBlock`, 'The subnet lies outside the VPC CIDR.',
+          'Use a subnet CIDR located inside network.vpcCidr.', code)
+        for (const previous of checkedSubnets) {
+          add(cidr.start > previous.range.end || cidr.end < previous.range.start, `${item}.cidrBlock`,
+            `The subnet overlaps ${previous.field}.`, 'Use a CIDR that does not overlap another subnet.', code)
+        }
+        checkedSubnets.push({ field: `${item}.cidrBlock`, range: cidr })
+      }
+    }
+  }
+  add(!network?.applicationRouteTableId || ec2Id('rtb', network.applicationRouteTableId), 'network.applicationRouteTableId',
+    'The application route table ID is invalid.', 'Use the ID of the application route table, or omit it for a new table.', code)
+  const endpoints = network?.gatewayEndpoints ?? {}
+  if (shape(endpoints, ['s3', 'dynamodb'], 'network.gatewayEndpoints', code)) {
+    for (const [service, pin] of Object.entries(endpoints)) {
+      const path = `network.gatewayEndpoints.${service}`
+      shape(pin, ['id', 'policySha256'], path, code)
+      add(ec2Id('vpce', pin?.id), `${path}.id`, 'The Gateway endpoint ID is missing or invalid.', 'Use the existing endpoint ID in the target VPC.', code)
+      add(matches(digest, pin?.policySha256), `${path}.policySha256`, 'The gateway policy SHA-256 is missing or invalid.',
+        'Supply the reviewed endpoint policy SHA-256 as 64 lowercase hex characters.', code)
+      add(Boolean(network.applicationRouteTableId), 'network.applicationRouteTableId', 'Existing Gateway endpoints require a route table pin.',
+        'Set the reviewed dedicated application route table ID.', code)
+    }
+  }
+}
+
+function validateRds(diagnostics, scope, rds, instanceId, prepare) {
+  const { add, shape } = diagnostics
+  const code = 'PLATFORM_TARGET_RDS_SCOPE'
+  const secretCode = 'PLATFORM_TARGET_SECRET_PIN'
+  shape(rds, ['identifier', 'kmsKeyArn', 'ca'], 'rds', code)
+  add(matches(resourceName, instanceId) && instanceId.length <= 63, 'rds.identifier', 'The RDS identifier is invalid.',
+    'Use a lowercase identifier up to 63 characters, or omit it to derive the name from prefix.', code)
+  add(scopedArn(scope, 'kms', rds?.kmsKeyArn, `key/${uuid}`), 'rds.kmsKeyArn', 'An RDS KMS key ARN in the target account and region is required.',
+    'Set the ARN of an existing regional KMS key.', code)
+  const ca = rds?.ca
+  shape(ca, ['sha256', 'pin'], 'rds.ca', code)
+  add(matches(digest, ca?.sha256) || (prepare && ca?.sha256 === null), 'rds.ca.sha256', 'The CA SHA-256 is missing or invalid.',
+    prepare ? 'Use null to pin the official regional CA digest, or supply its exact lowercase SHA-256.' :
+      'Run foundation:prepare to pin the official regional CA, or supply its exact lowercase SHA-256.', code)
+  const pin = ca?.pin
+  shape(pin, secretPinFields, 'rds.ca.pin', secretCode)
+  add(secretArn(scope, pin?.arn) || (prepare && pin?.arn === null), 'rds.ca.pin.arn', 'The CA Secret ARN is missing, invalid, or outside the target account and region.',
+    prepare ? 'Use null for automatic lookup, or set an exact regional Secrets Manager ARN.' :
+      'Run foundation:prepare or set an exact regional Secrets Manager ARN.', secretCode)
+  add(secretVersionId(pin?.versionId) || (prepare && pin?.versionId === null), 'rds.ca.pin.versionId', 'The CA Secret version is missing or invalid.',
+    prepare ? 'Use null for automatic version pinning, or set the exact Secret version ID.' :
+      'Run foundation:prepare or set the exact Secret version ID.', secretCode)
+  add(secretJsonKey(pin?.jsonKey), 'rds.ca.pin.jsonKey', 'The CA bundle format is missing or invalid.',
+    'Set the Secret JSON key (for example pem), or an empty string for a raw PEM Secret.', secretCode)
+  add(pin?.kmsKeyArn === undefined || scopedArn(scope, 'kms', pin?.kmsKeyArn, `key/${uuid}`), 'rds.ca.pin.kmsKeyArn',
+    'The CA Secret KMS key ARN must reference the target account and region.', 'Set the exact regional KMS key ARN, or omit this field.', secretCode)
+}
+
+function normalizePermanentTarget(value, prepare) {
+  const diagnostics = targetDiagnostics()
+  const { add, shape, finish } = diagnostics
+  const raw = isRecord(value) ? value : {}
+  const schemaCode = 'PLATFORM_TARGET_SCHEMA_OR_MODE'
+  const identityCode = 'PLATFORM_TARGET_ACCOUNT_REGION_OR_IDENTITY'
+  const nameCode = 'PLATFORM_TARGET_RESOURCE_NAMES'
+  shape(value, targetKeys, 'target.json', schemaCode)
+  add(raw.schema === TARGET_SCHEMA, 'schema', 'The target schema is missing or unsupported.', `Set schema to ${TARGET_SCHEMA}.`, schemaCode)
+  add(['install', 'update'].includes(raw.mode), 'mode', 'Choose the deployment mode.', 'Use install for new stacks and update for existing stacks.', schemaCode)
+  const { account, region, environment, principalArn, principalId, prefix, repository, network, edge, rds, roles, stackIds, deletion } = raw
+  add(matches(/^\d{12}$/, account), 'account', 'A 12-digit AWS account ID is required.', 'Set the expected account ID as a string.', identityCode)
+  add(matches(regionName, region) && !/^(cn|us-gov|us-iso)/.test(region), 'region', 'A commercial AWS region is required.',
+    'Set the region where ACM, ELB, and RDS will operate.', identityCode)
+  add(matches(resourceName, environment) && environment.length <= 63, 'environment', 'An environment name up to 63 characters is required.',
+    'Use lowercase letters, digits, and single hyphens.', identityCode)
+  add(matches(resourceName, prefix) && prefix.length <= 25, 'prefix', 'A resource prefix up to 25 characters is required.',
+    'Use lowercase letters, digits, and single hyphens.', identityCode)
+  add(iamInAccount(account, principalArn), 'principalArn', 'The deployment identity must be an IAM user or role in account.',
+    'Set the expected IAM ARN for the AWS Profile.', identityCode)
+  add(principalId === undefined || matches(/^[A-Z0-9]{16,32}$/, principalId), 'principalId', 'The optional IAM identity ID is invalid.',
+    'Use the fixed IAM user or role ID without a session suffix, or omit it.', identityCode)
+  shape(raw.names ?? {}, nameKeys, 'names', nameCode)
   const names = { platform: `${prefix}-platform`, cell: `${prefix}-cell`, cluster: `${prefix}-web`, cellCluster: `${prefix}-cell`,
     service: `${prefix}-web`, taskFamily: `${prefix}-web`, alb: `${prefix}-alb`, mediaBucket: `${prefix}-files-${account}-${region}`,
     mediaViewer: `${prefix}-tenant-products`, mediaOrigin: `${prefix}-tenant-media`, exports: `${prefix}-shared-v1-`,
     coordination: `${prefix}-operations`, ...raw.names }
-  check(Object.values(names).every(value => /^[A-Za-z0-9][A-Za-z0-9_-]{1,62}$/.test(value ?? '')) &&
-    stackName.test(names.platform) && stackName.test(names.cell) && names.platform !== names.cell && names.cluster !== names.cellCluster &&
-    names.alb.length <= 32 && resourceName.test(names.alb) && !names.alb.startsWith('internal-') &&
-    /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(names.mediaBucket) && ecrName.test(repository ?? ''), 'RESOURCE_NAMES')
+  for (const name of nameKeys) {
+    const pattern = sides.includes(name) ? stackName : name === 'mediaBucket' ? /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/ :
+      /^[A-Za-z0-9][A-Za-z0-9_-]{1,62}$/
+    add(matches(pattern, names[name]), `names.${name}`, 'The derived or supplied resource name is invalid.',
+      'Set a name that satisfies the documented resource naming rules.', nameCode)
+  }
+  add(names.platform !== names.cell, 'names.cell', 'Platform and Cell stack names must differ.', 'Choose a distinct Cell stack name.', nameCode)
+  add(names.cluster !== names.cellCluster, 'names.cellCluster', 'Platform and Cell clusters must be distinct.', 'Choose a distinct Cell cluster name.', nameCode)
+  add(matches(resourceName, names.alb) && names.alb.length <= 32 && !names.alb.startsWith('internal-'), 'names.alb',
+    'The ALB name must be lowercase, at most 32 characters, and cannot start with internal-.', 'Use a valid ALB name.', nameCode)
+  add(matches(ecrName, repository), 'repository', 'The ECR repository name is missing or invalid.', 'Use the repository name without a registry URL.', nameCode)
   const scope = { partition: 'aws', account, region, environment, stackName: names.platform, principalArn,
     ...(principalId !== undefined && { principalId }), coordinationTable: names.coordination }
-  check(fields(roles, ['platform', 'cell', 'webExecution']) && ['platform', 'cell', 'webExecution'].every(side => iam(roles[side], true)), 'ROLE_ARNS')
-  check(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(raw.coordinationTableId ?? ''), 'COORDINATION_TABLE_ID')
-  const stackIds = raw.stackIds
-  check(raw.mode === 'install' ? stackIds === undefined : fields(stackIds, sides) &&
-    sides.every(side => targetStackId(scope, names[side], stackIds[side])), 'STACK_IDS')
-  check(fields(edge, ['domain', 'tenantDomain', 'hostedZoneId', 'zoneName', 'certificateArn', 'trustStoreArn']) &&
-    [edge.domain, edge.tenantDomain, edge.zoneName].every(value => publicHostname.test(value ?? '')) &&
-    edge.domain !== edge.tenantDomain && within(edge.domain, edge.zoneName) && within(edge.tenantDomain, edge.zoneName) &&
-    /^[A-Z0-9]{4,32}$/.test(edge.hostedZoneId ?? '') && scopedArn(scope, 'acm', edge.certificateArn, `certificate/${uuid}`) &&
-    scopedArn(scope, 'elasticloadbalancing', edge.trustStoreArn, 'truststore/[A-Za-z0-9-]+/[a-f0-9]{16}'), 'DOMAIN_OR_EDGE')
-  check(fields(network, ['vpcId', 'internetGatewayId', 'vpcCidr', 'zones', 'publicSubnets', 'databaseSubnets', 'gatewayEndpoints', 'applicationRouteTableId']) &&
-    ec2Id('vpc', network.vpcId) && ec2Id('igw', network.internetGatewayId) && Array.isArray(network.zones) &&
-    network.zones.length === 2 && network.zones[0] !== network.zones[1] && network.zones.every(zone =>
-      typeof zone === 'string' && zone.startsWith(region) && /^[a-z]$/.test(zone.slice(region.length))) &&
-    (!network.applicationRouteTableId || ec2Id('rtb', network.applicationRouteTableId)) &&
-    fields(network.gatewayEndpoints ?? {}, ['s3', 'dynamodb']) && Object.values(network.gatewayEndpoints ?? {}).every(item =>
-      fields(item, ['id', 'policySha256']) && ec2Id('vpce', item.id) && digest.test(item.policySha256 ?? '') &&
-      network.applicationRouteTableId), 'NETWORK_SCOPE')
+  const roleKeys = ['platform', 'cell', 'webExecution']
+  shape(roles, roleKeys, 'roles', 'PLATFORM_TARGET_ROLE_ARNS')
+  for (const role of roleKeys) {
+    add(iamInAccount(account, roles?.[role], true), `roles.${role}`, 'An IAM role ARN in the target account is required.',
+      'Set the exact ARN of the environment role.', 'PLATFORM_TARGET_ROLE_ARNS')
+  }
+  add(matches(new RegExp(`^${uuid}$`), raw.coordinationTableId), 'coordinationTableId', 'The DynamoDB table ID is missing or invalid.',
+    'Supply the immutable TableId of the target coordination table.', 'PLATFORM_TARGET_COORDINATION_TABLE_ID')
+  if (raw.mode === 'install') {
+    add(stackIds === undefined, 'stackIds', 'New installation cannot supply existing stack IDs.', 'Omit stackIds or use update for existing stacks.', 'PLATFORM_TARGET_STACK_IDS')
+  } else if (raw.mode === 'update') {
+    shape(stackIds, sides, 'stackIds', 'PLATFORM_TARGET_STACK_IDS')
+    for (const side of sides) {
+      add(typeof names[side] === 'string' && stackName.test(names[side]) && targetStackId(scope, names[side], stackIds?.[side]),
+        `stackIds.${side}`, 'The stack ARN must match the target account, region, and name.', 'Use the exact current CloudFormation StackId.', 'PLATFORM_TARGET_STACK_IDS')
+    }
+  }
+  validateEdge(diagnostics, scope, edge, prepare)
+  validateNetwork(diagnostics, network, region)
   const instanceId = rds?.identifier ?? `${prefix}-control-pg16`
-  check(fields(rds, ['identifier', 'kmsKeyArn', 'ca']) && resourceName.test(instanceId) && instanceId.length <= 63 &&
-    scopedArn(scope, 'kms', rds.kmsKeyArn, `key/${uuid}`) && fields(rds.ca, ['sha256', 'pin']) && digest.test(rds.ca.sha256 ?? ''), 'RDS_SCOPE')
-  targetSecretPin(scope, rds.ca.pin)
-  const deletion = raw.deletion
+  validateRds(diagnostics, scope, rds, instanceId, prepare)
+  const firstOpen = validateFirstOpen(diagnostics, scope, raw.firstOpen, prefix)
   if (deletion) {
-    check(iam(deletion.principalArn) && deletion.principalArn !== principalArn &&
-      (!deletion.platformStackId || deletion.platformStackId === stackIds?.platform) && stackIds, 'DELETION_SCOPE')
+    add(iamInAccount(account, deletion.principalArn) && deletion.principalArn !== principalArn, 'deletion.principalArn',
+      'The deletion identity must be distinct and in the target account.', 'Set the exact ARN of the independent deletion role.', 'PLATFORM_TARGET_DELETION_SCOPE')
+    add(stackIds && (!deletion.platformStackId || deletion.platformStackId === stackIds.platform), 'deletion.platformStackId',
+      'Deletion requires the current platform stack binding.', 'Use update mode with both current stack IDs.', 'PLATFORM_TARGET_DELETION_SCOPE')
+  }
+  let publication
+  if (raw.publication !== undefined) {
+    try {
+      publication = branchEcrTarget({ account, region, repository, publication: raw.publication })
+    } catch (error) {
+      const field = { ECR_RELEASE_ENVIRONMENT: 'publication.environment', ECR_RELEASE_ROLE_ARN: 'publication.roleArn',
+        ECR_RELEASE_ACCOUNT: 'account', ECR_RELEASE_REGION: 'region', ECR_RELEASE_ECR_REPOSITORY: 'repository' }[error.message] ?? 'publication'
+      add(false, field, 'The ECR publication binding is invalid.', 'Set the approved GitHub environment and a publisher role in account.', error.message)
+    }
   }
   const owner = hash([scope.partition, account, region, environment, names.platform, names.cell])
-  const publication = raw.publication === undefined ? undefined : branchEcrTarget({ account, region, repository, publication: raw.publication })
-  return { scope, names, repository, network, edge, roles, stackIds, owner, mode: raw.mode,
+  const target = { scope, names, repository, network, edge, roles, stackIds, owner, mode: raw.mode, firstOpen,
     rds: { ...rds, identifier: instanceId }, coordinationTableId: raw.coordinationTableId, deletion, publication }
+  if (prepare) validateReleaseInputs(diagnostics, raw, target)
+  finish(prepare)
+  return target
+}
+
+export function readPermanentTarget(raw) {
+  return normalizePermanentTarget(raw, false)
+}
+
+export function validateFoundationPrepareTarget(raw) {
+  return normalizePermanentTarget(raw, true)
+}
+
+function validateReleaseInputs(diagnostics, raw, target) {
+  const { add, shape } = diagnostics
+  const { release, control } = raw
+  if (release) {
+    const code = 'PLATFORM_TARGET_ECR_IMAGE'
+    shape(release, ['image', 'sourceCommit'], 'release', code)
+    add(targetImage(target, release.image), 'release.image', 'The image must use a digest in the target ECR repository.',
+      'Set the complete ECR image reference with its verified SHA-256 digest.', code)
+    add(matches(/^[a-f0-9]{40}$/, release.sourceCommit), 'release.sourceCommit', 'The image source commit is missing or invalid.',
+      'Set the full Git commit SHA verified for the release.', code)
+  }
+  if (control) {
+    const code = 'PLATFORM_TARGET_CONTROL_DATABASE'
+    shape(control, ['host', 'database', 'logins'], 'control', code)
+    add(control.database === 'techlong_control', 'control.database', 'The control database name must be techlong_control.',
+      'Bind the initialized control database.', code)
+    add(control.host === undefined || isFirstOpenSharedRdsEndpoint(control.host, target.rds.identifier, target.scope.region), 'control.host',
+      'The endpoint belongs to a different instance or region.', 'Omit to use the verified endpoint, or set the exact private RDS endpoint.', code)
+    const logins = [['web', 'techlong_platform_web_acceptance_v1'], ['stripe', 'techlong_sandbox_first_purchase_webhook']]
+    if (target.firstOpen) logins.push(['writer', 'techlong_saas_first_open_writer'], ['reader', 'techlong_saas_first_open_reader'])
+    shape(control.logins, logins.map(([key]) => key), 'control.logins', code)
+    for (const [key, role] of logins) {
+      add(control.logins?.[key]?.role === role, `control.logins.${key}.role`, 'The control login role is missing or incorrect.',
+        `Use the required database role ${role}.`, code)
+    }
+    const arns = [target.rds.ca?.pin?.arn, target.firstOpen?.controlPublicKey?.arn]
+    for (const [key] of logins) {
+      const login = control.logins?.[key]
+      if (!login) continue
+      try {
+        targetSecretPin(target.scope, login, ['role'])
+        arns.push(login.arn)
+      } catch (error) {
+        add(false, `control.logins.${key}`, 'The login Secret pin is invalid or outside the target account and region.',
+          'Set the exact Secret ARN, JSON key, and version for this role.', error.message)
+      }
+    }
+    const configuredArns = arns.filter(Boolean)
+    add(new Set(configuredArns).size === configuredArns.length, 'control.logins', 'The CA, public-key and database login Secrets must be distinct.',
+      'Use a separate, fixed Secret for each purpose.', 'PLATFORM_TARGET_SECRET_ROLE_COLLISION')
+    add(platformStripePins(target).every(pin => pin?.arn && !configuredArns.includes(pin.arn)), 'firstOpen.stripe',
+      'Stripe credential Secrets must be distinct from database, CA and control-key Secrets.',
+      'Use separate fixed Secrets for Stripe and database credentials.', 'PLATFORM_TARGET_SECRET_ROLE_COLLISION')
+  }
+  return { release, control }
 }
 
 export function targetReleaseInputs(raw, target = readPermanentTarget(raw)) {
-  const { release, control } = raw
-  if (release) check(fields(release, ['image', 'sourceCommit']) && targetImage(target, release.image) &&
-    /^[a-f0-9]{40}$/.test(release.sourceCommit ?? ''), 'ECR_IMAGE')
-  if (control) {
-    check(fields(control, ['host', 'database', 'logins']) && control.database === 'techlong_control' &&
-      isFirstOpenSharedRdsEndpoint(control.host, target.rds.identifier, target.scope.region) &&
-      fields(control.logins, ['web', 'stripe']) && control.logins.web?.role === 'techlong_platform_web_acceptance_v1' &&
-      control.logins.stripe?.role === 'techlong_sandbox_first_purchase_webhook', 'CONTROL_DATABASE')
-    for (const login of Object.values(control.logins)) targetSecretPin(target.scope, login, ['role'])
-    check(new Set([target.rds.ca.pin.arn, control.logins.web.arn, control.logins.stripe.arn]).size === 3, 'SECRET_ROLE_COLLISION')
-  }
-  return { release, control }
+  const diagnostics = targetDiagnostics()
+  const inputs = validateReleaseInputs(diagnostics, raw, target)
+  diagnostics.finish(false)
+  return inputs
 }
 
 export function configuredPlatformScope(config, operation) {
@@ -151,7 +483,7 @@ export function configuredPlatformDeletion(raw) {
   const assets = [...(deletion.assets ?? [])]
   // Login pins are provided out of stack. List their disposition explicitly even
   // when the operator did not claim exclusive ownership for permanent removal.
-  for (const pin of Object.values(raw.control?.logins ?? {})) {
+  for (const pin of [...Object.values(raw.control?.logins ?? {}), ...platformStripePins(target)]) {
     const claim = assets.find(item => item.kind === 'secret' && item.physicalId === pin.arn)
     if (!claim) assets.push({ kind: 'secret', region: scope.region, physicalId: pin.arn, ownership: 'shared-association',
       action: 'retain', consumers: [], evidenceSha256: hash(pin), identitySha256: hash({ kind: 'secret', physicalId: pin.arn, data: { arn: pin.arn } }) })

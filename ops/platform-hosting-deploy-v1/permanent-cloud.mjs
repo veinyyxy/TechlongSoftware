@@ -9,8 +9,11 @@ import {
   FIRST_OPEN_SHARED_TENANT_MEDIA_VIEWER,
 } from "../../lib/deployments/execution/first-open-shared-media.mjs";
 import { PUBLIC_ORIGIN } from "../platform-hosting-v1/ingress.mjs";
-import { OWNER_TAG, targetImage, targetOwnsStack } from "./permanent-target.mjs";
+import { OWNER_TAG, platformStripePins, targetImage, targetOwnsStack } from "./permanent-target.mjs";
 import { checkTargetPrerequisites, checkTargetWebRole, targetNetwork } from "./permanent-target-cloud.mjs";
+import { verifyPermanentFirstOpenInputs, verifyPermanentOpeningIam, verifyPermanentOpeningInstallation } from "./permanent-first-open-environment.mjs";
+import { renderPermanentFirstOpenIamCandidate } from "../aws-sandbox/first-open-web-iam-candidate.mjs";
+import { readFirstOpenInstallation } from "../platform-hosting-v1/first-open-installation.ts";
 
 const originalDomain = new URL(PUBLIC_ORIGIN).hostname;
 const permanentPurpose = "platform-permanent-hosting";
@@ -18,6 +21,9 @@ const legacyParameters = ["ControllerLease", "HostingExpiresAt"];
 const platformWebIds = ["TaskDefinition", "Service", "FirstOpenSharedWebDns", "FirstOpenWebTaskRole"];
 const stable = new Set(["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"]);
 const sides = ["platform", "cell"];
+const oldManagementListener = "FirstOpenSharedControlListener";
+const oldManagementExport = "FirstOpenSharedControlListenerArn";
+const privateManagementTopology = "shared-private-management-v1";
 const error = code => new Error("PLATFORM_PERMANENT_" + code);
 
 function requireFact(condition, code) {
@@ -95,11 +101,12 @@ function parameterChange(current, parameters) {
     current?.parameterHashes[p.ParameterKey] !== hash(p.ParameterValue)).map(p => p.ParameterKey);
 }
 
-function resourceChanges(current, target, changedParameters) {
+function resourceChanges(current, target, changedParameters, removal = {}) {
   const before = current?.template.Resources ?? {};
   const after = target.Resources;
-  requireFact(Object.keys(before).every(id => Object.hasOwn(after, id)), "RESOURCE_REMOVAL_OUTSIDE_DEPLOYMENT");
-  const changes = {};
+  requireFact(Object.keys(before).every(id => Object.hasOwn(after, id) || Object.hasOwn(removal, id)),
+    "RESOURCE_REMOVAL_OUTSIDE_DEPLOYMENT");
+  const changes = Object.fromEntries(Object.keys(removal).map(id => [id, "Remove"]));
   for (const [id, resource] of Object.entries(after)) {
     const preceding = before[id];
     requireFact(!preceding || preceding.Type === resource.Type, "RESOURCE_TYPE_CHANGED");
@@ -138,7 +145,9 @@ function readTarget(stage, after) {
       (stage.before && stage.before.stackId !== after.stackId) ||
       stage.roleArn !== after.roleArn || hash(tagMap(stage.tags)) !== after.tagHash) return false;
   for (const [id, row] of Object.entries(stage.before?.bindings ?? {})) {
-    if (!canReplace(stage, id) && row.physicalId !== after.bindings[id]?.physicalId) return false;
+    if (stage.changes[id] === "Remove") {
+      if (after.bindings[id]) return false;
+    } else if (!canReplace(stage, id) && row.physicalId !== after.bindings[id]?.physicalId) return false;
   }
   for (const p of stage.parameters) {
     const expected = p.UsePreviousValue ? stage.before.parameterHashes[p.ParameterKey] : hash(p.ParameterValue);
@@ -161,15 +170,19 @@ function reviewChangeSet(response, stage, changeSetId, stackId, executionStatus 
     const change = row.ResourceChange;
     const id = change?.LogicalResourceId;
     requireFact(row.Type === "Resource" && id && !reviewed.has(id) &&
-      stage.changes[id] === change.Action && change.ResourceType === stage.target.Resources[id]?.Type,
+      stage.changes[id] === change.Action && change.ResourceType === (stage.target.Resources[id]?.Type ?? stage.removal?.[id]?.type),
     "CHANGE_SET_UNPLANNED_RESOURCE");
     if (change.Action === "Modify") {
       requireFact(change.PhysicalResourceId === stage.before?.bindings[id]?.physicalId &&
         (change.Replacement === "False" || canReplace(stage, id)), "CHANGE_SET_REPLACEMENT");
     }
+    if (change.Action === "Remove") {
+      requireFact(change.PhysicalResourceId === stage.removal[id].arn &&
+        (!change.PolicyAction || change.PolicyAction === "Delete"), "CHANGE_SET_MANAGEMENT_LISTENER_REMOVAL");
+    }
     reviewed.add(id);
   }
-  requireFact(Object.entries(stage.changes).every(([id, action]) => action !== "Add" || reviewed.has(id)), "CHANGE_SET_MISSING_ADDITIONS");
+  requireFact(Object.entries(stage.changes).every(([id, action]) => action === "Modify" || reviewed.has(id)), "CHANGE_SET_MISSING_REQUIRED_CHANGES");
   if (stage.kind === "web") {
     requireFact(reviewed.size === Object.keys(stage.changes).length, "CHANGE_SET_MISSING_WEB_CHANGES");
   }
@@ -206,7 +219,8 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     let token;
     do {
       const response = await cfn(method, { ...input, ...(token ? { NextToken: token } : {}) });
-      requireFact(Array.isArray(response[itemKey] ?? []) && !seen.has(response.NextToken), "STACK_PAGINATION");
+      requireFact(Array.isArray(method === "list-imports" ? response[itemKey] : response[itemKey] ?? []) &&
+        !seen.has(response.NextToken), "STACK_PAGINATION");
       rows.push(...(response[itemKey] ?? []));
       token = response.NextToken;
       if (token) seen.add(token);
@@ -294,7 +308,7 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     return ref;
   }
 
-  function makeStackStage(side, current, target, kind) {
+  function makeStackStage(side, current, target, kind, removal = {}) {
     const tags = current?.stackTags ?? [{ Key: "Environment", Value: owner ? scope.environment : "aws-sandbox" }];
     const replacedTagKeys = side === "platform" ? ["HostingExpiresAt", "Purpose"] : ["ExpiresAt", "CleanupMode", "DeliveryTrack"];
     const targetTags = tags.filter(tag => !replacedTagKeys.includes(tag.Key));
@@ -305,7 +319,7 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     }
     const parameters = reviewParameters(target, current, inputs.parameters?.[side]);
     const changed = parameterChange(current, parameters);
-    const changes = resourceChanges(current, target, changed);
+    const changes = resourceChanges(current, target, changed, removal);
     const targetSha256 = hash(target);
     requireFact(Buffer.byteLength(JSON.stringify(canonical(target))) <= 51_200, "TEMPLATE_INLINE_LIMIT");
     const action = !current ? "create" : current.templateSha256 === targetSha256 && changed.length === 0 &&
@@ -315,6 +329,7 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     const capabilities = Object.values(target.Resources).some(resource => resource.Type.startsWith("AWS::IAM:")) ? ["CAPABILITY_NAMED_IAM"] : [];
     requireFact(kind !== "web" || Object.keys(changes).every(id => platformWebIds.includes(id)), "WEB_CHANGES_SHARED_RESOURCES");
     return { side, kind, name: names[side], action, target, targetSha256, changes, before: snapshot(current),
+      ...(Object.keys(removal).length && { removal }),
       parameters, tags: targetTags, roleArn, capabilities };
   }
   const owner = target?.owner;
@@ -386,10 +401,15 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
       mediaViewer?.length === 1 && mediaViewer[0].EventType === "viewer-request" &&
       mediaViewer[0].FunctionARN === `arn:${scope.partition}:cloudfront::${scope.account}:function/${target?.names.mediaViewer ?? FIRST_OPEN_SHARED_TENANT_MEDIA_VIEWER}`,
     "SHARED_MEDIA_PHYSICAL_FACTS");
+    const controlReady = target ? o.FirstOpenSharedControlPort === "9443" && !o[oldManagementExport] &&
+      !bind(oldManagementListener) && !cell?.outputs.ControlListenerArn && cell?.outputs.ControlPort === "9443" &&
+      cell.outputs.PlatformWebSecurityGroupId === bind("FirstOpenPlatformWebSecurityGroup") &&
+      o.FirstOpenPlatformWebSecurityGroupId === bind("FirstOpenPlatformWebSecurityGroup") :
+      cell?.outputs.ControlListenerArn === o[oldManagementExport];
     const ready = cell?.outputs.VpcId === lb.VpcId &&
       cell.outputs.TaskSecurityGroupId === o.FirstOpenSharedTenantSecurityGroupId &&
       cell.outputs.HttpsListenerArn === o.FirstOpenSharedHttpsListenerArn &&
-      cell.outputs.ControlListenerArn === o.FirstOpenSharedControlListenerArn &&
+      controlReady &&
       cell.outputs.FirstOpenPostgresResourceId === db.DbiResourceId && cell.outputs.FirstOpenPostgresHost === db.Endpoint.Address &&
       hash((cell.outputs.SubnetIds ?? "").split(",").sort()) === hash(publicSubnets.map(row => row.id).sort());
     const cluster = cell?.bindings.CellCluster?.physicalId;
@@ -403,14 +423,21 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
           albArn.startsWith(`arn:aws:elasticloadbalancing:${scope.region}:${scope.account}:loadbalancer/app/${target.names.alb}/`) &&
           platform.outputs.TenantDomainSuffix === target.edge.tenantDomain && cell.outputs.TenantDomainSuffix === target.edge.tenantDomain,
         "TARGET_ENVIRONMENT_BINDINGS");
+        const { Listeners, NextMarker } = await call("elbv2", "describe-listeners", { LoadBalancerArn: albArn });
+        const listener = only(Listeners, "PUBLIC_LISTENER_SCOPE");
+        requireFact(!NextMarker && listener.ListenerArn === o.FirstOpenSharedHttpsListenerArn &&
+          listener.LoadBalancerArn === albArn && listener.Protocol === "HTTPS" && listener.Port === 443 &&
+          (!listener.MutualAuthentication || listener.MutualAuthentication.Mode === "off"), "PUBLIC_LISTENER_SCOPE");
       }
     }
     return { ...state, ready: Boolean(ready), publicSubnets, media: { bucket, distribution, publicBaseUrl: mediaUrl },
       rds: { identifier: rdsId, resourceId: db.DbiResourceId, host: db.Endpoint.Address, port: db.Endpoint.Port,
         engineVersion: db.EngineVersion, publiclyAccessible: db.PubliclyAccessible },
       alb: { arn: albArn, dnsName: lb.DNSName, canonicalHostedZoneId: lb.CanonicalHostedZoneId },
-      ingress: ready ? { topology: "shared-public-v1", albArn, dnsName: lb.DNSName, canonicalHostedZoneId: lb.CanonicalHostedZoneId,
-        httpsListenerArn: o.FirstOpenSharedHttpsListenerArn, controlListenerArn: o.FirstOpenSharedControlListenerArn,
+      ingress: ready ? { topology: target ? privateManagementTopology : "shared-public-v1", albArn, dnsName: lb.DNSName,
+        canonicalHostedZoneId: lb.CanonicalHostedZoneId, httpsListenerArn: o.FirstOpenSharedHttpsListenerArn,
+        ...(target ? { controlPort: 9443, webSecurityGroupId: o.FirstOpenPlatformWebSecurityGroupId } :
+          { controlListenerArn: o[oldManagementExport] }),
         vpcId: lb.VpcId, clusterArn, albSecurityGroupId: o.FirstOpenSharedAlbSecurityGroupId,
         tenantSecurityGroupId: o.FirstOpenSharedTenantSecurityGroupId, webTargetGroupArn: o.FirstOpenSharedWebTargetGroupArn } : null,
     };
@@ -441,6 +468,33 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     return { environment, release };
   }
 
+  function managementRetirement(platform) {
+    const resource = platform?.template.Resources[oldManagementListener];
+    const output = platform?.template.Outputs[oldManagementExport];
+    if (!target || (!resource && !output)) return null;
+    const albArn = platform.bindings.FirstOpenSharedAlb?.physicalId;
+    const arn = platform.bindings[oldManagementListener]?.physicalId;
+    const expectedPrefix = albArn?.replace(":loadbalancer/", ":listener/") + "/";
+    const exportName = target.names.exports + oldManagementExport;
+    requireFact(resource?.Type === "AWS::ElasticLoadBalancingV2::Listener" && resource.Properties?.Protocol === "HTTPS" &&
+      resource.Properties?.Port === 8443 && (!resource.DeletionPolicy || resource.DeletionPolicy === "Delete") &&
+      arn?.startsWith(expectedPrefix) && arn.length > expectedPrefix.length && platform.outputs[oldManagementExport] === arn &&
+      output?.Value?.Ref === oldManagementListener && output.Export?.Name === exportName, "HISTORICAL_MANAGEMENT_BINDING");
+    return { arn, type: resource.Type, exportName, port: 8443 };
+  }
+
+  async function retirementBlockers(retirement, allowCell) {
+    if (!retirement) return [];
+    const importers = await rotateRead("list-imports", { ExportName: retirement.exportName }, "Imports");
+    const { Rules, NextMarker } = await call("elbv2", "describe-rules", { ListenerArn: retirement.arn });
+    requireFact(!NextMarker && Array.isArray(Rules) && Rules.filter(rule => rule.IsDefault).length === 1 &&
+      Rules.every(rule => typeof rule.RuleArn === "string" && typeof rule.IsDefault === "boolean"), "MANAGEMENT_LISTENER_READBACK");
+    const outstanding = importers.filter(name => !allowCell || name !== names.cell);
+    const rules = Rules.filter(rule => !rule.IsDefault).map(rule => rule.RuleArn);
+    return [...(outstanding.length ? [{ id: oldManagementListener, code: "MANAGEMENT_EXPORT_STILL_IMPORTED", importers: outstanding }] : []),
+      ...(rules.length ? [{ id: oldManagementListener, code: "MANAGEMENT_LISTENER_HAS_TENANT_RULES", rules }] : [])];
+  }
+
   async function preflight(approved) {
     if (!target) return;
     const [platformRow, cellRow] = await Promise.all(sides.map(side => describe(names[side])));
@@ -460,6 +514,12 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     }
     const [platform] = await Promise.all([readExact("platform", platformRow), readExact("cell", cellRow)]);
     prerequisites = await checkTargetPrerequisites(request, target, platform);
+    const retiring = managementRetirement(platform);
+    const activeWeb = platform?.template.Resources.TaskDefinition?.Properties.ContainerDefinitions?.find(row => row.Name === "web");
+    if (retiring && activeWeb?.Environment?.some(row => row.Name === "TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED" && row.Value === "true")) {
+      prerequisites.blockers.push({ id: oldManagementListener, code: "MANAGEMENT_LEGACY_OPENING_ENABLED" });
+    }
+    prerequisites.blockers.push(...await retirementBlockers(retiring, true));
     const { network, ...external } = prerequisites.verified;
     const evidence = { ...external, network: network?.ownership };
     return { evidence, blockers: prerequisites.blockers };
@@ -477,10 +537,12 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     requireFact(!preserve.Service || release, "LIVE_WEB_NOT_ON_SHARED_ROUTE");
     const activeResources = Object.fromEntries(platformWebIds.map(id => [id, preserve[id]]));
     const baseTarget = desiredTemplate(baseTemplate, "platform", release?.domain ?? domain, activeResources);
+    const retiring = managementRetirement(platform);
     const stacks = [
-      makeStackStage("platform", platform, baseTarget, "environment"),
+      makeStackStage("platform", platform, baseTarget, "environment", retiring ? { [oldManagementListener]: retiring } : {}),
       makeStackStage("cell", cell, desiredTemplate(cellTemplate, "cell", domain), "environment"),
     ];
+    if (retiring) stacks.reverse();
     const outstanding = stacks.find(stage => stage.action !== "noop");
     return { action: outstanding?.action ?? "noop", kind: "environment", stacks };
   }
@@ -498,7 +560,20 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     const control = inputs.control ?? inputs.native?.control;
     requireFact(control?.database === "techlong_control" && (!control.host || control.host === environment.rds.host),
       "CONTROL_TARGET");
-    const template = target ? renderPermanentSharedWeb(target, environment, portableFoundation(), release, control) :
+    requireFact(target?.firstOpen?.enabled !== true || receipt?.purchaseReady && receipt?.firstOpenEnvironment && receipt.lifecycleReady,
+      "OPENING_INSTALLATION_RECEIPT");
+    const openingVariables = target?.firstOpen?.enabled === true ?
+      await verifyPermanentOpeningInstallation(request, target, environment, receipt.firstOpenEnvironment, control) : undefined;
+    let openingIam;
+    if (openingVariables) {
+      const installation = readFirstOpenInstallation(openingVariables, receipt.firstOpenEnvironment);
+      const iam = renderPermanentFirstOpenIamCandidate({ environment: receipt.firstOpenEnvironment, installation,
+        webExecutionSecrets: [target.rds.ca.pin, ...Object.values(control.logins), ...platformStripePins(target)],
+        roles: target.roles });
+      openingIam = await verifyPermanentOpeningIam(request, iam);
+    }
+    const template = target ? renderPermanentSharedWeb(target, environment, portableFoundation(), release, control, receipt?.firstOpenEnvironment,
+      { purchaseReady: receipt?.purchaseReady, openingVariables }) :
       legacyWebTemplate(current, environment, release, control, receipt);
     const existingOpeningRole = current.platform.template.Resources.FirstOpenWebTaskRole;
     if (existingOpeningRole && !template.Resources.FirstOpenWebTaskRole) {
@@ -514,12 +589,13 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     const image = only(ecr.imageDetails, "ECR_IMAGE");
     requireFact(image.registryId === scope.account && image.repositoryName === repositoryName && image.imageDigest === imageDigest, "ECR_DIGEST");
     const secrets = template.Resources.TaskDefinition.Properties.ContainerDefinitions[0].Secrets;
+    const configuredPins = target && [target.rds.ca.pin, ...Object.values(control.logins), ...platformStripePins(target)];
     const versions = await Promise.all(secrets.map(async secret => {
       const pieces = secret.ValueFrom.split(":");
       const arn = pieces.slice(0, 7).join(":");
       const version = pieces[9];
       const result = await call("secretsmanager", "describe-secret", { SecretId: arn });
-      const pin = target && [target.rds.ca.pin, control.logins.web].find(item => item.arn === arn);
+      const pin = configuredPins && configuredPins.find(item => item.arn === arn && item.versionId === version && item.jsonKey === pieces[7]);
       requireFact(result.ARN === arn && !result.DeletedDate && typeof version === "string" &&
         Object.hasOwn(result.VersionIdsToStages ?? {}, version) && (!target || pin &&
           (pin.kmsKeyArn ? result.KmsKeyId === pin.kmsKeyArn : !result.KmsKeyId || result.KmsKeyId === "alias/aws/secretsmanager")), "SECRET_VERSION");
@@ -534,9 +610,11 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
         exact.length === 1 && exact[0].Type === "A" && !exact[0].SetIdentifier &&
           dnsName(exact[0].AliasTarget?.DNSName) === dnsName(environment.alb.dnsName) &&
           exact[0].AliasTarget.HostedZoneId === environment.alb.canonicalHostedZoneId : exact.length === 0), "WEB_DNS_OWNERSHIP");
-      executionRole = await checkTargetWebRole(request, target, [target.rds.ca.pin, control.logins.web], release.image);
+      executionRole = await checkTargetWebRole(request, target, configuredPins.filter(pin => versions.some(row => row.arn === pin.arn)), release.image);
     }
-    return { ...stage, domain, image: release.image, imageDigest, versions, ...(executionRole && { executionRole }) };
+    const firstOpenInputs = target?.firstOpen && await verifyPermanentFirstOpenInputs(request, target);
+    return { ...stage, domain, image: release.image, imageDigest, versions, ...(executionRole && { executionRole }),
+      ...(firstOpenInputs && { firstOpenInputs }), ...(openingIam && { openingIam }) };
   }
 
   function legacyWebTemplate(current, environment, release, control, receipt) {
@@ -573,6 +651,11 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     const current = await readExact(stage.side);
     if (readTarget(stage, current)) return;
     requireFact(stage.action !== "noop" && hash(snapshot(current)) === hash(stage.before), "UNAPPROVED_STACK_DRIFT");
+    if (stage.removal) {
+      const retirement = managementRetirement(current);
+      requireFact(hash(retirement) === hash(stage.removal[oldManagementListener]) &&
+        (await retirementBlockers(retirement, false)).length === 0, "MANAGEMENT_LISTENER_STILL_IN_USE");
+    }
     const key = stage.kind + "/" + stage.side;
     const other = current ? await rotateRead("list-change-sets", { StackName: current.stackId }, "Summaries") : [];
     requireFact(!other.some(row => row.ChangeSetName !== name &&
@@ -611,6 +694,8 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
       const pending = await describe(stage.name, stackId);
       requireFact(pending?.StackStatus === "REVIEW_IN_PROGRESS", "CREATE_STACK_CHANGED_BEFORE_EXECUTE");
     }
+    if (stage.removal) requireFact((await retirementBlockers(stage.removal[oldManagementListener], false)).length === 0,
+      "MANAGEMENT_LISTENER_STILL_IN_USE");
     const execute = { ...changeRef, ClientRequestToken: name + "-execute", DisableRollback: false };
     await writeOnce(key + "/execute", execute, () => cfn("execute-change-set", execute));
     await poll(async () => {
@@ -640,8 +725,11 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
   async function confirmApprovedFoundation(approved) {
     const proposed = await prepareEnvironment();
     requireFact(approved.stacks.length === sides.length, "APPROVED_FOUNDATION_SCOPE");
-    for (const [index, stage] of approved.stacks.entries()) {
-      const current = proposed.stacks[index];
+    requireFact(new Set(approved.stacks.map(stage => stage.side)).size === sides.length &&
+      (!approved.stacks.some(stage => stage.removal) || approved.stacks[0].side === "cell"), "APPROVED_FOUNDATION_STAGE_ORDER");
+    for (const stage of approved.stacks) {
+      const current = proposed.stacks.find(row => row.side === stage.side);
+      requireFact(current, "APPROVED_FOUNDATION_SCOPE");
       requireFact(hash(current) === hash(stage) || (current.side === stage.side && current.action === "noop" &&
         readTarget(stage, { ...current.before })), "UNAPPROVED_STACK_DRIFT");
     }
@@ -686,7 +774,8 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
       const sameByName = (a, b) => hash((a ?? []).slice().sort((x, y) => x.name.localeCompare(y.name))) ===
         hash((b ?? []).slice().sort((x, y) => x.name.localeCompare(y.name)));
       const roleName = actual.platform.bindings.FirstOpenWebTaskRole?.physicalId;
-      const taskRole = target.definition.TaskRoleArn ? `arn:${scope.partition}:iam::${scope.account}:role/${roleName}` : undefined;
+      const taskRole = typeof target.definition.TaskRoleArn === "string" ? target.definition.TaskRoleArn :
+        target.definition.TaskRoleArn ? `arn:${scope.partition}:iam::${scope.account}:role/${roleName}` : undefined;
       requireFact(td.taskDefinitionArn === target.taskDefinitionArn && td.status === "ACTIVE" && td.networkMode === "awsvpc" &&
         td.family === target.definition.Family && td.executionRoleArn === target.definition.ExecutionRoleArn &&
         td.taskRoleArn === taskRole && td.requiresCompatibilities?.includes("FARGATE") &&

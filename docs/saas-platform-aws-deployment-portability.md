@@ -1,6 +1,6 @@
 # SaaS 平台 AWS 部署工具通用化修改清单
 
-**交给主线程的目标**：同一版本的工具和平台 Web 镜像，换一份目标环境配置，就能为另一个 AWS 商业区域账号准备基础设施、发布 Web、核对结果，并预览整套删除。本文列的是待实施修改；当前部署状态仍以[部署与删除手册](saas-platform-aws-deploy-and-delete.md)为准。
+同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。可移植部署和完整开通的各自验收结果见部署手册与当前继续点。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit)
 
 ## 1. 操作者需要提供什么
 
@@ -8,11 +8,17 @@
 
 | 来源 | 内容 |
 |---|---|
-| 操作者指定 | 预期账号、区域、环境名、资源名前缀、执行身份、平台域名、租户域名后缀、镜像仓库，以及要复用的 VPC、DNS 区、证书、信任存储和 KMS 密钥。AWS Profile 继续从命令行选择。 |
+| 操作者指定 | 预期账号、区域、环境名、资源名前缀、执行身份、平台域名、租户域名后缀、镜像仓库，以及要复用的 VPC 和 KMS 密钥。已有 DNS 区和证书可以明确指定。AWS Profile 从命令行选择。 |
 | 工具派生或核实 | 从前缀派生默认名称，允许已有环境显式覆盖。按目标环境读取实际身份、可用区、栈物理 ID、资源归属、RDS 端点、网络关联和当前模板摘要。将结果绑定到本轮计划。 |
 | 每次发布提供 | 本版镜像摘要、固定版本 Secret 引用和目标控制库就绪回执。环境配置中只保存引用，密码由运行身份按已有机制取得。 |
 
-保留现有职责划分：`foundation:config` 离线生成配置，`deploy.mjs plan` 只读核对现网，`apply` 按本轮批准的计划执行。当前 Sandbox 应成为一份可回归测试的环境配置。
+`foundation:prepare` 预览目标域名、ACM 公共证书和区域 RDS CA。执行同一批计划并完成 DNS 核对后，回填托管区 ID、公网证书 ARN、RDS CA Secret ARN 和版本及 CA 摘要。`foundation:config` 离线生成配置，`deploy.mjs plan` 核对现网，`apply` 按获批计划执行。开通使用独立生成的 TLS 密钥和证书，复用固定版本的租户运行 Secret。现行平台更新先核清旧 8443 使用者，再按 Cell 到平台的次序退役。 [短命令和人工材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+
+开通输入在同一份 `target.json` 的 `firstOpen` 下登记。操作者提供拟用角色、租户镜像和既有外部资源的引用。平台与 Cell 的栈 ID、集群、VPC、ALB、RDS 实际端点与资源 ID 来自部署回读。运行时将部署绑定与控制库 `deployment_environments.policy.firstOpenEnvironment` 精确对照，审批、单次领取与原子激活沿用同一绑定。环境配置完整性、已验证发布目录和逐单资源交接属于独立验收条件。 [环境配置校验](../ops/platform-hosting-deploy-v1/permanent-target.mjs) · [开通绑定](../ops/platform-hosting-v1/first-open-environment.ts)
+
+`firstOpen.stripe` 固定平台收费凭据，`firstOpen.installation` 只保存环境级引用和策略。正式运行根据同环境的已付款作业和不可变审批快照取得本单范围，根据独立回读登记实际资源。新增订单不会成为部署输入。旧逐单安装同批更新的记录仍可追溯。当前候选的启用门禁及两环境验收范围见第 6.1 节。 [付款与首开材料](saas-platform-aws-deploy-and-delete.md#正式-web-付款与首开材料) · [本轮检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit)
+
+两份 IAM 边界随环境配置。部署计划回读 Web 的实际身份、信任及托管策略版本。每单领取后只为本租户固定 Secret 版本配置专属 ECS 执行角色，Management、Inspector、轮换和单租户退役均核对同一物理角色。正式租户支付授权查找同环境、同工作区的批准版本，轮换和退役的资源归属也来自本环境独立回读。 [操作与审核](saas-platform-aws-deploy-and-delete.md#单租户退役)
 
 ## 2. 主线程需要修改什么
 
@@ -31,7 +37,7 @@
 使用本地 AWS 替身和合成控制库回执，从正式配置生成、部署和删除命令入口验收。
 
 1. **当前 Sandbox 回归**：原配置仍生成预期资源、域名和镜像绑定，旧回执的历史内容保持可追溯。
-2. **第二环境首次安装**：使用不同账号、区域、可用区、栈名、域名、ECR 与 RDS 标识；没有旧 Original 或交接回执也能走完基础设施和 Web 发布的模拟流程。检查生成的模板、IAM 资源和验收目标均指向第二环境。
+2. **第二环境首次安装与开通**：使用不同账号、区域、可用区、栈名、域名、ECR 与 RDS 标识，复用相同镜像摘要。由正式命令建立基础设施及 Web，再经合成已付款订单、实例审批、真实子进程、私网 TLS 下发和独立自检走到原子激活、提交后回读及页面查询。仅基础设施与 Web 验收通过时，分别记证。
 3. **更新与重复执行**：已有环境按实际栈 ID 更新；同一发布重复执行返回已就绪。模拟发布失败后核对共享 RDS 和租户数据仍在，整套删除调用数为零。
 4. **跨环境误用**：分别混入另一环境的身份、栈 ID、域名、镜像、Secret 或数据库回执，工具在写入前指出不匹配的字段，AWS 写入计数为零。
 5. **删除边界**：两个环境共用资源时，模拟删除其一，独立回读确认另一环境及外部共享资源仍在，只移除获批对象和关联。

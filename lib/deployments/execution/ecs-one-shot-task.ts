@@ -22,7 +22,7 @@ const arnPattern =
 const lifecycleTaskDefinitionArnPattern =
   /^arn:aws:ecs:([a-z]{2}(?:-gov)?-[a-z]+-\d):(\d{12}):task-definition\/tenant-lifecycle:([1-9][0-9]*)$/;
 const secretArnPattern =
-  /^arn:aws:secretsmanager:[a-z]{2}(?:-gov)?-[a-z]+-\d:\d{12}:secret:techlong\/sandbox\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*-[A-Za-z0-9]{6}$/;
+  /^arn:aws:secretsmanager:[a-z]{2}(?:-gov)?-[a-z]+-\d:\d{12}:secret:techlong\/[a-z0-9][a-z0-9-]{0,62}\/tenant\/[a-z0-9][a-z0-9_-]{2,63}\/runtime\/g[1-9][0-9]*-[A-Za-z0-9]{6}$/;
 const idempotencyKeyPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
 const containerNamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,126}$/;
 const networkIdPattern = /^(subnet|sg)-[a-f0-9]{8,17}$/;
@@ -343,6 +343,7 @@ export function assertTenantRuntimeSecretArn(
 ): void {
   if (
     !secretArnPattern.test(value) ||
+    ((!expected?.physicalSecretName || !expected.accountId || !expected.region) && !value.includes(":secret:techlong/sandbox/tenant/")) ||
     (expected?.accountId !== undefined && !value.includes(`:${expected.accountId}:secret:`))
   ) {
     throw new TenantDatabaseLifecycleError(

@@ -1,8 +1,34 @@
-# 当前主线：先完成自动部署，再整套迁到 AWS
+# 当前主线 · 平台部署与租户开通生命周期分离
 
 后续工作先遵守[执行手册：主线顺序、开窗门槛与禁止偏离](aws-auto-deployment-execution-runbook.md)。下方历史阶段文字保留追溯，不构成当前执行指令或批准。
 
-## 当前状态：Sandbox SaaS Web、Cell 和控制库已退役
+## 当前工作：部署工具与租户开通架构独立改造
+
+**当前继续点｜平台部署与租户开通生命周期分离，离线验收通过。** 两套环境中 A 开通失败或退役后，B、C 的业务与管理入口均继续可用，六类资源对调均无越权写入。以生命周期分离变更文档为唯一实施依据。离线任务已收尾，真实 AWS、数据库连接和部署均为零。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit)
+
+本次审核只依据生命周期分离变更文档。此前 Sandbox 基础资源准备已单独登记，沿用最后核实状态。 [部署准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
+
+以下为历史回执。Sandbox SaaS Web、Cell 和控制库已退役的记录保留，历史继续点及审批均已归档。
+
+**2026-12-15（温尼伯）｜11 个旧 Sandbox Secret 已安排删除。** AWS 逐项回读确认，7 天恢复窗口预计于温尼伯 12 月 22 日结束。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-legacy-secret-retirement-20261215)
+
+**2026-12-15（温尼伯）｜旧 Cell Lambda CA-28 至 CA-30 已删除。** AWS 逐项回读确认三个函数均已查无。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-legacy-cell-lambda-retirement-20261215)
+
+**2026-12-15（温尼伯）｜11 个旧 CloudFormation 栈均已删除。** 最后一座空试验栈 CA-04 回读为 `DELETE_COMPLETE`，仅供该栈使用的临时角色也已撤除。两座 ECR 及原镜像摘要已回读。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-legacy-cloudformation-retirement-20261215)
+
+**2026-12-15（温尼伯）｜Sandbox 旧证据桶 CA-37 已退役。** 旧栈已解除该桶及其桶策略的绑定，98 个对象版本已清空，物理桶已独立回读查无。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-ca37-retirement-20261215)
+
+**2026-12-15（温尼伯）｜租户私网 TLS 直连的本地安装候选已验证。** 公网共享 ALB 仅保留 HTTPS 443，开通以 TLS 9443 访问本单租户任务。当时的继续点为取得明确授权后预览指定环境的两仓固定版本、角色与旧管理路径依赖。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-private-tenant-control-20261215)
+
+**2026-12-13（温尼伯）｜SaaS `foundation:prepare` 已实现并通过离线验收。** 默认预览，获批后按同一计划准备域名、TLS 和区域 RDS CA，回填原材料并交接删除预览。当前唯一继续点是收到明确的真实 AWS 操作授权后，为指定环境生成首次只读预览。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-foundation-prepare-20261213)
+
+**2026-12-10（温尼伯）｜美东默认 VPC 及附属网络资源已删除并独立回读。** 本批无待删除项。下一步等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-virginia-default-vpc-retirement-20261210)
+
+**2026-12-10（温尼伯）｜东京默认 VPC 及附属网络资源已删除并独立回读。** 本批无待删除项。下一步等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-tokyo-default-vpc-retirement-20261210)
+
+**2026-12-10（温尼伯）｜孟买默认 VPC 及附属网络资源已删除并独立回读。** 本批无待删除项。下一步等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-mumbai-default-vpc-retirement-20261210)
+
+**2026-12-10（温尼伯）｜加拿大中部默认 VPC 与五项依赖已删除并独立回读。** 旧 API 容器及公网域名映射仍在。本批退役已核销，下一步等待用户指定其他资源的处置范围。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#aws-default-vpc-retirement-20261209)
 
 **2026-12-08（温尼伯）｜可移植性六项审核修复已完成，离线验收通过。** 两条反例在写入前拦截，控制库、会话续发和双环境 ECR 门禁已回归。唯一继续点为收到目标环境及实际操作授权后生成该环境的计划。T4.3 正式切换保持暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-portability-review-fixes-20261208)
 

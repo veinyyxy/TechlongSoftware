@@ -22,6 +22,8 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
   const { createPlatformDeleteResources } = await import('./platform-delete-resources.mjs')
   const { createPlatformDeleteDrain } = await import('./platform-delete-drain.mjs')
   const { createPlatformDeleteAssets, supportsDeleteAsset } = await import('./platform-delete-assets.mjs')
+  const { createPreparedFoundationDeletion } = await import('./platform-delete-prepared-foundation.mjs')
+  const { inspectPermanentTenantStacks } = await import('./platform-delete-tenant-stacks.mjs')
   const options = { config, scope, request, readDatabase: transport?.readDatabase, sleep: transport?.sleep, pause: transport?.sleep }
   const resources = createPlatformDeleteResources(options)
   const assets = createPlatformDeleteAssets(options)
@@ -30,8 +32,11 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
     item.action === (item.kind === 'stack-change' ? 'remove-from-stack' : 'delete')
   const { inventory } = createDeleteInventory(options)
   const target = config.target && readPermanentTarget(config.target)
+  requireState(!config.foundationPreparation || target, 'FOUNDATION_PREPARED_RECEIPT_SCOPE_MISMATCH')
+  const prepared = createPreparedFoundationDeletion({ receipt: config.foundationPreparation, target, request })
   const protectedResource = target && configuredPlatformDeletion(config.target).isProtected
   const shared = target && (await import('./permanent-target-cloud.mjs')).checkSharedDeletionResources
+  const inspectTenantStacks = target?.firstOpen && (() => inspectPermanentTenantStacks(request, target))
   async function checkTargetOwnership() {
     let platformStack
     for (const claim of config.deletion.stacks) {
@@ -52,19 +57,33 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
         requireState(platformStack.state === 'present' && hash(platformStack.info) === hash(row), 'DELETION_STACK_BINDING_CHANGED')
       }
     }
-    return shared(request, target, platformStack)
+    return shared(request, target, platformStack, prepared?.exclusiveChecks)
   }
   return {
     identity: () => readAwsIdentity(request),
     async inventory(query) {
       const ownership = target ? await checkTargetOwnership() : null
-      const result = await inventory(query)
+      const result = await inventory(prepared && query?.previousObjects ?
+        { ...query, previousObjects: query.previousObjects.filter(item => !prepared.isPrepared(item)) } : query)
       if (ownership) {
         result.coverage.retainedShared = ownership.retainedShared
         result.blockers.push(...ownership.gatewayBlockers)
       }
+      if (inspectTenantStacks) {
+        try {
+          const tenantStacks = await inspectTenantStacks()
+          result.coverage.dynamicTenantStacks = { state: 'checked', stacks: tenantStacks.found }
+          result.blockers.push(...tenantStacks.blockers)
+        } catch (error) {
+          const code = errorCode(error)
+          result.coverage.dynamicTenantStacks = { state: 'unconfirmed', code }
+          result.blockers.push({ id: 'dynamic-tenant-stacks', code })
+        }
+        if (result.blockers.some(item => item.blocking !== false)) result.coverage.complete = false
+      }
+      if (prepared) await prepared.append(result, query?.previousObjects)
       for (const item of result.objects) {
-        if (protectedResource?.(item.physicalId) && item.action !== 'retain') {
+        if (protectedResource?.(item.physicalId) && item.action !== 'retain' && !prepared?.isPrepared(item)) {
           result.blockers.push({ id: item.id, code: 'SHARED_RESOURCE_MUST_BE_RETAINED' })
         }
         if (!nonWriting.has(item.action) && !supportsDirect(item) && !supportsDeleteAsset(item.kind, item.action)) {
@@ -74,7 +93,9 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
       return result
     },
     ...(target && { checkTargetOwnership }),
+    ...(inspectTenantStacks && { inspectTenantStacks }),
     async observe(item) {
+      if (prepared?.isPrepared(item)) return prepared.observe(item)
       if (directKinds.has(item.kind)) return resources.observe(item)
       if (supportsDeleteAsset(item.kind)) {
         const direct = await assets.observeAsset(item)
@@ -83,7 +104,8 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
       }
       return resources.observe(item)
     },
-    remove(item, options) {
+    async remove(item, options) {
+      if (prepared?.isPrepared(item)) await prepared.guardRemove(item)
       if (supportsDirect(item)) return resources.remove(item, options)
       requireState(supportsDeleteAsset(item.kind, item.action), 'EXACT_RESOURCE_ADAPTER_UNSUPPORTED')
       return assets.removeAsset(item, options)
@@ -407,6 +429,14 @@ async function applyDeletion(context, approved, effects) {
 }
 
 export async function deletePlatformMain(argv = process.argv.slice(2), resourceOptions) {
+  if (argv[0] === 'tenant') {
+    const { tenantRetirementMain } = await import('./platform-delete-tenant.mjs')
+    return tenantRetirementMain(argv.slice(1))
+  }
+  if (argv[0] === 'failed-first-open') {
+    const { failedFirstOpenRetirementMain } = await import('./platform-delete-failed-first-open.mjs')
+    return failedFirstOpenRetirementMain(argv.slice(1))
+  }
   if (argv[0] === 'resources') {
     const { resourceRetirementMain } = await import('./resource-retirement.mjs')
     return resourceRetirementMain(argv.slice(1), resourceOptions)
@@ -415,6 +445,10 @@ export async function deletePlatformMain(argv = process.argv.slice(2), resourceO
     operation: 'delete', argv, createAdapter: createDeletionAdapter, plan: planDeletion, apply: applyDeletion,
     validateApproved: validateDeletionPlan,
     async preflightApproved({ adapter }, approved) {
+      if (adapter.inspectTenantStacks) {
+        const { blockers } = await adapter.inspectTenantStacks()
+        requireState(!blockers.length, blockers[0]?.code)
+      }
       if (adapter.checkTargetOwnership) {
         const { retainedShared, gatewayBlockers } = await adapter.checkTargetOwnership()
         requireState(!gatewayBlockers.length, gatewayBlockers[0]?.code)

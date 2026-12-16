@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { awsSandboxTenantStackName } from "../lib/deployments/cloudformation/tenant-stack.ts";
 import { FIRST_OPEN_SHARED_CONTROL_PATH_REGEX, FIRST_OPEN_TENANT_PRIVATE_SUBNET_OUTPUT } from "../lib/deployments/execution/first-open-tenant-network.ts";
 import { FIRST_OPEN_SHARED_RDS_INSTANCE_ID, sharedRdsTenantNamesFromMarker } from "../lib/deployments/execution/first-open-shared-rds.mjs";
-import { bindFirstOpenRdsCell, sharedCellOutputParameters } from "../ops/platform-hosting-v1/first-open-rds-cell.ts";
+import { bindFirstOpenRdsCell, directCellOutputParameters, sharedCellOutputParameters } from "../ops/platform-hosting-v1/first-open-rds-cell.ts";
 import { FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT } from "../ops/platform-hosting-v1/first-open-https-scope.ts";
 import { sha256Hex } from "../lib/deployments/execution/hash.ts";
 import { FIRST_OPEN_SHARED_TENANT_BUCKET, FIRST_OPEN_SHARED_TENANT_BUCKET_OUTPUT, FIRST_OPEN_SHARED_TENANT_MEDIA_URL_OUTPUT,
@@ -402,13 +402,15 @@ function sharedFixture(mutate = () => {}) {
     "ecr:batch-get-image": { images: [{ imageManifest: imageArtifact, imageId: { imageDigest: manifestDigest } }] },
   });
   const calls = [];
+  const listenerReads = [];
   const occupied = [];
   let installed = true;
   const mediaRequests = [];
-  mutate({ readOnly, cellOutputs, platformOutputs, material, shared, tenantParameters, occupied });
+  mutate({ readOnly, cellOutputs, platformOutputs, material, shared, tenantParameters, occupied, binding });
   const cloudRead = async (service, operation, input) => {
     const key = service + ":" + operation;
     calls.push(key);
+    if (key === "elbv2:describe-listeners") listenerReads.push(input);
     if (key === "cloudformation:describe-stacks") return { Stacks: [{ StackId: input.StackName, StackStatus: "CREATE_COMPLETE",
       CreationTime: new Date(now).toISOString(), Parameters: Object.entries(tenantParameters).map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
       Outputs: Object.entries(input.StackName === sampling.platformStackId ? platformOutputs : cellOutputs)
@@ -449,15 +451,15 @@ function sharedFixture(mutate = () => {}) {
       return { name: sharedTenant.database, roleName: sharedTenant.applicationRole, ownershipMarker: ownerMarker, baselineDigest };
     },
   });
-  return { calls, mediaRequests, capture: () => reader.capture({ stackId, hostname: approval.hostname, databaseName: names.database, signal: new AbortController().signal }),
+  return { calls, listenerReads, mediaRequests, capture: () => reader.capture({ stackId, hostname: approval.hostname, databaseName: names.database, signal: new AbortController().signal }),
     async preflight() {
       installed = false;
       const pin = { templateSha256: await sha256Hex({}), parametersSha256: await sha256Hex(binding.tenantStackParameters),
-        publicSubnetIds: material.publicSubnetIds, trustStoreArn, cleanup: { scopeSha256: await sha256Hex(scope), reviewSha256: "a".repeat(64),
+        publicSubnetIds: material.publicSubnetIds, trustStoreArn: material.trustStoreArn, cleanup: { scopeSha256: await sha256Hex(scope), reviewSha256: "a".repeat(64),
           permissionsEvidenceSha256: "b".repeat(64), observedAt: now - 1000, validUntil: now + 60_000, expiresAt: now + 720_000,
           responsibleCallerArn: `arn:aws:iam::${account}:user/techlong-sandbox-dev` } };
       const preflight = await bindFirstOpenRdsCell({ pin, scope, cellStackId: sampling.cellStackId, platformStackId: sampling.platformStackId,
-        cellOutputParameters: sharedCellOutputParameters, ingress: shared, tenant: sharedTenant, writeBefore: approval.writeBefore,
+        cellOutputParameters: material.sampling.cellOutputParameters, ingress: shared, tenant: sharedTenant, writeBefore: approval.writeBefore,
         now: () => now, read: cloudRead });
       await preflight.checkBinding(binding);
       return preflight.observeSecurity(binding, new AbortController().signal);
@@ -472,6 +474,60 @@ test("shared Inspector verifies exact platform and Cell outputs, one target grou
   assert.equal(result.facts.privateTargets, undefined);
   assert.deepEqual(f.calls.slice(-3), ["readOnlySql", "/health", "/ready"]);
   assert.equal(f.calls.filter(value => value === "elbv2:describe-target-health").length, 1);
+});
+
+function directFixture(mutate = () => {}) {
+  return sharedFixture(state => {
+    const { shared, readOnly, material, tenantParameters, cellOutputs, platformOutputs, binding } = state;
+    const webSecurityGroupId = "sg-00000003";
+    for (const outputs of [cellOutputs, platformOutputs]) {
+      delete outputs.FirstOpenSharedControlListenerArn;
+      outputs.FirstOpenSharedControlPort = "9443";
+      outputs.FirstOpenPlatformWebSecurityGroupId = webSecurityGroupId;
+    }
+    delete cellOutputs.ControlListenerArn;
+    cellOutputs.ControlPort = "9443";
+    cellOutputs.PlatformWebSecurityGroupId = webSecurityGroupId;
+    delete shared.controlListenerArn;
+    delete tenantParameters.ControlListenerArn;
+    delete binding.tenantStackParameters.ControlListenerArn;
+    delete material.trustStoreArn;
+    Object.assign(shared, { topology: "shared-private-management-v1", controlPort: 9443, webSecurityGroupId });
+    material.sampling.cellOutputParameters = directCellOutputParameters;
+    const resources = readOnly["cloudformation:list-stack-resources"].StackResourceSummaries;
+    readOnly["cloudformation:list-stack-resources"].StackResourceSummaries = resources.filter(row => row.LogicalResourceId !== "TenantControlListenerRule");
+    readOnly["elbv2:describe-listeners"].Listeners.pop();
+    readOnly["elbv2:describe-rules"].Rules.pop();
+    const container = readOnly["ecs:describe-task-definition"].taskDefinition.containerDefinitions[0];
+    container.portMappings = [{ containerPort: 3000, protocol: "tcp" }, { containerPort: 9443, protocol: "tcp" }];
+    container.environment = container.environment.filter(row => !["SAAS_REQUIRE_MTLS", "SAAS_TRUST_PROXY_MTLS_HEADER", "SAAS_MTLS_PROXY_MODE"].includes(row.name));
+    container.environment.push({ name: "TECHLONG_SAAS_CONTROL_TLS_NAME", value: approval.hostname },
+      { name: "TECHLONG_SAAS_CONTROL_TLS_PORT", value: "9443" });
+    const permits = (GroupId, port) => ({ FromPort: port, ToPort: port, IpProtocol: "tcp", UserIdGroupPairs: [{ GroupId }] });
+    readOnly["ec2:describe-security-groups"] = { SecurityGroups: [
+      { GroupId: shared.albSecurityGroupId, IpPermissions: [] },
+      { GroupId: webSecurityGroupId, IpPermissionsEgress: [permits(shared.tenantSecurityGroupId, 9443)] },
+      { GroupId: shared.tenantSecurityGroupId, IpPermissions: [permits(shared.albSecurityGroupId, 3000), permits(webSecurityGroupId, 9443)] },
+    ].map(row => ({ ...row, OwnerId: account, VpcId: shared.vpcId })) };
+    mutate(state);
+  });
+}
+
+test("direct Inspector observes only the buyer listener and reads both buyer health paths, while Cell reads the private ACL", async () => {
+  const inspector = directFixture();
+  const result = await inspector.capture();
+  assert.equal(result.facts.targets.groupArn, targetArn);
+  assert.deepEqual(inspector.listenerReads, [{ LoadBalancerArn: ingress.public.albArn }]);
+  assert.deepEqual(inspector.calls.slice(-3), ["readOnlySql", "/health", "/ready"]);
+  const cell = directFixture();
+  assert.match(await cell.preflight(), /^[a-f0-9]{64}$/);
+  assert.ok(cell.calls.includes("ec2:describe-security-groups"));
+});
+
+test("direct Inspector refuses an extra ALB listener before the database and buyer checks", async () => {
+  const inspector = directFixture(({ readOnly }) => readOnly["elbv2:describe-listeners"].Listeners.push(listeners[2]));
+  await assert.rejects(inspector.capture(), /RELEASE_FIRST_OPEN_RDS_INGRESS_CHANGED/);
+  assert.ok(!inspector.calls.some(call => ["readOnlySql", "/health", "/ready"].includes(call)));
 });
 
 test("shared-bucket Inspector pins the task role and tenant prefix and requests no object keys", async () => {

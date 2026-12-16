@@ -9,6 +9,8 @@ import { hasStripePaymentConfiguration } from "@/lib/payments/stripe";
 import { reconcileWorkspaceExpiredSubscriptions } from "@/lib/purchases/management";
 import { getDeploymentProfile } from "@/lib/deployments/profiles";
 import { sandboxFirstPurchaseConfig, sandboxFirstPurchaseSelected } from "@/lib/purchases/sandbox-first-purchase-runtime";
+import { portableFirstPurchaseConfig, portableFirstPurchaseSelected } from "@/lib/purchases/portable-first-purchase-runtime";
+import { SANDBOX_PURCHASE_PRODUCT } from "@/lib/purchases/sandbox-first-purchase-config";
 
 export const metadata: Metadata = { title: "购买套餐" };
 export const dynamic = "force-dynamic";
@@ -16,8 +18,9 @@ export const dynamic = "force-dynamic";
 export default async function CustomerPlansPage() {
   const account = await getDashboardAccount();
   const sandbox = sandboxFirstPurchaseSelected();
+  const portable = portableFirstPurchaseSelected();
   const scoped = sandboxFirstPurchaseConfig();
-  if (!sandbox) await reconcileWorkspaceExpiredSubscriptions(account.workspace.id);
+  if (!portable && !sandbox) await reconcileWorkspaceExpiredSubscriptions(account.workspace.id);
   const [plans, billing] = await Promise.all([
     listPlans({ status: "active" }),
     getWorkspaceBillingSummary(account.workspace.id),
@@ -27,6 +30,7 @@ export default async function CustomerPlansPage() {
       plan.productStatus === "active" &&
       plan.templateStatus === "active" &&
       plan.templateVersionStatus === "published" &&
+      (!portable || (plan.productId === SANDBOX_PURCHASE_PRODUCT && plan.deploymentProfileKey === "standard-v1")) &&
       plan.priceAmount > 0,
   );
   const products = new Map<
@@ -47,7 +51,8 @@ export default async function CustomerPlansPage() {
       subscription,
     ]),
   );
-  const onlinePaymentEnabled = sandbox ? scoped?.workspaceId === account.workspace.id : hasStripePaymentConfiguration();
+  const onlinePaymentEnabled = portable ? Boolean(portableFirstPurchaseConfig())
+    : sandbox ? scoped?.workspaceId === account.workspace.id : hasStripePaymentConfiguration();
 
   return (
     <>

@@ -13,13 +13,18 @@ export const SANDBOX_PURCHASE_WEBHOOK_URL = "TECHLONG_SANDBOX_FIRST_PURCHASE_WEB
 export const SANDBOX_CHECKOUT_URL_MAX_BYTES = 8192;
 export const SANDBOX_CHECKOUT_URL_PATTERN =
   "^https://checkout[.]stripe[.]com/(?:[A-Za-z0-9_-]+/)*(cs_test_[A-Za-z0-9]{1,200})(?:#[!-~]*)?$";
-const sandboxCheckoutUrl = new RegExp(SANDBOX_CHECKOUT_URL_PATTERN);
-export function sandboxCheckoutSessionIdFromUrl(value: unknown): string | null {
+const stripeCheckoutUrlByMode = {
+  test: new RegExp(SANDBOX_CHECKOUT_URL_PATTERN),
+  live: new RegExp(SANDBOX_CHECKOUT_URL_PATTERN.replace("cs_test_", "cs_live_")),
+};
+export function stripeCheckoutSessionIdFromUrl(value: unknown, mode: "test" | "live"): string | null {
   // All admitted characters are ASCII, so the length limit also bounds UTF-8 bytes.
   if (typeof value !== "string" || value.length > SANDBOX_CHECKOUT_URL_MAX_BYTES) return null;
-  const match = sandboxCheckoutUrl.exec(value);
+  const match = stripeCheckoutUrlByMode[mode].exec(value);
   return match && match[0] === value ? match[1] : null;
 }
+
+export const sandboxCheckoutSessionIdFromUrl = (value: unknown) => stripeCheckoutSessionIdFromUrl(value, "test");
 
 export const SANDBOX_PURCHASE_BINDINGS = [
   "TECHLONG_SANDBOX_FIRST_PURCHASE",

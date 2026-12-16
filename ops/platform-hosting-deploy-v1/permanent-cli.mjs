@@ -264,6 +264,10 @@ export async function runPlatformCli({ operation, argv, createAdapter, plan, app
       command + ' apply --config <json> --profile <profile> --plan <plan.json> --approve <sha256> ' +
         (operation === 'delete' ? '[--evidence <directory>]' : '--evidence <external-directory>'),
       ...(operation === 'delete' ? [command + ' resources --review <review.md> --ids <id,list,or-range> [--apply]'] : []),
+      ...(operation === 'delete' ? [
+        command + ' failed-first-open <executionId> plan --config <json> --profile <profile> --out <plan.json>',
+        command + ' failed-first-open <executionId> apply --config <json> --profile <profile> --plan <plan.json> --approve <sha256>',
+      ] : []),
     ], defaultAction: 'plan', offlineTestSourceOption: '--offline-adapter <module>' }
   }
   const { command, values } = argumentsFor(argv, operation)

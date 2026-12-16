@@ -15,7 +15,8 @@ const databaseStorage = 20 * 0.127;
 const databaseManagedAdminSecret = Number(compute.rates.secretMonth.usd);
 const round = value => Math.round(value * 100_000) / 100_000;
 
-export function firstOpenSharedInstallCost() {
+export function firstOpenSharedInstallCost({ historicalPublicManagement = false } = {}) {
+  const trustStoreRate = historicalPublicManagement ? trustStore : 0;
   return {
     currency: "USD", region: "ca-central-1", monthlyHours: hours,
     services: runningServices, publicIps: { alb: 2, tasks: 2 }, totalAverageAlbLcu: 1,
@@ -24,14 +25,14 @@ export function firstOpenSharedInstallCost() {
       database: round(databaseCompute * hours + databaseStorage + databaseManagedAdminSecret),
       loadBalancer: round(loadBalancer * hours),
       albUsage: round(lcu * hours),
-      trustStoreAssociation: round(trustStore * hours),
+      trustStoreAssociation: round(trustStoreRate * hours),
       publicIpv4: round(publicAddresses * publicAddress * hours),
       natEipInterfaceEndpointInternalAlb: 0,
     },
-    monthlySubtotal: round((runningServices * task + loadBalancer + lcu + trustStore +
+    monthlySubtotal: round((runningServices * task + loadBalancer + lcu + trustStoreRate +
       publicAddresses * publicAddress + databaseCompute) * hours + databaseStorage + databaseManagedAdminSecret),
     twoHourAllRunningExample: {
-      sharedEdgeAndTasks: round(2 * (runningServices * task + loadBalancer + trustStore + publicAddresses * publicAddress + lcu)),
+      sharedEdgeAndTasks: round(2 * (runningServices * task + loadBalancer + trustStoreRate + publicAddresses * publicAddress + lcu)),
       databaseCompute: round(2 * databaseCompute),
     },
     separateCharges: ["extra task replicas and rolling overlap", "application Secrets and requests", "KMS", "RDS overage and backup",

@@ -12,7 +12,7 @@ function requireScope(valid, code) {
   if (!valid) throw Error("FIRST_OPEN_SHARED_INSTALL_" + code);
 }
 
-function ipv4Range(value, maximumPrefix = 28) {
+export function ipv4Range(value, maximumPrefix = 28) {
   const [address, prefixText, extra] = typeof value === "string" ? value.split("/") : [];
   requireScope(extra === undefined && typeof address === "string" && isIPv4(address) && /^\d{2}$/.test(prefixText), "SUBNET_CIDR");
   const prefix = Number(prefixText);

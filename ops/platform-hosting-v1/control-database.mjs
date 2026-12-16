@@ -4,6 +4,7 @@ import {createRdsPostgresDatabase,readRdsControlDatabaseEnvironment,readRdsContr
   rdsControlPoolOptions,SAAS_CONTROL_DATABASE_MODE} from '../../db/postgres-rds.ts';
 import {readSandboxPurchaseConfiguration,SANDBOX_PURCHASE_WEBHOOK_URL} from '../../lib/purchases/sandbox-first-purchase-config.ts';
 import {checkRdsCaBytes} from './rds-ca.mjs';
+import {readPortablePurchaseMode} from './contract.mjs';
 
 function readCaBundle(environment){
   const pem=environment.TECHLONG_PLATFORM_RDS_CA_PEM,expectedSha256=environment.TECHLONG_PLATFORM_RDS_CA_SHA256;
@@ -39,6 +40,7 @@ export function createSaasControlDatabaseBinding(environment,dependencies){
 
 export function createSandboxPurchaseWebhookDatabaseBinding(environment,dependencies){
   return createRdsDatabaseBinding(environment,()=>{
+    if(readPortablePurchaseMode(environment))return readRdsControlDatabaseTarget(environment,SANDBOX_PURCHASE_WEBHOOK_URL);
     if(environment[SAAS_CONTROL_DATABASE_MODE]!==RDS_CONTROL_DATABASE_MODE||environment.TECHLONG_SANDBOX_FIRST_PURCHASE!=='true')return null;
     if(!readSandboxPurchaseConfiguration(environment))throw Error('SAAS_CONTROL_RDS_WEBHOOK_BINDING_INVALID');
     return readRdsControlDatabaseTarget(environment,SANDBOX_PURCHASE_WEBHOOK_URL);

@@ -104,14 +104,15 @@ export const stripeRoutineGrants = Object.freeze({
   ]),
 });
 
-function loginPrecondition() {
+function loginPrecondition(portable) {
   const roles = Object.values(controlDatabaseRoles).map(name => `'${name}'`).join(", ");
+  const loginPredicate = portable ? `rolcanlogin = (rolname <> '${controlDatabaseRoles.migrator}')` : "rolcanlogin";
   return `DO $precondition$
 BEGIN
   IF current_database() <> 'techlong_control' OR current_setting('server_version_num')::integer <> 160014 THEN
     RAISE EXCEPTION 'FIRST_OPEN_CONTROL_GRANT_TARGET';
   END IF;
-  IF (SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname IN (${roles}) AND rolcanlogin
+  IF (SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname IN (${roles}) AND ${loginPredicate}
     AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) <> 5 OR EXISTS (
       SELECT 1 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid = m.member
       WHERE r.rolname IN (${roles})
@@ -156,9 +157,9 @@ function grants(role, { read, insert = {}, update = {} }) {
   ];
 }
 
-export function firstOpenRdsControlGrantPlan() {
+export function firstOpenRdsControlGrantPlan({ portable = false } = {}) {
   const sql = [
-    "BEGIN", "SET LOCAL search_path = pg_catalog", loginPrecondition(),
+    "BEGIN", "SET LOCAL search_path = pg_catalog", loginPrecondition(portable),
     ...grants(controlDatabaseRoles.web, { read: merge(reviewRead, paymentRead, approvalRead, childReceiptRead, {
       app_instance_deployments: "purchase_order_id",
       first_open_executions: "dispatch_task_arn dispatch_child_exit_at dispatch_child_exit_code dispatch_child_exit_signal",
@@ -184,6 +185,10 @@ export function firstOpenRdsControlGrantPlan() {
       deployment_tenant_external_operations: "state completed_at updated_at evidence evidence_hash activated_at",
     }) }),
     ...grants(controlDatabaseRoles.reader, { read: readerRead }),
+    ...(portable ? [
+      `GRANT SELECT (policy, base_domain) ON public.deployment_environments TO ${roleSql(controlDatabaseRoles.web)}, ${roleSql(controlDatabaseRoles.reader)}`,
+      `GRANT SELECT (environment_id, worker_role_arn, cloudformation_role_arn, tenant_stack_parameters, status) ON public.deployment_environment_bindings TO ${roleSql(controlDatabaseRoles.web)}`,
+    ] : []),
     readerGuard, "COMMIT",
   ].map(statement => `${statement};`).join("\n");
   return {

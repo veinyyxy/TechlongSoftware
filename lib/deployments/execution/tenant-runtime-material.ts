@@ -13,6 +13,7 @@ import {
   TenantDatabaseLifecycleError,
 } from "./tenant-database.ts";
 import type { TenantRuntimeSecretOwnershipEvidence } from "./tenant-aws-one-shot-adapters.ts";
+import tenantManagementTls from "../../../ops/platform-hosting-v1/tenant-management-tls.cjs";
 
 export interface TenantPaymentCredentialLease {
   read(): { stripeSecretKey: string; stripeWebhookSecret: string };
@@ -32,6 +33,9 @@ export interface TenantRuntimeMaterialConfig {
   databaseEndpoint: string;
   databasePort: number;
   expectedRegion: string;
+  paymentMode?: "test" | "live";
+  /** Resolve the management name from the trusted installation and exact order binding. */
+  managementHostname?: (input: { fence: TenantResourceFence; externalFence: TenantExternalOperationFence; signal: AbortSignal }) => Promise<string>;
 }
 
 interface MaterialBinding {
@@ -74,7 +78,7 @@ function ownership(binding: MaterialBinding): TenantRuntimeSecretOwnershipEviden
 }
 
 /**
- * Generates only new database/HMAC/JWT keys. Stripe credentials are real test
+ * Generates independent runtime keys for the bound generation. Stripe credentials are real test
  * credentials supplied by a separate tenant-bound private source, never
  * randomly fabricated. Async-local bindings prevent concurrent tenants from
  * borrowing one another's identity. No secret is retained on this instance.
@@ -98,6 +102,8 @@ export class NodeTenantRuntimeSecretMaterialGenerator
       config.databaseEndpoint.length > 253 ||
       !hostPattern.test(config.databaseEndpoint) ||
       config.databasePort !== 5432 ||
+      (config.paymentMode !== undefined && config.paymentMode !== "test" && config.paymentMode !== "live") ||
+      (config.managementHostname !== undefined && typeof config.managementHostname !== "function") ||
       !payments || typeof payments.lease !== "function"
     ) {
       fail("TENANT_MATERIAL_CONFIG_INVALID", "Runtime material requires an exact regional RDS endpoint and private payment source.");
@@ -149,10 +155,10 @@ export class NodeTenantRuntimeSecretMaterialGenerator
       if (
         !payments ||
         canonicalJson(Object.keys(payments).sort()) !== canonicalJson(["stripeSecretKey", "stripeWebhookSecret"]) ||
-        !/^sk_test_[A-Za-z0-9]{16,256}$/.test(payments.stripeSecretKey) ||
+        !new RegExp(`^sk_${this.#config.paymentMode ?? "test"}_[A-Za-z0-9]{16,256}$`).test(payments.stripeSecretKey) ||
         !/^whsec_[A-Za-z0-9]{16,256}$/.test(payments.stripeWebhookSecret)
       ) {
-        fail("TENANT_PAYMENT_CREDENTIALS_INVALID", "Sandbox deployment requires real Stripe test credentials without extra fields.");
+        fail("TENANT_PAYMENT_CREDENTIALS_INVALID", "Tenant Stripe credentials must match the authorized mode and fields.");
       }
       const url = new URL(`postgresql://${this.#config.databaseEndpoint}`);
       url.port = String(this.#config.databasePort);
@@ -166,6 +172,8 @@ export class NodeTenantRuntimeSecretMaterialGenerator
         jwt_secret_key: randomBytes(32).toString("base64url"),
         stripe_secret_key: payments.stripeSecretKey,
         stripe_webhook_secret: payments.stripeWebhookSecret,
+        ...(this.#config.managementHostname && await tenantManagementTls.generateTenantManagementTls(
+          await this.#config.managementHostname({ ...structuredClone(binding), signal: input.signal }), { signal: input.signal })),
       };
       input.signal.throwIfAborted();
       return material;

@@ -24,3 +24,11 @@ export function checkRdsCaBytes(bundle, {region, expectedSha256} = legacy) {
 export async function checkRdsCaBundle(path = '/app/certs/amazon-rds.pem', target) {
   return checkRdsCaBytes(await readFile(path), target);
 }
+
+export function readBoundRdsCa(environment, region) {
+  const pem = environment.TECHLONG_PLATFORM_RDS_CA_PEM;
+  const expectedSha256 = environment.TECHLONG_PLATFORM_RDS_CA_SHA256;
+  if (typeof pem !== 'string' || !expectedSha256) throw Error('ECS_FIRST_OPEN_RDS_CA_BINDING');
+  checkRdsCaBytes(pem, { region, expectedSha256 });
+  return pem;
+}
