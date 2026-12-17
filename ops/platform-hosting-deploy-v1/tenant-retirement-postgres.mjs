@@ -17,7 +17,8 @@ const controlSql = `SELECT a.id AS "instanceId", a.status, a.workspace_id AS "wo
   r.resource_binding_sha256 AS "bindingSha256",
   ri.approval_sha256 AS approval, (ri.completed_at IS NOT NULL) AS completed,
   (r.environment_id=e.id AND x.environment_id=e.id AND x.environment_binding_sha256 IS NOT NULL AND
-    j.status='succeeded' AND j.attempts=1 AND x.dispatch_kind='web_child' AND x.dispatch_outcome='acknowledged' AND
+    j.status='succeeded' AND j.attempts=j.max_attempts AND j.max_attempts BETWEEN 1 AND 20
+    AND x.dispatch_kind='web_child' AND x.dispatch_outcome='acknowledged' AND
     x.dispatch_child_exit_at IS NOT NULL AND i.component='tenant_api' AND i.active_request_id IS NULL AND i.revision=0 AND
     i.binding->>'stackId'=d.outputs::jsonb->>'stackId' AND i.current_release_id=x.release_id AND
     NOT EXISTS (SELECT FROM public.deployment_jobs q JOIN public.app_instance_deployments other ON other.id=q.deployment_id
@@ -26,7 +27,7 @@ const controlSql = `SELECT a.id AS "instanceId", a.status, a.workspace_id AS "wo
   JOIN public.app_instance_deployments d ON d.app_instance_id=a.id AND d.status='ready'
   JOIN public.deployment_environments e ON e.id=d.environment_id AND e.status='active'
   JOIN public.deployment_jobs j ON j.deployment_id=d.id
-  JOIN public.first_open_executions x ON x.job_id=j.id AND x.binding_version='lifecycle/v1'
+  JOIN public.first_open_executions x ON x.job_id=j.id AND x.binding_version='lifecycle/v1' AND x.superseded_at IS NULL
   JOIN public.deployment_first_open_resource_bindings r ON r.execution_id=x.id
   JOIN deployment_release.instance_state i ON i.instance_id=a.id
   LEFT JOIN public.deployment_tenant_retirements ri ON ri.instance_id=a.id

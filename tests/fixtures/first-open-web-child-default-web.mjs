@@ -31,7 +31,8 @@ if (deployed) {
 }
 const environment = canonicalJson(firstOpenTestEnvironment('402010193138', 'ca-central-1', 'sandbox-fixture', 'sandbox.example.net'));
 const purchase = deployed && createPurchaseHttpFixture({ environment: deployedEnvironment,
-  environmentKind: deployed.environmentKind, mode: deployed.variables.TECHLONG_PLATFORM_STRIPE_MODE, ask: requestParent });
+  environmentKind: deployed.environmentKind, mode: deployed.variables.TECHLONG_PLATFORM_STRIPE_MODE, ask: requestParent,
+  section8: Boolean(deployed.tenantRelease), nativeControl: Boolean(deployed.nativeControl) });
 const paymentAuthorization = deployed && readFirstOpenInstallation(deployed.variables, deployedEnvironment).tenantPayment.mode === 'tenant-authorized'
   ? createPaymentAuthorizationWebFixture(deployedEnvironment, requestParent) : undefined;
 const webDatabase = purchase?.database('web');
@@ -55,7 +56,8 @@ globalThis[mocks] = {
     } };
   },
   env: { TECHLONG_FIRST_OPEN_WEB_CHILD: afterCommit,
-    TECHLONG_FIRST_OPEN_WEB_REVIEW_CHECK: deployed ? createFirstOpenWebReviewBinding(process.env)() : () => {},
+    TECHLONG_FIRST_OPEN_WEB_REVIEW_CHECK: deployed ? createFirstOpenWebReviewBinding(process.env)() :
+      Object.assign(() => {}, { tenantPaymentMode: 'test' }),
     TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON: environment,
     TECHLONG_FIRST_OPEN_ENVIRONMENT_SHA256: createHash('sha256').update(environment).digest('hex'),
     ...deployed?.variables, ...(purchase && {

@@ -4,6 +4,7 @@ import {CLOSED_BINDINGS,readPortablePurchaseMode,portablePurchaseFlag,portableSt
 import {createSaasControlDatabaseBinding,createSandboxPurchaseWebhookDatabaseBinding} from './control-database.mjs';
 import {createFirstOpenWebChildBinding,createFirstOpenWebReviewBinding} from './first-open-web-child.ts';
 import {createTenantPaymentAuthorizationBinding} from './tenant-payment-authorization.ts';
+import {createTenantTlsWebProbe} from './tenant-management-tls-probe-web.ts';
 import {PUBLIC_CONTROL_BINDINGS,PRIVATE_CONTROL_BINDINGS,hostedControlBinding} from './control-runtime.mjs';
 import {SANDBOX_PURCHASE_BINDINGS} from '../../lib/purchases/sandbox-first-purchase-config.ts';
 if(typeof window!=='undefined')throw Error('PLATFORM_HOSTING_SERVER_BINDINGS_ONLY');
@@ -13,6 +14,7 @@ Object.defineProperty(bindings,'TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_D
 Object.defineProperty(bindings,'TECHLONG_FIRST_OPEN_WEB_CHILD',{get:createFirstOpenWebChildBinding(process.env)});
 Object.defineProperty(bindings,'TECHLONG_FIRST_OPEN_WEB_REVIEW_CHECK',{get:createFirstOpenWebReviewBinding(process.env)});
 Object.defineProperty(bindings,'TECHLONG_TENANT_PAYMENT_AUTHORIZATION',{get:createTenantPaymentAuthorizationBinding(process.env)});
+Object.defineProperty(bindings,'TECHLONG_TENANT_TLS_WEB_PROBE',{get:()=>createTenantTlsWebProbe(process.env)});
 for(const name of ['DATABASE_URL','AUTH_SESSION_DAYS','TECHLONG_PLATFORM_INGRESS','TECHLONG_PLATFORM_PUBLIC_ORIGIN',
   'TECHLONG_SAAS_CONTROL_DATABASE_MODE','TECHLONG_SAAS_CONTROL_RDS_HOST','TECHLONG_SAAS_CONTROL_RDS_DATABASE','TECHLONG_SAAS_CONTROL_RDS_URL',
   'AWS_DEPLOYMENT_ENVIRONMENT_KEY','TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED',

@@ -49,7 +49,7 @@ export interface EcsFirstOpenApproval {
 type ReviewPorts = Parameters<typeof loadFirstOnboardingReview>[1];
 type TaskStep = "database_initialization" | "api_deployment" | "self_check";
 type TaskStepFailure = "AccessDenied" | "DATABASE_INITIALIZATION_FAILED" | "API_DEPLOYMENT_FAILED" | "SELF_CHECK_FAILED"
-  | "TENANT_CAPACITY_UNAVAILABLE" | "TENANT_PAYMENT_CONFIGURATION_REQUIRED";
+  | "TENANT_CAPACITY_UNAVAILABLE" | "TENANT_PAYMENT_CONFIGURATION_REQUIRED" | "TENANT_PAYMENT_PREWRITE_REQUIRED";
 
 export interface EcsFirstOpenTaskEvent {
   step: TaskStep;
@@ -126,6 +126,8 @@ function stepFailure(step: TaskStep, error: unknown, approvalLifecycle?: true): 
   let errorCode: TaskStepFailure | undefined;
   if (approvalLifecycle && step === "database_initialization" && details?.code === "SANDBOX_CAPACITY_UNAVAILABLE") {
     errorCode = "TENANT_CAPACITY_UNAVAILABLE";
+  } else if (approvalLifecycle && step === "database_initialization" && details?.message === "WEB_FIRST_OPEN_TENANT_PAYMENT_PREWRITE_REQUIRED") {
+    errorCode = "TENANT_PAYMENT_PREWRITE_REQUIRED";
   } else if (approvalLifecycle && step === "database_initialization" &&
       [details?.code, details?.message].includes("WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED")) {
     errorCode = "TENANT_PAYMENT_CONFIGURATION_REQUIRED";
@@ -171,6 +173,7 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
     readOne: async () => row,
     databaseProfile,
     environment: ports.environment,
+    allowReapproval: ports.approvalLifecycle,
     async readRelease(id) {
       if (id !== approval.releaseId) return null;
       const candidate = await ports.readRelease(id);
@@ -199,7 +202,7 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
   checkWindow();
 
   const job: ClaimedDeploymentJob = { id: approval.jobId, deploymentId: scope.deploymentId, jobType: "apply",
-    attempt: 1, maxAttempts: 1, leaseToken, leaseExpiresAt: approval.writeBefore,
+    attempt: row.job.attempts + 1, maxAttempts: row.job.maxAttempts, leaseToken, leaseExpiresAt: approval.writeBefore,
     payload: { ...review.payload, schemaVersion: 1, deploymentId: scope.deploymentId, planHash: scope.planHash } };
   const record = async (event: EcsFirstOpenTaskEvent) => ports.lifecycle?.record(approval, job, event);
   let managementStep: TaskStep = "database_initialization";
@@ -207,7 +210,8 @@ export async function runEcsFirstOpen(executionId: string, ports: EcsFirstOpenPo
   let bound, managed;
   try {
     const assertClaimedScope = (context: DeploymentExecutionContext) => {
-      if (context.job.id !== job.id || context.job.leaseToken !== leaseToken || context.job.attempt !== 1 ||
+      if (context.job.id !== job.id || context.job.leaseToken !== leaseToken ||
+        context.job.attempt !== job.attempt || context.job.maxAttempts !== job.maxAttempts ||
         context.appInstance.workspaceId !== scope.workspaceId || context.appInstance.tenantKey !== scope.tenantKey ||
         context.appInstance.templateVersionId !== scope.templateVersionId || context.subscription?.id !== scope.subscriptionId ||
         context.deployment.id !== scope.deploymentId || context.deployment.planHash !== scope.planHash ||

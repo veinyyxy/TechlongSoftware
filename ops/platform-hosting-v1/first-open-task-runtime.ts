@@ -265,7 +265,7 @@ async function runAdmittedWebChild(executionId: string, options: FirstOpenPrepar
     const { settings, prepareClaimed } = await createAdmission({ approval, identity, readDb: connections.readDb,
       repositorySql: connections.repositorySql, maxWriteBefore, signal, environment, child: receipt });
     assertSettings(settings, maxWriteBefore, now());
-    const authority = createWebChildFirstOpenRdsAuthority({ ...identity, ...approval, writeBefore: settings.writeBefore }, environment);
+    const authority = createWebChildFirstOpenRdsAuthority({ ...identity, ...approval, writeBefore: settings.writeBefore }, environment, true);
     const config = { workerEnabled: false, applyEnabled: false, confirmation: "", environmentKey: environment.environmentKey,
       expectedAccountId: environment.account, expectedRegion: environment.region, workerRoleArn: environment.webRoleArn,
       leaseDurationMs: 60_000, pollIntervalMs: 5_000 };

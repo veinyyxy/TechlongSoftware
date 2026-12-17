@@ -3,21 +3,32 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac } from 'node:crypto';
 import { stableId } from '../../lib/domain/ids.ts';
 import { SANDBOX_PURCHASE_PRODUCT } from '../../lib/purchases/sandbox-first-purchase-config.ts';
+import { getTemplateVersionPreset } from '../../lib/templates/presets.ts';
 
 const planId = 'plan_basic';
 const templateId = 'tplver_restaurant_standard_v1';
-const releaseId = 'release_' + 'a'.repeat(32);
+const historicalFixtureReleaseId = 'release_' + 'a'.repeat(32);
 
 const orderKey = workspaceId => `lifecycle:${workspaceId}`;
 const checkoutPath = workspaceId => `/api/workspaces/${workspaceId}/purchase-orders`;
 
-export async function payOverHttp(http, environment, origin, mode, index, waitedMs) {
+export const nativeControlTemplate = (() => {
+  const preset = getTemplateVersionPreset('restaurant-order-system');
+  assert.ok(preset);
+  return preset;
+})();
+
+function nativeOrderConfiguration(index) {
+  return { defaultStoreName: `Fixture store ${index}`, firstOwnerUsername: `owner.${index}`, firstOwnerDisplayName: `Owner ${index}` };
+}
+
+export async function payOverHttp(http, environment, origin, mode, index, waitedMs, nativeControl = false) {
   const workspaceId = await stableId('wsp', `${environment.environmentId}:opening:${index}`);
   const fault = ['provider-reply', 'attach-before-commit', 'attach-reply'][index - 1];
   const headers = { origin, 'content-type': 'application/json', 'x-fixture-owner': orderKey(workspaceId),
     ...(fault && { 'x-fixture-checkout-fault': fault }) };
   const start = origin => http(checkoutPath(workspaceId), { method: 'POST', headers: { ...headers, origin },
-    body: JSON.stringify({ planId }) });
+    body: JSON.stringify({ planId, ...(nativeControl && { instanceConfiguration: nativeOrderConfiguration(index) }) }) });
   assert.equal((await start('https://foreign.example.invalid')).status, 403);
   const first = await start(origin);
   const firstStatus = { 'provider-reply': 502, 'attach-before-commit': 503, 'attach-reply': 200 }[fault] ?? 201;
@@ -58,7 +69,19 @@ export async function payOverHttp(http, environment, origin, mode, index, waited
   return { instanceId: await stableId('app', data.purchaseOrderId), payments, sessions };
 }
 
-export function createPurchaseHttpFixture({ environment, environmentKind = environment.region === 'ca-central-1' ? 'aws_sandbox' : 'aws_production', mode, ask }) {
+export async function purchaseWithoutCatalogRelease(http, environment, origin, nativeControl = false) {
+  const workspaceId = await stableId('wsp', `${environment.environmentId}:no-release`);
+  const before = await (await http('/api/health')).json();
+  const result = await http(checkoutPath(workspaceId), { method: 'POST',
+    headers: { origin, 'content-type': 'application/json', 'x-fixture-owner': orderKey(workspaceId) },
+    body: JSON.stringify({ planId, ...(nativeControl && { instanceConfiguration: nativeOrderConfiguration(0) }) }) });
+  assert.equal(result.status, 409, await result.clone().text());
+  assert.equal((await result.json()).error.code, 'FIRST_PURCHASE_UNAVAILABLE');
+  assert.deepEqual(await (await http('/api/health')).json(), before);
+}
+
+export function createPurchaseHttpFixture({ environment, environmentKind = environment.region === 'ca-central-1' ? 'aws_sandbox' : 'aws_production',
+  mode, ask, section8 = false, nativeControl = false }) {
   assert.ok(['aws_sandbox', 'aws_production'].includes(environmentKind));
   const requests = new AsyncLocalStorage();
   const orders = new Map();
@@ -67,6 +90,16 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
   let createOrderId;
   const actorFor = workspace => stableId('usr', workspace);
   const scope = { environment, mode };
+  async function currentRelease() {
+    if (!section8) return historicalFixtureReleaseId;
+    const release = await ask('portableCatalogRelease', environment.environmentId, environment.tenantImage);
+    if (!release) return null;
+    assert.equal(release.status, 'ecr_verified');
+    assert.equal(release.component, 'tenant_api');
+    assert.equal(release.productId, SANDBOX_PURCHASE_PRODUCT);
+    assert.equal(release.image.repository + '@' + release.image.manifestDigest, environment.tenantImage);
+    return release.id;
+  }
 
   async function query(role, statement, args) {
     const [first, second] = args;
@@ -77,14 +110,17 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
         assert.match(args[3], /^[a-f0-9]{64}$/);
         assert.deepEqual(args.slice(4, 6), [environment.tenantImage, templateId]);
         const record = orders.get(id);
+        const releaseId = await currentRelease();
         if (record) {
           if (record.status === 'checkout_pending') return { orderId: id, created: false, checkoutUrl: record.checkoutUrl };
           assert.equal(record.status, 'draft');
           assert.equal(record.requestSha256, args[3]);
+          if (record.releaseId !== releaseId) return { orderId: id, created: false, recoveryRequired: true };
           return { orderId: id, created: false, resume: true, retryUntil: record.retryUntil };
         }
+        if (!releaseId) return null;
         const retryUntil = Date.now() + 600_000;
-        orders.set(id, { workspaceId: second, templateVersionId: args[5], configuration: JSON.parse(args[6]),
+        orders.set(id, { workspaceId: second, templateVersionId: args[5], configuration: JSON.parse(args[6]), releaseId,
           amount: args[7], currency: args[8], status: 'draft', requestSha256: args[3], retryUntil });
         return { orderId: id, created: true, retryUntil };
       }
@@ -107,23 +143,24 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
     }
     if (statement === sql.webhookOrder) {
       const record = orders.get(first);
-      return record && { ...record, planId, releaseId, environmentKind };
+      return record && { ...record, planId, environmentKind };
     }
     assert.equal(statement, sql.complete);
     const [, , orderId, sessionId, , amount, currency] = args;
     const record = orders.get(orderId);
     assert.ok(record);
     assert.deepEqual([sessionId, amount, currency], [record.sessionId, record.amount, record.currency.toLowerCase()]);
-    assert.deepEqual(args.slice(-2), [releaseId, environment.tenantImage]);
+    assert.deepEqual(args.slice(-2), [record.releaseId, environment.tenantImage]);
     const plan = JSON.parse(args[8]);
     assert.equal(plan.region, environment.region);
     assert.equal(plan.cellKey, environment.cellKey);
     if (record.status === 'paid') return 'duplicate';
     assert.equal(record.status, 'checkout_pending');
+    assert.equal(record.releaseId, await currentRelease());
     assert.equal(await ask('recordDynamicPayment', environment.region, {
       orderId, workspaceId: record.workspaceId, instanceId: await stableId('app', orderId),
       waitedMs: Number(requests.getStore().headers.get('x-fixture-wait-ms')), plan,
-      configuration: record.configuration, templateVersionId: record.templateVersionId, releaseId,
+      configuration: record.configuration, templateVersionId: record.templateVersionId, releaseId: record.releaseId,
     }), true);
     record.status = 'paid';
     return 'accepted';
@@ -149,7 +186,11 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
       return { id, productId: SANDBOX_PURCHASE_PRODUCT, productName: 'Fixture', name: 'Standard', description: '',
         deploymentProfileKey: 'standard-v1', status: 'active', productStatus: 'active', templateStatus: 'active',
         templateVersionStatus: 'published', priceAmount: 1500, currency: 'CAD', templateVersionId: templateId,
-        templateConfigurationSchema: { fields: [] }, limits: {} };
+        ...(nativeControl ? {
+          templateConfigurationSchema: nativeControlTemplate.configurationSchema,
+          templateDefaultConfiguration: nativeControlTemplate.defaultConfiguration,
+          limits: { ...nativeControlTemplate.defaultConfiguration, buyerAccountsMax: 100, storesMax: 1, merchantActiveUsersMax: 3 },
+        } : { templateConfigurationSchema: { fields: [] }, limits: {} }) };
     },
     async fetch(url, options) {
       assert.equal(url, 'https://api.stripe.com/v1/checkout/sessions');
@@ -177,6 +218,6 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
       }
       return Response.json(payload);
     },
-    counters: () => ({ sessions: sessions.size, payments: [...orders.values()].filter(row => row.status === 'paid').length }),
+    counters: () => ({ sessions: sessions.size, orders: orders.size, payments: [...orders.values()].filter(row => row.status === 'paid').length }),
   };
 }

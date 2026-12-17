@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { SELECT_FIRST_ONBOARDING, type FirstOnboardingReview, type FirstOnboardingReviewRow } from "../../lib/deployments/first-onboarding.ts";
+import { isPendingFirstOnboardingAttempt, SELECT_FIRST_ONBOARDING, type FirstOnboardingReview, type FirstOnboardingReviewRow } from "../../lib/deployments/first-onboarding.ts";
 import { readLifecycleFirstOpenApproval } from "../../lib/deployments/first-open-approval-snapshot.ts";
+import { readFirstOpenPaymentPin, type FirstOpenPaymentPin } from "../../lib/deployments/first-open-payment-pin.ts";
 import { canonicalJson } from "../../lib/deployments/execution/hash.ts";
 import { sharedTenantObjectPrefix } from "../../lib/deployments/execution/first-open-shared-media.mjs";
 import { validFirstOpenVersionId } from "../../lib/deployments/execution/first-onboarding-baseline-versions.ts";
@@ -138,9 +139,9 @@ export async function readInstalledFirstOpenDispatchSelection(installation: Inst
   return { jobId, instanceId, workspaceId, releaseId, reviewSha256, hostname };
 }
 
-type ApprovalScope = NonNullable<Awaited<ReturnType<typeof readLifecycleFirstOpenApproval>>>["scope"];
+type ApprovalSnapshot = NonNullable<Awaited<ReturnType<typeof readLifecycleFirstOpenApproval>>>;
 
-async function verifiedApproval(installation: Installation, input: AdmissionInput, now: number): Promise<ApprovalScope> {
+async function verifiedApproval(installation: Installation, input: AdmissionInput, now: number): Promise<ApprovalSnapshot> {
   const { approval, environment, identity, signal, maxWriteBefore, readDb } = input;
   signal.throwIfAborted();
   if (installation.environmentSha256 !== digest(environment) || identity.roleArn !== environment.webRoleArn ||
@@ -151,15 +152,15 @@ async function verifiedApproval(installation: Installation, input: AdmissionInpu
       snapshot.approvedAt !== approval.approvedAt || snapshot.jobId !== approval.jobId || snapshot.instanceId !== approval.instanceId ||
       snapshot.workspaceId !== approval.workspaceId || snapshot.releaseId !== approval.releaseId ||
       snapshot.reviewSha256 !== approval.reviewSha256 || snapshot.hostname !== approval.hostname) fail();
-  return snapshot.scope;
+  return snapshot;
 }
 
 export async function assertInstalledFirstOpenApproval(installation: Installation, input: AdmissionInput, now: number) {
-  const scope = await verifiedApproval(installation, input, now);
+  const { scope } = await verifiedApproval(installation, input, now);
   const row = await input.readDb.prepare(SELECT_FIRST_ONBOARDING).bind(input.approval.jobId).first<FirstOnboardingReviewRow>();
   input.signal.throwIfAborted();
   const releaseId = (row?.job.payload as { scope?: { releaseId?: unknown } } | null)?.scope?.releaseId;
-  if (!row || row.job.id !== scope.jobId || row.job.status !== "pending" || row.job.attempts !== 0 ||
+  if (!row || row.job.id !== scope.jobId || !isPendingFirstOnboardingAttempt(row.job, true) ||
       row.deployment.id !== scope.deploymentId || row.deployment.planHash !== scope.planHash ||
       row.deployment.configurationHash !== scope.configurationHash || row.deployment.artifactRef !== scope.artifactRef ||
       row.environmentId !== scope.environmentId || row.accountId !== input.environment.account || row.appInstanceId !== scope.appInstanceId ||
@@ -168,20 +169,16 @@ export async function assertInstalledFirstOpenApproval(installation: Installatio
       row.subscriptionActiveAndCurrent !== true || `${row.slug}.${input.environment.tenantDomain}` !== input.approval.hostname) fail();
 }
 
-async function paymentPin(installation: Installation, input: Input) {
+async function paymentPin(installation: Installation, input: Input, approvedPin: FirstOpenPaymentPin | undefined, prewrite = false) {
   const { environment, approval, readDb, signal } = input;
   const { instanceId: appInstanceId, workspaceId, approvedAt } = approval;
   if (installation.tenantPayment.mode === "test") return {
     ...installation.tenantPayment.pin, purpose: "tenant-test-payments", appInstanceId, workspaceId,
   };
-  const pin = await readDb.prepare(`SELECT arn, version_id AS "versionId"
-    FROM public.read_current_tenant_payment_authorization($1, $2, $3)`)
-    .bind(environment.environmentId, workspaceId, approvedAt).first<SecretPin>();
+  const pin = await readFirstOpenPaymentPin(readDb, environment, workspaceId, approvedAt);
   signal.throwIfAborted();
-  const expected = secretPrefix(environment) + "techlong/" + environment.environmentKey + "/tenant-payment/" + workspaceId + "-";
-  if (!pin || typeof pin.arn !== "string" || !pin.arn.startsWith(expected) ||
-      !matches(pin.arn.slice(expected.length), /^[A-Za-z0-9]{6}$/) || !matches(pin.versionId, versionId)) {
-    throw Error("WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED");
+  if (!pin || !approvedPin || pin.arn !== approvedPin.arn || pin.versionId !== approvedPin.versionId) {
+    throw Error(prewrite ? "WEB_FIRST_OPEN_TENANT_PAYMENT_PREWRITE_REQUIRED" : "WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED");
   }
   return { ...pin, purpose: "tenant-live-payments", appInstanceId, workspaceId };
 }
@@ -198,14 +195,16 @@ export function createInstalledFirstOpenProvisioning(installation: Installation,
         writeBefore: input.order.approval.writeBefore });
     },
     async readReviewedInputs(input) {
-      const scope = await verifiedApproval(installation, input, now());
+      const snapshot = await verifiedApproval(installation, input, now());
+      const { scope } = snapshot;
       const reviewed = input.order.review.payload.scope;
       if (scope.deploymentId !== reviewed.deploymentId || scope.appInstanceId !== reviewed.appInstanceId ||
           scope.workspaceId !== reviewed.workspaceId || scope.environmentId !== reviewed.environmentId ||
           scope.planHash !== reviewed.planHash || scope.configurationHash !== reviewed.configurationHash ||
           scope.artifactRef !== reviewed.artifactRef || scope.artifactRef !== input.environment.tenantImage ||
           input.order.approval.writeBefore !== input.maxWriteBefore) fail();
-      const context = await new NeonDeploymentExecutionRepository(input.repositorySql).loadContext(input.order.job);
+      const context = await new NeonDeploymentExecutionRepository(input.repositorySql, undefined, undefined, input.environment)
+        .loadContext(input.order.job);
       input.signal.throwIfAborted();
       const { binding, environment, deployment, subscription, workspace, appInstance, tenantResources, tenantExternalOperation } = context;
       const { templateSha256, parametersSha256, publicSubnetIds, mediaPublicBaseUrl, cleanupPermissionsEvidenceSha256 } = installation.cell;
@@ -219,7 +218,7 @@ export function createInstalledFirstOpenProvisioning(installation: Installation,
           appInstance.id !== scope.appInstanceId || appInstance.workspaceId !== workspaceId || workspace.id !== workspaceId ||
           appInstance.status !== "pending" || workspace.status !== "active" || subscription?.status !== "active" ||
           (!input.existingBinding && (tenantResources || tenantExternalOperation))) fail();
-      await paymentPin(installation, input);
+      await paymentPin(installation, input, snapshot.payment, true);
       const template = await input.readDb.prepare(`SELECT id, status, configuration_schema FROM public.app_instance_template_versions WHERE id = $1`)
         .bind(appInstance.templateVersionId).first<{ id: string; status: string; configuration_schema: unknown }>();
       input.signal.throwIfAborted();
@@ -258,8 +257,8 @@ export function createInstalledFirstOpenProvisioning(installation: Installation,
         verificationSha256: effectiveScopeReadbackSha256 };
     },
     async readCredentialPins(input) {
-      await verifiedApproval(installation, input, now());
-      const payment = await paymentPin(installation, input);
+      const snapshot = await verifiedApproval(installation, input, now());
+      const payment = await paymentPin(installation, input, snapshot.payment);
       const { environment } = input;
       const document = canonicalJson({ version: "techlong/first-open-credential-pins/v1", environmentId: environment.environmentId,
         rdsHost: environment.rds.host, rdsResourceId: environment.rds.resourceId, callerRoleArn: environment.webRoleArn,

@@ -1,14 +1,18 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { checkFoundationPreparationReceipt, foundationOwner } from './foundation-prepare-receipt.mjs'
 import { errorCode, requireState } from './permanent-cli.mjs'
+import { createPreparedNetworkDeletion } from './platform-delete-prepared-network.mjs'
 
 const ownerTag = 'techlong:foundation-owner'
 const globalRegion = 'us-east-1'
-const names = { hostedZone: 'hosted-zone', certificate: 'certificate', trustStore: 'trust-store', rdsCa: 'secret' }
+const names = { hostedZone: 'hosted-zone', certificate: 'certificate', trustStore: 'trust-store', rdsCa: 'secret',
+  vpc: 'vpc', internetGateway: 'internet-gateway' }
+const networkKeys = ['vpc', 'internetGateway']
+const attachmentKey = 'gatewayAttachment'
 const absent = { state: 'absent' }
 const present = (details = {}) => ({ state: 'present', ...details })
 const name = value => typeof value === 'string' ? value.toLowerCase().replace(/\.$/, '') : ''
-const notFound = (error, code) => [code, code + 'Exception'].includes(error.providerCode)
+const notFound = (error, code) => typeof code === 'string' && [code, code + 'Exception'].includes(error.providerCode)
 const presentTags = (tags, owner) => Array.isArray(tags) && tags.filter(tag => tag.Key === ownerTag).length === 1 &&
   tags.some(tag => tag.Key === ownerTag && tag.Value === owner)
 const recordKey = record => `${name(record.Name)}:${record.Type}`
@@ -56,6 +60,8 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
     return collected
   }
 
+  const network = createPreparedNetworkDeletion({ resources, target, owner, request, pages })
+
   async function probe(key) {
     const { id, ownership } = resources[key]
     const own = ownership === 'exclusive'
@@ -63,6 +69,7 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
     const verifyTags = tags => requireState(!own || presentTags(tags, owner), 'FOUNDATION_PREPARED_OWNERSHIP_CHANGED')
     let identityRead = false
     try {
+      if (networkKeys.includes(key)) return await network.probe(key)
       if (key === 'hostedZone') {
         const { HostedZone } = await read('route53', 'get-hosted-zone', { Id: id })
         identityRead = true
@@ -140,6 +147,47 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
     }
   }
 
+  function attachmentObject(after) {
+    const physicalId = resources.internetGateway.id + '/' + resources.vpc.id
+    return { id: 'prepared-foundation:' + attachmentKey, kind: 'internet-gateway-attachment', region: scope.region,
+      physicalId, action: 'detach', ownership: 'exclusive', after, consumers: [],
+      evidence: ['foundation-preparation:' + hash([owner, physicalId])], data: { preparedFoundation: attachmentKey } }
+  }
+
+  async function appendNetwork(prepared, attachments, inventory, observations, stackIds, owned) {
+    const shared = network.eligible.length !== 2 || target.network.applicationRouteTableId ||
+      Object.keys(target.network.gatewayEndpoints ?? {}).length > 0
+    let foreign = []
+    let dependencies = []
+    let unconfirmed = observations.vpc.state === 'unknown' || observations.internetGateway.state === 'unknown'
+    const ownedSubnetIds = owned.filter(item => item.kind === 'subnet').map(item => item.physicalId)
+    if ((!shared || ownedSubnetIds.length) && observations.vpc.state === 'present') {
+      try {
+        dependencies = (await Promise.all([shared ? [] : network.dependencies(), network.subnetConsumers(ownedSubnetIds)])).flat()
+        foreign = dependencies.filter(row => !owned.some(item => item.kind === row.kind && item.physicalId === row.physicalId))
+        for (const row of foreign.filter(row => row.subnetIds?.some(id => ownedSubnetIds.includes(id)))) {
+          inventory.blockers.push({ id: row.kind + ':' + row.physicalId, code: 'FOUNDATION_PREPARED_SUBNET_EXTERNAL_CONSUMER' })
+        }
+      } catch (error) {
+        unconfirmed = true
+        inventory.blockers.push({ id: 'prepared-foundation:network-consumers', code: errorCode(error) })
+      }
+    }
+    const deletable = !shared && !unconfirmed && foreign.length === 0
+    const reason = shared ? 'EXTERNAL_SHARED_RESOURCE' : unconfirmed ? 'UNCONFIRMED_NETWORK_CONSUMERS' :
+      foreign.length ? 'EXTERNAL_NETWORK_CONSUMER' : undefined
+    const vpcConsumers = owned.filter(item => dependencies.some(row => item.kind === row.kind && item.physicalId === row.physicalId))
+    const after = [...new Set([...stackIds, ...vpcConsumers.map(item => item.id)])].sort()
+    const attachment = attachmentObject(after)
+    if (deletable) attachments.push(attachment)
+    prepared.push(object('internetGateway', deletable ? 'delete' : 'retain', deletable ? [...after, attachment.id] : [], reason))
+    prepared.push(object('vpc', deletable ? 'delete' : 'retain', deletable ? [...after, 'prepared-foundation:internetGateway'] : [], reason))
+    if (foreign.length) {
+      inventory.coverage.preparedNetworkExternalConsumers = foreign.map(({ kind, physicalId }) => ({ kind, physicalId }))
+        .sort((a, b) => `${a.kind}/${a.physicalId}`.localeCompare(`${b.kind}/${b.physicalId}`))
+    }
+  }
+
   async function append(inventory, previousObjects = []) {
     const ownedStacks = inventory.objects.filter(item => item.kind === 'stack' && item.action === 'delete' &&
       Object.values(target.stackIds).includes(item.physicalId))
@@ -177,11 +225,14 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
       zoneDeletion ? [...stackIds, ...dns.map(item => item.id)] : [],
       external ? 'EXTERNAL_DNS_RECORDS' : (zoneDeletion ? undefined : 'EXTERNAL_SHARED_RESOURCE')))
     prepared.push(object('rdsCa', 'retain', [], 'SECRET_CONSUMERS_NOT_ENUMERABLE'))
-    for (const item of [...prepared, ...dns]) {
+    const attachments = []
+    if (network) await appendNetwork(prepared, attachments, inventory, observations, stackIds, owned)
+    for (const item of [...prepared, ...dns, ...attachments]) {
       requireState(!inventory.objects.some(other => other.region === item.region && other.physicalId === item.physicalId),
         'FOUNDATION_PREPARED_DUPLICATE_DELETE_CLAIM')
       inventory.objects.push(item)
     }
+    if (inventory.blockers.some(item => item.blocking !== false)) inventory.coverage.complete = false
     inventory.coverage.preparedFoundation = prepared.map(({ id, kind, physicalId, action, ownership, observation }) =>
       ({ id, kind, physicalId, action, ownership, ...(observation && { reason: observation.disposition }) }))
   }
@@ -192,10 +243,15 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
       requireState(resources.hostedZone.ownership === 'exclusive' && resources.certificate.ownership === 'exclusive' &&
         records.some(record => hash(record) === hash(item.data.resourceRecordSet) && recordObject(record, []).id === item.id),
       'FOUNDATION_PREPARED_DNS_RECEIPT_INVALID')
+    } else if (key === attachmentKey) {
+      const expected = network && attachmentObject([])
+      requireState(expected && network.eligible.length === 2 && item.id === expected.id && item.kind === expected.kind &&
+        item.physicalId === expected.physicalId && item.action === expected.action, 'FOUNDATION_PREPARED_RECEIPT_SCOPE_MISMATCH')
     } else {
       requireState(Object.hasOwn(names, key) && item.id === 'prepared-foundation:' + key &&
-        item.kind === names[key] && item.physicalId === resources[key].id &&
-        (item.action === 'retain' || key !== 'rdsCa' && resources[key].ownership === 'exclusive'),
+        item.kind === names[key] && item.physicalId === resources[key]?.id &&
+        (item.action === 'retain' || key !== 'rdsCa' && resources[key].ownership === 'exclusive' &&
+         (!networkKeys.includes(key) || network.eligible.length === 2)),
       'FOUNDATION_PREPARED_RECEIPT_SCOPE_MISMATCH')
     }
     return key
@@ -203,6 +259,10 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
 
   async function observe(item) {
     const key = checkedKey(item)
+    if (key === attachmentKey) {
+      const gateway = await probe('internetGateway')
+      return gateway.state === 'absent' || gateway.state === 'present' && !gateway.attached ? { state: 'detached' } : gateway
+    }
     if (key !== 'validationRecord') {
       const result = await probe(key)
       return result.state === 'present' ? present({ ...(result.records && { recordCount: result.records.length }),
@@ -234,6 +294,12 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
 
   return { append, observe, guardRemove,
     isPrepared: item => Object.hasOwn(item.data ?? {}, 'preparedFoundation'),
-    exclusiveChecks: keys.filter(key => key !== 'rdsCa' && resources[key].ownership === 'exclusive'),
+    handlesRemoval: item => network && [...networkKeys, attachmentKey].includes(item.data?.preparedFoundation),
+    remove(item, options) {
+      checkedKey(item)
+      return network.remove(item, options)
+    },
+    exclusiveChecks: keys.filter(key => key !== 'rdsCa' && resources[key].ownership === 'exclusive' &&
+      (!networkKeys.includes(key) || network.eligible.length === 2)),
   }
 }

@@ -364,7 +364,7 @@ test('the Web-child approval authority rejects foreign ECS task, role and releas
   assert.throws(() => assertEcsFirstOpenRdsApproval(authority, { ...config, environmentKey: first.environmentKey }, approved, now), /AUTHORITY_REQUIRED/);
   let writes = 0;
   const db = { prepare(sql) {
-    assert.match(sql, /job\.payload::jsonb#>'\{scope,environment\}'=\$11::jsonb/);
+    assert.match(sql, /job\.payload::jsonb#>'\{scope,environment\}'=\(\$11::text\)::jsonb/);
     return { bind(...args) { return { async first() {
       if (args[10] !== canonicalJson(second) || writes) return null;
       writes++;

@@ -4,7 +4,21 @@
 
 ## 当前工作：部署工具与租户开通架构独立改造
 
-**当前继续点｜平台部署与租户开通生命周期分离，离线验收通过。** 两套环境中 A 开通失败或退役后，B、C 的业务与管理入口均继续可用，六类资源对调均无越权写入。以生命周期分离变更文档为唯一实施依据。离线任务已收尾，真实 AWS、数据库连接和部署均为零。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit)
+**当前状态｜平台前置网络自动规划，已实现并通过离线验收。** `foundation:prepare` 支持省略整个网络，自动规划两个标准可用区、VPC CIDR 和四段专用子网，按审核预览执行及回填，部署和删除边界复验通过。真实材料保持原样，165 项定向回归及另 4 次复验通过，0 失败。唯一下一步为获批后用真实材料执行新版 `foundation:prepare` 只读预览。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-prepare-network-planning)
+
+以下为本轮前的验收记录。
+
+**当前状态｜ECS 任务分页及租户 TLS 证书恢复修复完成，平台部署与租户开通生命周期分离离线验收通过。** 固定源码及测试后重验 19 组，490 次通过、0 失败、0 跳过、0 取消。加拿大及爱尔兰分别完整开通三单，B 租户分别恢复 101、301 条历史停止任务。唯一继续点为离线验收交付。真实启用须另行授权，T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#tenant-opening-ecs-task-pagination)
+
+**上轮记录｜租户 TLS 证书过期恢复与实际管理接口就绪核验已完成，平台部署与租户开通生命周期分离离线复验通过。** 第 7、8 节重新验收通过，双环境各三单开通及各一次 B 租户过期恢复通过，19 组命令合计 430 次通过、0 失败、0 跳过。本轮停在离线验收完成点。实际启用需另批现有 Web 发布和按单限定的 CloudFormation 事件读取权限。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#tenant-opening-tls-recovery-readiness)
+
+以下为本轮前的前置网络准备记录。
+
+**当前状态｜平台部署前置网络准备，已实现并通过离线验收。** `foundation:prepare` 可准备 VPC 和互联网网关，正式入口验证了续跑、配置回填、部署网络检查及独占资源删除。真实材料保持原样。本轮 AWS、真实数据库、GitHub 推送、部署及资源删除均为零。唯一下一步是获批后使用真实材料执行新版 `foundation:prepare` 只读预览。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-prepare-vpc-igw)
+
+以下为本轮前已完成的检查点。
+
+**当前状态｜平台部署与租户开通生命周期分离，离线验收通过。** 已修复单租户 TLS 证书过期后的受控恢复及数据库替身的建表 CHECK 校验。新增反例、R01–R15、双环境完整开通及两次单租户过期恢复均通过。当前停在本地离线验收完成点，真实云端操作和 T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#tenant-opening-expired-tls-and-ddl)
 
 本次审核只依据生命周期分离变更文档。此前 Sandbox 基础资源准备已单独登记，沿用最后核实状态。 [部署准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
 

@@ -3,6 +3,7 @@ import { Resolver } from 'node:dns/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { checkRdsCaBytes } from '../platform-hosting-v1/rds-ca.mjs'
+import { createFoundationPrepareNetwork } from './foundation-prepare-network.mjs'
 import { foundationOwner } from './foundation-prepare-receipt.mjs'
 import { errorCode } from './permanent-cli.mjs'
 
@@ -120,6 +121,7 @@ export function createFoundationPrepareCloud({
   request, target, prefix = target.prefix ?? target.scope.environment.slice(0, 25),
   loadRegionalCa = loadOfficialRegionalCa,
   resolveNs = hostname => publicDns.resolveNs(hostname), sleep = delay, now = Date.now,
+  networkApproval, networkJournal,
   beforeWrite = async () => {}, afterWrite = async () => {},
 }) {
   const { scope, edge, rds } = target
@@ -455,10 +457,12 @@ export function createFoundationPrepareCloud({
   }
 
   async function discover() {
+    let vpc
     const items = [
       ['hostedZone', zoneField, discoverHostedZone],
       ['certificate', certField, discoverCertificate],
       ['rdsCa', secretField, discoverRdsCa],
+      ['vpc', 'network.vpcId', async () => (vpc = await network.discoverVpc())],
     ]
     const found = await Promise.allSettled(items.map(([, , inspect]) => inspect()))
     const resources = {}
@@ -468,6 +472,14 @@ export function createFoundationPrepareCloud({
       else {
         resources[name] = { disposition: 'blocked', id: null }
         issues.push(discoveryIssue(field, result.reason))
+      }
+    }
+    resources.internetGateway = { disposition: 'blocked', id: null }
+    if (vpc) {
+      try {
+        resources.internetGateway = await network.discoverInternetGateway(vpc)
+      } catch (error) {
+        issues.push(discoveryIssue('network.internetGatewayId', error))
       }
     }
     const manual = Object.values(resources).flatMap(resource => resource.manual ?? [])
@@ -489,5 +501,11 @@ export function createFoundationPrepareCloud({
     return { resources, issues, manual }
   }
 
-  return { discover, ensureHostedZone, ensureCertificate, ensureRdsCa }
+  const network = createFoundationPrepareNetwork({ target, prefix, owner, approval: networkApproval, journal: networkJournal, request, write, until })
+  const discoverNetwork = async () => {
+    const vpc = await network.discoverVpc()
+    return { vpc, internetGateway: await network.discoverInternetGateway(vpc) }
+  }
+  return { discover, ensureHostedZone, ensureCertificate, ensureRdsCa,
+    discoverNetwork, ensureVpc: network.ensureVpc, ensureInternetGateway: network.ensureInternetGateway }
 }

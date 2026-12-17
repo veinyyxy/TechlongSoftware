@@ -1,7 +1,7 @@
 import { CloudFormationClient, DescribeStacksCommand, GetTemplateCommand, ListStackResourcesCommand,
   UpdateStackCommand, type DescribeStacksCommandOutput, type GetTemplateCommandOutput, type ListStackResourcesCommandOutput,
   type UpdateStackCommandOutput } from "@aws-sdk/client-cloudformation";
-import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ECSClient, ListTasksCommand,
+import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ECSClient, ListTasksCommand, type Task,
   type DescribeServicesCommandOutput, type DescribeTaskDefinitionCommandOutput, type DescribeTasksCommandOutput,
   type ListTasksCommandOutput } from "@aws-sdk/client-ecs";
 import { GetSecretValueCommand, PutSecretValueCommand, SecretsManagerClient, type GetSecretValueCommandOutput,
@@ -12,12 +12,14 @@ import type { AwsCredentialIdentityProvider } from "@smithy/types";
 import { canonicalJson, sha256Hex } from "../../lib/deployments/execution/hash.ts";
 import { firstOpenControlAudience } from "../../lib/deployments/execution/control-jwt.ts";
 import { tenantRuntimeSecretJsonKeys } from "../../lib/deployments/cloudformation/tenant-stack.ts";
+import { ecsServiceTaskPageLimit, ecsServiceTaskPageSize, readFirstOpenEcsTaskArns } from "./first-open-ecs-task-list.ts";
 import { firstOpenTenantStackName, isFirstOpenTenantHostname, type FirstOpenEnvironmentScope } from "./first-open-environment.ts";
 import { createFirstOpenHttpsHandler } from "./first-open-https-scope.ts";
 import tenantManagementTls from "./tenant-management-tls.cjs";
 import { prepareTenantManagementTlsRotation, publishTenantManagementTlsRotation,
   type TenantManagementTlsPin, type TenantManagementTlsRotation } from "./tenant-management-tls-rotation.ts";
 import { openTenantTlsExecutionRole, type TenantTlsExecutionRole, type TenantTlsRolePorts } from "./tenant-management-tls-execution-role.ts";
+import { requestTenantTlsManagementProof, requestTenantTlsSourceAdmission } from "./tenant-management-tls-probe-client.ts";
 
 export type TenantManagementTlsAwsPlan = Readonly<{
   environment: FirstOpenEnvironmentScope;
@@ -34,6 +36,16 @@ export type TenantManagementTlsAwsPlan = Readonly<{
   candidateVersionId: string;
   executionRole?: TenantTlsExecutionRole;
 }>;
+
+export type TenantTlsManagementVerifier = (input: {
+  plan: TenantManagementTlsAwsPlan;
+  approvedSha256: string;
+  direction: "activate" | "rollback";
+  versionId: string;
+  fingerprint: string;
+  taskArns: string[];
+  signal: AbortSignal;
+}) => Promise<boolean>;
 
 type Options = { abortSignal: AbortSignal };
 type Command<In, Out> = (command: In, options: Options) => Promise<Out>;
@@ -55,6 +67,7 @@ type Clients = {
 const digest = /^[a-f0-9]{64}$/;
 const version = /^[A-Za-z0-9-]{32,64}$/;
 const stableStack = new Set(["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"]);
+const taskStatuses = new Set(["PROVISIONING", "PENDING", "ACTIVATING", "RUNNING", "DEACTIVATING", "STOPPING", "DEPROVISIONING", "STOPPED", "DELETED"]);
 const runtimeKeys = {
   DATABASE_URL: tenantRuntimeSecretJsonKeys.databaseUrl,
   HMAC_SECRET_KEY: tenantRuntimeSecretJsonKeys.hmacSecretKey,
@@ -141,9 +154,12 @@ export function readTemplateVersion(template: Template) {
 }
 
 export async function openTenantManagementTlsAwsRotation({ plan: input, approvedSha256, credentials, signal, now = Date.now, clients,
-  generate = tenantManagementTls.generateTenantManagementTls }: {
+  generate = tenantManagementTls.generateTenantManagementTls, verifyManagement = requestTenantTlsManagementProof,
+  verifySource = requestTenantTlsSourceAdmission }: {
   plan: TenantManagementTlsAwsPlan; approvedSha256: string; credentials?: AwsCredentialIdentityProvider;
   signal: AbortSignal; now?: () => number; clients?: Clients; generate?: typeof tenantManagementTls.generateTenantManagementTls;
+  verifyManagement?: TenantTlsManagementVerifier;
+  verifySource?: TenantTlsManagementVerifier;
 }) {
   const plan: TenantManagementTlsAwsPlan = structuredClone(input);
   const { environment, previous, candidateVersionId, stackId, serviceArn, instanceId, workspaceId, deploymentId, executionId, hostname } = plan;
@@ -217,7 +233,12 @@ export async function openTenantManagementTlsAwsRotation({ plan: input, approved
     requireScope(!result.NextToken && result.Stacks?.length === 1 && stack?.StackId === stackId &&
       stack.StackName === stackName && stack.RoleARN === environment.cloudFormationRoleArn, "STACK");
     const tags = { AppInstanceId: instanceId, WorkspaceId: workspaceId, CellId: environment.cellKey,
-      DeploymentId: deploymentId, ManagedBy: "techlong-provisioner" };
+      DeploymentId: deploymentId, ManagedBy: "techlong-provisioner", ...(rolePlan && {
+        EnvironmentKey: environment.environmentKey, ProductId: rolePlan.fence.resourceFence.identity.productId,
+        ResourceGeneration: String(rolePlan.fence.resourceFence.generation), ExternalOperationEpoch: String(rolePlan.fence.epoch),
+        ExternalOperationIntent: rolePlan.fence.intent, ExternalOperationMarker: rolePlan.fence.marker,
+        ExternalOperationHash: rolePlan.fence.operationHash,
+      }) };
     const parameters = { AppInstanceId: instanceId, TenantHostname: hostname, FirstOpenExecutionId: executionId,
       TenantRuntimeSecretArn: previous.arn, ImageUri: environment.tenantImage, ClusterName: cluster.split("/").at(-1),
       ...(rolePlan && { TaskExecutionRoleArn: executionRoleArn }) };
@@ -267,44 +288,94 @@ export async function openTenantManagementTlsAwsRotation({ plan: input, approved
       keyEntries.every(([name, field]) => equal(app.secrets?.filter(item => item.name === name),
         [{ name, valueFrom: previous.arn + ":" + field + "::" + definitionVersion }])), "SERVICE_BINDING");
     async function serviceTasks(desiredStatus: "RUNNING" | "STOPPED") {
-      const listed = await sdk.listTasks(new ListTasksCommand({ cluster, serviceName: service!.serviceName, desiredStatus, maxResults: 100 }), options);
-      const arns = listed.taskArns;
-      requireScope(!listed.nextToken && Array.isArray(arns) && arns.length <= 100 && new Set(arns).size === arns.length &&
-        arns.every(arn => withPrefix(arn, ecsPrefix + "task/" + cluster.split("/").at(-1) + "/", /^[a-f0-9]{32}$/)), "TASKS");
-      if (!arns.length) return [];
-      const observed = await sdk.tasks(new DescribeTasksCommand({ cluster, tasks: arns }), options);
-      requireScope(!observed.failures?.length && observed.tasks?.length === arns.length &&
-        new Set(observed.tasks.map(task => task.taskArn)).size === arns.length &&
-        observed.tasks.every(task => arns.includes(task.taskArn ?? "") && task.clusterArn === cluster &&
-          task.group === "service:" + service!.serviceName), "TASKS");
-      return observed.tasks;
+      const scope = { cluster, serviceName: service!.serviceName, desiredStatus, maxResults: ecsServiceTaskPageSize };
+      const ids = await readFirstOpenEcsTaskArns({
+        readPage: nextToken => sdk.listTasks(new ListTasksCommand({ ...scope, ...(nextToken !== undefined && { nextToken }) }), options),
+        taskArnPrefix: ecsPrefix + "task/" + cluster.split("/").at(-1) + "/",
+        pageSize: ecsServiceTaskPageSize, taskLimit: ecsServiceTaskPageLimit * ecsServiceTaskPageSize, signal,
+        invalid: problem => { throw Error("TENANT_MANAGEMENT_TLS_AWS_TASKS" + problem); },
+      });
+      const tasks: Task[] = [];
+      for (let offset = 0; offset < ids.length; offset += ecsServiceTaskPageSize) {
+        const batch = ids.slice(offset, offset + ecsServiceTaskPageSize);
+        const pending = new Set(batch);
+        signal.throwIfAborted();
+        const observed = await sdk.tasks(new DescribeTasksCommand({ cluster, tasks: batch }), options);
+        signal.throwIfAborted();
+        requireScope(!observed.failures?.length && Array.isArray(observed.tasks) && observed.tasks.length === batch.length, "TASKS");
+        for (const task of observed.tasks) {
+          requireScope(pending.delete(task?.taskArn ?? "") && task.clusterArn === cluster && task.group === "service:" + scope.serviceName &&
+            task.desiredStatus === desiredStatus && taskStatuses.has(task.lastStatus ?? "") &&
+            withPrefix(task.taskDefinitionArn ?? "", ecsPrefix + "task-definition/", /^[A-Za-z0-9_-]+:[1-9][0-9]*$/), "TASKS");
+          tasks.push(task);
+        }
+        requireScope(pending.size === 0, "TASKS");
+      }
+      return tasks;
     }
     const [running, stopping] = await Promise.all([serviceTasks("RUNNING"), serviceTasks("STOPPED")]);
+    const runningArns = new Set(running.map(task => task.taskArn));
+    requireScope(stopping.every(task => !runningArns.has(task.taskArn)), "TASKS");
     const previousTasks = running.filter(task => task.taskDefinitionArn !== definitionArn ||
       task.desiredStatus !== "RUNNING" || task.lastStatus !== "RUNNING").length +
       stopping.filter(task => task.lastStatus !== "STOPPED").length;
-    const ready = stableStack.has(current.stack.StackStatus ?? "") && definitionVersion === currentVersion && service.taskDefinition === definitionArn &&
+    const stableDefinition = stableStack.has(current.stack.StackStatus ?? "") && definitionVersion === currentVersion && service.taskDefinition === definitionArn &&
       service.deployments?.length === 1 && service.deployments[0].status === "PRIMARY" &&
-      service.deployments[0].taskDefinition === definitionArn && service.deployments[0].rolloutState === "COMPLETED" &&
+      service.deployments[0].taskDefinition === definitionArn && service.deployments[0].rolloutState === "COMPLETED";
+    const settled = stableDefinition &&
       service.desiredCount === running.length && service.runningCount === running.length && running.length > 0 && service.pendingCount === 0 &&
-      previousTasks === 0 && running.every(task => task.healthStatus !== "UNHEALTHY");
-    return { ...current, ready, previousTasks };
+      previousTasks === 0;
+    const ready = settled && running.every(task => task.healthStatus === "HEALTHY" &&
+      (!task.containers || (task.containers.length === 1 &&
+        task.containers[0].name === "speedfeast-backend" && task.containers[0].healthStatus === "HEALTHY")));
+    // A completed deployment can continue restarting its same pinned task
+    // definition. Corroborate the depleted roster before updating the service.
+    const live = running.filter(task => task.lastStatus === "RUNNING").length;
+    const pending = running.filter(task => task.lastStatus === "PENDING").length;
+    const recoverablePrevious = stableDefinition && Number.isSafeInteger(service.desiredCount) && service.desiredCount! > 0 &&
+      running.length <= service.desiredCount! && service.runningCount === live && service.pendingCount === pending && live + pending === running.length &&
+      running.every(task => task.taskDefinitionArn === definitionArn && task.desiredStatus === "RUNNING") &&
+      stopping.every(task => task.taskDefinitionArn === definitionArn && task.lastStatus === "STOPPED");
+    const stoppedTasks = stopping.map(task => [task.taskArn!, task.taskDefinitionArn!]).sort((a, b) => a[0].localeCompare(b[0]));
+    return { ...current, ready, previousTasks, recoverablePrevious, taskArns: running.map(task => task.taskArn!).sort(), stoppedTasks };
+  }
+
+  const previousExpiry = (material: Record<string, string>) =>
+    tenantManagementTls.inspectTenantManagementTlsRotationSource(material, hostname,
+      { now: now(), fingerprint: previous.managementTlsFingerprintSha256 }).expiresAt;
+  function canPublishFrom(current: Awaited<ReturnType<typeof readWorkload>>, previousExpiresAt?: number) {
+    if (current.currentVersion === previous.versionId && previousExpiresAt !== undefined && previousExpiresAt <= now()) {
+      return Boolean(executionRole && current.recoverablePrevious);
+    }
+    return current.ready;
   }
 
   const pinMatches = (a: TenantManagementTlsPin, b: TenantManagementTlsPin) => a?.arn === b.arn && a.versionId === b.versionId &&
     a.managementTlsFingerprintSha256 === b.managementTlsFingerprintSha256;
+  const readSourceAdmission = (pin: TenantManagementTlsPin, direction: "activate" | "rollback", taskArns: string[]) =>
+    verifySource({ plan, approvedSha256, direction, versionId: pin.versionId,
+      fingerprint: pin.managementTlsFingerprintSha256, taskArns, signal });
   return {
     async readExecutionRoleReceipt() { return executionRole?.receipt(); },
     async prepare() {
       await checkCaller();
       const current = await readWorkload();
-      requireScope(current.currentVersion === previous.versionId && current.ready, "NOT_READY");
-      if (executionRole) requireScope(await executionRole.read() === "previous", "EXECUTION_ROLE_NOT_READY");
+      requireScope(current.currentVersion === previous.versionId && (current.ready || current.recoverablePrevious), "NOT_READY");
+      const initial = await store.read(previous.arn, previous.versionId, signal);
+      requireScope(initial && canPublishFrom(current, previousExpiry(initial.material)), "NOT_READY");
+      if (executionRole) {
+        requireScope(await executionRole.read() === "previous", "EXECUTION_ROLE_NOT_READY");
+        requireScope(await readSourceAdmission(previous, "activate", current.taskArns).catch(() => false), "SOURCE_UNCONFIRMED");
+        const observed = await readWorkload();
+        requireScope(observed.currentVersion === previous.versionId && canPublishFrom(observed, previousExpiry(initial.material)),
+          "NOT_READY");
+      }
       return prepareTenantManagementTlsRotation({ hostname, previous, candidateVersionId, store, signal }, { now, generate });
     },
     async publish(rotation: TenantManagementTlsRotation, direction: "activate" | "rollback") {
       await checkCaller();
-      requireScope(rotation.hostname === hostname && pinMatches(rotation.previous, previous) && rotation.candidate?.arn === previous.arn &&
+      requireScope((direction === "activate" || direction === "rollback") && rotation.hostname === hostname &&
+        pinMatches(rotation.previous, previous) && rotation.candidate?.arn === previous.arn &&
         rotation.candidate.versionId === candidateVersionId && digest.test(rotation.candidate.managementTlsFingerprintSha256), "ROTATION");
       const candidate = await store.read(previous.arn, candidateVersionId, signal);
       requireScope(candidate, "ROTATION");
@@ -313,6 +384,9 @@ export async function openTenantManagementTlsAwsRotation({ plan: input, approved
         typeof initial.material[field] === "string" && initial.material[field] === candidate.material[field]), "ROTATION_BUSINESS_MATERIAL");
       tenantManagementTls.inspectTenantManagementTls(candidate.material, hostname,
         { now: now(), fingerprint: rotation.candidate.managementTlsFingerprintSha256 });
+      if (direction === "rollback") tenantManagementTls.inspectTenantManagementTls(initial.material, hostname,
+        { now: now(), fingerprint: previous.managementTlsFingerprintSha256 });
+      const previousExpiresAt = direction === "activate" ? previousExpiry(initial.material) : undefined;
       const source = direction === "activate" ? "previous" : "candidate";
       const destination = direction === "activate" ? "candidate" : "previous";
       if (executionRole) {
@@ -322,9 +396,14 @@ export async function openTenantManagementTlsAwsRotation({ plan: input, approved
         const version = current.currentVersion === previous.versionId ? "previous" : "candidate";
         requireScope(permission === version || permission === "overlap", "EXECUTION_ROLE_VERSION");
         if (version === source) {
-          if (!current.ready) return "PENDING";
-          const expanded = await executionRole.transition(source, "overlap");
-          if (expanded !== "ready") return expanded === "pending" ? "PENDING" : "UNCONFIRMED";
+          if (!canPublishFrom(current, previousExpiresAt)) return "PENDING";
+          if (permission !== "overlap") {
+            const admitted = await readSourceAdmission(source === "previous" ? previous : rotation.candidate, direction,
+              current.taskArns).catch(() => false);
+            if (!admitted) return "UNCONFIRMED";
+            const expanded = await executionRole.transition(source, "overlap");
+            if (expanded !== "ready") return expanded === "pending" ? "PENDING" : "UNCONFIRMED";
+          }
         }
       }
       const outcome = await publishTenantManagementTlsRotation({
@@ -336,9 +415,17 @@ export async function openTenantManagementTlsAwsRotation({ plan: input, approved
               ready: current.ready, previousTasks: current.previousTasks };
           },
           async publish(next) {
-            const current = await readWorkload();
+            let current = await readWorkload();
             const source = direction === "activate" ? previous : rotation.candidate;
-            requireScope(current.currentVersion === source.versionId && current.ready, "UPDATE_SOURCE");
+            requireScope(current.currentVersion === source.versionId && canPublishFrom(current, previousExpiresAt), "UPDATE_SOURCE");
+            if (executionRole) {
+              requireScope(await readSourceAdmission(source, direction, current.taskArns), "SOURCE_UNCONFIRMED");
+              requireScope(await executionRole.read() === "overlap", "EXECUTION_ROLE_VERSION");
+              const observed = await readWorkload();
+              requireScope(observed.currentVersion === current.currentVersion && observed.definitionArn === current.definitionArn &&
+                canPublishFrom(observed, previousExpiresAt), "UPDATE_SOURCE");
+              current = observed;
+            }
             const template = replaceTemplatePin(current.template, source.versionId, next.versionId);
             const templateBody = canonicalJson(template);
             requireScope(Buffer.byteLength(templateBody) <= 51_200, "TEMPLATE_SIZE");
@@ -354,13 +441,29 @@ export async function openTenantManagementTlsAwsRotation({ plan: input, approved
           },
         },
       }, now);
-      if (!executionRole || outcome === "PENDING" || outcome === "UNCONFIRMED") return outcome;
-      // Independently observe the workload again immediately before narrowing.
-      const current = await readWorkload();
-      const destinationVersion = destination === "previous" ? previous.versionId : candidateVersionId;
-      if (!current.ready || current.currentVersion !== destinationVersion) return "PENDING";
-      const narrowed = await executionRole.transition("overlap", destination);
-      return narrowed === "ready" ? outcome : narrowed === "pending" ? "PENDING" : "UNCONFIRMED";
+      if (outcome === "PENDING" || outcome === "UNCONFIRMED") return outcome;
+      const destinationPin = destination === "previous" ? previous : rotation.candidate;
+      try {
+        const current = await readWorkload();
+        if (!current.ready || current.currentVersion !== destinationPin.versionId) return "PENDING";
+        const { taskArns } = current;
+        // Test the actual management route for all expected tasks before revoking either version.
+        if (!await verifyManagement({ plan, approvedSha256, direction, versionId: destinationPin.versionId,
+          fingerprint: destinationPin.managementTlsFingerprintSha256, taskArns, signal })) return "PENDING";
+        signal.throwIfAborted();
+        const observed = await readWorkload();
+        if (!observed.ready || observed.currentVersion !== current.currentVersion ||
+          observed.definitionArn !== current.definitionArn || !equal(observed.taskArns, taskArns) ||
+          !equal(observed.stoppedTasks, current.stoppedTasks)) return "PENDING";
+        if (executionRole) {
+          const narrowed = await executionRole.transition("overlap", destination);
+          if (narrowed !== "ready") return narrowed === "pending" ? "PENDING" : "UNCONFIRMED";
+          if (await executionRole.read() !== destination) return "UNCONFIRMED";
+        }
+        return outcome;
+      } catch {
+        return "UNCONFIRMED";
+      }
     },
   };
 }

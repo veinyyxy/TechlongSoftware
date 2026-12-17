@@ -80,7 +80,7 @@ function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
   const code = 'PLATFORM_TARGET_FIRST_OPEN'
   const roles = ['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn']
   shape(firstOpen, [...roles, 'cleanupCallerArn', 'tenantImage', 'tenantStackPrefix', 'tenantMediaRolePrefix',
-    'ownershipTableArn', 'baselineBucket', 'controlPublicKey', 'stripePublishableKey', 'stripe', 'installation', 'enabled'], 'firstOpen', code)
+    'ownershipTableArn', 'baselineBucket', 'controlPublicKey', 'stripePublishableKey', 'stripe', 'installation', 'enabled', 'tenantReleaseCandidate'], 'firstOpen', code)
   add(firstOpen?.enabled === undefined || typeof firstOpen.enabled === 'boolean', 'firstOpen.enabled',
     'The opening switch must be a boolean.', 'Set true after supplying the approved environment bindings.', code)
   if (firstOpen?.enabled === true) {
@@ -103,6 +103,14 @@ function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
   add(matches(ecrName, repository) && matches(digest, imageDigest) &&
     firstOpen.tenantImage === `${registry}${repository}@sha256:${imageDigest}`, 'firstOpen.tenantImage',
   'The tenant image has no pinned digest in the target registry.', 'Supply the immutable ECR image URI for this account and region.', code)
+  if (firstOpen?.tenantReleaseCandidate !== undefined) {
+    const candidate = firstOpen.tenantReleaseCandidate
+    add(isRecord(candidate) && candidate.schema === 'techlong/stored-release-candidate/v1' &&
+      matches(digest, candidate.candidateSha256) && candidate.policy?.imageRepository === registry + repository &&
+      candidate.build?.imageRepository === registry + repository,
+    'firstOpen.tenantReleaseCandidate', 'Release candidate does not match the target tenant image repository.',
+    'Supply the reviewed tenant build evidence for this environment.', code)
+  }
   add(firstOpen?.tenantStackPrefix === undefined || matches(/^[A-Za-z][A-Za-z0-9-]{0,103}-$/, firstOpen.tenantStackPrefix),
     'firstOpen.tenantStackPrefix', 'Tenant stack prefix cannot form safe stack names.', 'Use a stack name prefix ending in a hyphen.', code)
   add(firstOpen?.tenantMediaRolePrefix === undefined || matches(/^[A-Za-z][A-Za-z0-9-]{0,30}-$/, firstOpen.tenantMediaRolePrefix),
@@ -219,43 +227,58 @@ function validateEdge(diagnostics, scope, edge, prepare) {
   'Omit the field for a fresh environment or retain the exact historical ARN for retirement.', code)
 }
 
-function validateNetwork(diagnostics, network, region) {
+function validateNetwork(diagnostics, network, region, automatic, allowUnresolvedIds = automatic) {
   const { add, shape } = diagnostics
   const code = 'PLATFORM_TARGET_NETWORK_SCOPE'
-  shape(network, ['vpcId', 'internetGatewayId', 'vpcCidr', 'zones', 'publicSubnets', 'databaseSubnets', 'gatewayEndpoints', 'applicationRouteTableId'],
-    'network', code)
-  add(ec2Id('vpc', network?.vpcId), 'network.vpcId', 'The VPC ID is missing or invalid.', 'Set the ID of an existing VPC in region.', code)
-  add(ec2Id('igw', network?.internetGatewayId), 'network.internetGatewayId', 'The Internet Gateway ID is missing or invalid.',
-    'Set the ID of the Internet Gateway attached to the VPC.', code)
-  const zonesValid = add(Array.isArray(network?.zones) && network.zones.length === 2 && new Set(network.zones).size === 2 &&
-    network.zones.every(zone => typeof zone === 'string' && typeof region === 'string' && zone.startsWith(region) &&
-      /^[a-z]$/.test(zone.slice(region.length))), 'network.zones', 'Two distinct availability zones in region are required.',
-    'Set the two availability zone names for the intended subnets.', code)
-  const parsedRange = (value, maximumPrefix, field) => {
+  shape(network, ['vpcId', 'internetGatewayId', 'vpcCidr', 'zones', 'publicSubnets', 'databaseSubnets', 'gatewayEndpoints',
+    'applicationRouteTableId', 'reservedCidrs'], 'network', code)
+  const unspecified = value => automatic && value == null
+  add((allowUnresolvedIds && network?.vpcId == null) || ec2Id('vpc', network?.vpcId), 'network.vpcId', 'The VPC ID is missing or invalid.',
+    'Use the prepared VPC ID, or let foundation:prepare select it for a new environment.', code)
+  add((allowUnresolvedIds && network?.internetGatewayId == null) || ec2Id('igw', network?.internetGatewayId), 'network.internetGatewayId',
+    'The Internet Gateway ID is missing or invalid.', 'Use the prepared gateway ID, or let foundation:prepare select it for a new environment.', code)
+  const zoneName = zone => typeof zone === 'string' && typeof region === 'string' && zone.startsWith(region) &&
+    /^[a-z]$/.test(zone.slice(region.length))
+  const namedZones = Array.isArray(network?.zones) ? network.zones.filter(zone => zone != null) : []
+  const completeZones = add(unspecified(network?.zones) || (Array.isArray(network?.zones) &&
+    (automatic ? network.zones.length <= 2 : network.zones.length === 2) &&
+    network.zones.every(zone => unspecified(zone) || zoneName(zone)) && new Set(namedZones).size === namedZones.length),
+  'network.zones', 'The availability zones must be distinct standard zones in the target region.',
+  'Supply the reviewed zones, or let foundation:prepare fill missing zones for a new environment.', code) && namedZones.length === 2
+  const parsedRange = (value, maximumPrefix, field, minimumPrefix = 16) => {
     try {
-      return ipv4Range(value, maximumPrefix)
+      return ipv4Range(value, maximumPrefix, minimumPrefix)
     } catch {
-      add(false, field, `The IPv4 CIDR must be aligned and have a prefix between 16 and ${maximumPrefix}.`,
+      add(false, field, `The IPv4 CIDR must be aligned and have a prefix between ${minimumPrefix} and ${maximumPrefix}.`,
         'Supply a valid IPv4 CIDR with all host bits zero.', code)
     }
   }
-  const vpcRange = parsedRange(network?.vpcCidr, 28, 'network.vpcCidr')
+  const vpcRange = unspecified(network?.vpcCidr) ? undefined : parsedRange(network?.vpcCidr, 28, 'network.vpcCidr')
+  const reserves = network?.reservedCidrs ?? []
+  const reserved = add(Array.isArray(reserves), 'network.reservedCidrs', 'Reserved ranges must be an array of IPv4 CIDRs.',
+    'List the ranges that deployment subnets must avoid, or omit the field.', code)
+    ? reserves.map((cidr, i) => parsedRange(cidr, 32, `network.reservedCidrs.${i}`, 0)).filter(Boolean) : []
   const checkedSubnets = []
   for (const [group, maximumPrefix] of [['publicSubnets', 27], ['databaseSubnets', 28]]) {
     const key = `network.${group}`
     const subnets = network?.[group]
-    if (!add(Array.isArray(subnets) && subnets.length === 2, key, 'Exactly two subnet definitions are required.',
-      'Provide a subnet in each selected availability zone.', code)) continue
+    if (unspecified(subnets)) continue
+    if (!add(Array.isArray(subnets) && (automatic ? subnets.length <= 2 : subnets.length === 2), key,
+      'Each subnet group uses two definitions when fully prepared.', 'Supply the reviewed subnets or use foundation:prepare for a new environment.', code)) continue
     for (const [position, subnet] of subnets.entries()) {
+      if (unspecified(subnet)) continue
       const item = `${key}.${position}`
       shape(subnet, ['availabilityZone', 'cidrBlock'], item, code)
-      add(typeof subnet?.availabilityZone === 'string' && (!zonesValid || network.zones.includes(subnet.availabilityZone)) &&
-        !subnets.slice(0, position).some(other => other?.availabilityZone === subnet.availabilityZone), `${item}.availabilityZone`,
+      add(unspecified(subnet?.availabilityZone) || (zoneName(subnet?.availabilityZone) &&
+        (!completeZones || namedZones.includes(subnet.availabilityZone)) &&
+        !subnets.slice(0, position).some(other => other?.availabilityZone === subnet.availabilityZone)), `${item}.availabilityZone`,
       'Each subnet pair must use each configured availability zone once.', 'Set a distinct availability zone from network.zones.', code)
-      const cidr = parsedRange(subnet?.cidrBlock, maximumPrefix, `${item}.cidrBlock`)
+      const cidr = unspecified(subnet?.cidrBlock) ? undefined : parsedRange(subnet?.cidrBlock, maximumPrefix, `${item}.cidrBlock`)
       if (cidr) {
         add(!vpcRange || (cidr.start >= vpcRange.start && cidr.end <= vpcRange.end), `${item}.cidrBlock`, 'The subnet lies outside the VPC CIDR.',
           'Use a subnet CIDR located inside network.vpcCidr.', code)
+        add(reserved.every(range => cidr.start > range.end || cidr.end < range.start), `${item}.cidrBlock`,
+          'The subnet overlaps a reserved CIDR.', 'Use a subnet outside network.reservedCidrs.', code)
         for (const previous of checkedSubnets) {
           add(cidr.start > previous.range.end || cidr.end < previous.range.start, `${item}.cidrBlock`,
             `The subnet overlaps ${previous.field}.`, 'Use a CIDR that does not overlap another subnet.', code)
@@ -278,6 +301,13 @@ function validateNetwork(diagnostics, network, region) {
         'Set the reviewed dedicated application route table ID.', code)
     }
   }
+}
+
+export function validatePreparedNetwork(network, region) {
+  const diagnostics = targetDiagnostics()
+  // Resource discovery can still be pending while the address plan is complete.
+  validateNetwork(diagnostics, network, region, false, true)
+  diagnostics.finish(true)
 }
 
 function validateRds(diagnostics, scope, rds, instanceId, prepare) {
@@ -318,7 +348,15 @@ function normalizePermanentTarget(value, prepare) {
   shape(value, targetKeys, 'target.json', schemaCode)
   add(raw.schema === TARGET_SCHEMA, 'schema', 'The target schema is missing or unsupported.', `Set schema to ${TARGET_SCHEMA}.`, schemaCode)
   add(['install', 'update'].includes(raw.mode), 'mode', 'Choose the deployment mode.', 'Use install for new stacks and update for existing stacks.', schemaCode)
-  const { account, region, environment, principalArn, principalId, prefix, repository, network, edge, rds, roles, stackIds, deletion } = raw
+  const { account, region, environment, principalArn, principalId, prefix, repository, edge, rds, roles, stackIds, deletion } = raw
+  const automaticNetwork = prepare && raw.mode === 'install'
+  let network = automaticNetwork ? raw.network ?? {} : raw.network
+  if (automaticNetwork && isRecord(network)) {
+    network = { ...network }
+    for (const field of ['vpcId', 'internetGatewayId', 'vpcCidr']) {
+      if (Array.isArray(network[field]) && network[field].length === 0) network[field] = null
+    }
+  }
   add(matches(/^\d{12}$/, account), 'account', 'A 12-digit AWS account ID is required.', 'Set the expected account ID as a string.', identityCode)
   add(matches(regionName, region) && !/^(cn|us-gov|us-iso)/.test(region), 'region', 'A commercial AWS region is required.',
     'Set the region where ACM, ELB, and RDS will operate.', identityCode)
@@ -366,7 +404,7 @@ function normalizePermanentTarget(value, prepare) {
     }
   }
   validateEdge(diagnostics, scope, edge, prepare)
-  validateNetwork(diagnostics, network, region)
+  validateNetwork(diagnostics, network, region, automaticNetwork)
   const instanceId = rds?.identifier ?? `${prefix}-control-pg16`
   validateRds(diagnostics, scope, rds, instanceId, prepare)
   const firstOpen = validateFirstOpen(diagnostics, scope, raw.firstOpen, prefix)

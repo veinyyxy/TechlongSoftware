@@ -19,10 +19,44 @@ export function newMockState(overrides = {}) {
   return { writes: [], calls: [], records: [], ...overrides }
 }
 
+export const preparedVpcId = 'vpc-0a000000000000001'
+export const preparedGatewayId = 'igw-0a000000000000001'
+
+export function testVpc(owner, cidr, id, fields = {}) {
+  return { VpcId: id, OwnerId: owner, CidrBlock: cidr, State: 'available', IsDefault: false,
+    CidrBlockAssociationSet: [{ CidrBlock: cidr, CidrBlockState: { State: 'associated' } }],
+    Tags: [], ...fields }
+}
+
+export function testInternetGateway(owner, id, vpcId, fields = {}) {
+  return { InternetGatewayId: id, OwnerId: owner, Tags: [],
+    Attachments: vpcId ? [{ VpcId: vpcId, State: 'available' }] : [], ...fields }
+}
+
+function selectEc2(rows, input, ids, id, filter) {
+  if (input[ids]) {
+    const selected = rows.filter(row => input[ids].includes(row[id]))
+    if (!selected.length) throw denied(id === 'VpcId' ? 'InvalidVpcID.NotFound' : 'InvalidInternetGatewayID.NotFound')
+    return selected
+  }
+  return rows.filter(row => (input.Filters ?? []).every(({ Name, Values }) => {
+    const entries = Name.startsWith('tag:') ? row.Tags?.filter(tag => tag.Key === Name.slice(4)).map(tag => tag.Value) : filter(Name, row)
+    return entries?.some(value => Values.includes(value))
+  }))
+}
+
 export async function createFoundationPrepareOfflineTransport({ target, directory }) {
   const path = join(directory, 'provider-state.json')
   const state = JSON.parse(await readFile(path, 'utf8'))
   const { scope, edge } = target
+  const network = target.network ?? {}
+  state.vpcs ??= network.vpcId ? [testVpc(scope.account, network.vpcCidr, network.vpcId)] : []
+  state.internetGateways ??= network.internetGatewayId
+    ? [testInternetGateway(scope.account, network.internetGatewayId, network.vpcId)] : []
+  state.vpcDns ??= Object.fromEntries(state.vpcs.map(vpc => [vpc.VpcId, { EnableDnsSupport: true, EnableDnsHostnames: true }]))
+  state.routeTables ??= network.applicationRouteTableId ? [{ RouteTableId: network.applicationRouteTableId,
+    VpcId: network.vpcId, Associations: [{ Main: false }],
+    Routes: [{ DestinationCidrBlock: '0.0.0.0/0', GatewayId: network.internetGatewayId, State: 'active' }] }] : []
   const ca = await regionalCa(scope.region)
   const acmArn = `arn:aws:acm:${scope.region}:${scope.account}:certificate/${arnId}`
   const secretArn = name => `arn:aws:secretsmanager:${scope.region}:${scope.account}:secret:${name}-test01`
@@ -42,6 +76,68 @@ export async function createFoundationPrepareOfflineTransport({ target, director
     switch (key) {
       case 'sts:get-caller-identity': return { Account: state.foreignIdentity ? '222222222222' : scope.account,
         Arn: scope.principalArn, UserId: 'AIDATESTEXAMPLE123456' }
+      case 'ec2:describe-availability-zones': {
+        const zones = state.availabilityZones ?? ['a', 'b', 'c', 'd'].map((suffix, index) => ({
+          ZoneName: scope.region + suffix, ZoneId: `test-az${index + 1}`, ZoneType: 'availability-zone',
+          RegionName: state.foreignNetworkRegion ?? scope.region, State: 'available', OptInStatus: 'opt-in-not-required',
+        }))
+        return { AvailabilityZones: input.ZoneNames ? zones.filter(zone => input.ZoneNames.includes(zone.ZoneName)) : zones }
+      }
+      case 'ec2:describe-vpcs': return { Vpcs: selectEc2(state.vpcs, input, 'VpcIds', 'VpcId', (name, row) =>
+        ({ 'cidr-block': [row.CidrBlock], 'owner-id': [row.OwnerId], state: [row.State] })[name]) }
+      case 'ec2:describe-vpc-attribute': {
+        const flags = state.vpcDns[input.VpcId]
+        if (!flags) throw denied('InvalidVpcID.NotFound')
+        const attr = input.Attribute[0].toUpperCase() + input.Attribute.slice(1)
+        assert.ok(Object.hasOwn(flags, attr))
+        return { VpcId: input.VpcId, [attr]: { Value: flags[attr] } }
+      }
+      case 'ec2:describe-subnets': return { Subnets: (state.subnets ?? []).filter(row =>
+        (input.Filters ?? []).every(({ Name, Values }) => Name === 'vpc-id' && Values.includes(row.VpcId))) }
+      case 'ec2:describe-route-tables': {
+        const rows = state.routeTables.filter(row => (!input.RouteTableIds || input.RouteTableIds.includes(row.RouteTableId)) &&
+          (input.Filters ?? []).every(({ Name, Values }) => Name === 'vpc-id' && Values.includes(row.VpcId)))
+        if (input.RouteTableIds && !rows.length) throw denied('InvalidRouteTableID.NotFound')
+        return { RouteTables: rows }
+      }
+      case 'ec2:describe-vpc-peering-connections': return { VpcPeeringConnections: (state.peerings ?? []).filter(row =>
+        (input.Filters ?? []).every(({ Name, Values }) => ({ 'status-code': [row.Status?.Code],
+          'requester-vpc-info.vpc-id': [row.RequesterVpcInfo?.VpcId], 'accepter-vpc-info.vpc-id': [row.AccepterVpcInfo?.VpcId],
+        })[Name]?.some(value => Values.includes(value)))) }
+      case 'ec2:describe-internet-gateways': return { InternetGateways: selectEc2(state.internetGateways, input,
+        'InternetGatewayIds', 'InternetGatewayId', (name, row) => name === 'attachment.vpc-id'
+          ? row.Attachments.map(attachment => attachment.VpcId) : undefined) }
+      case 'ec2:create-vpc': {
+        assert.ok(!state.vpcs.some(row => row.VpcId === preparedVpcId))
+        const vpc = testVpc(scope.account, input.CidrBlock, preparedVpcId,
+          { Tags: input.TagSpecifications.find(row => row.ResourceType === 'vpc').Tags })
+        state.vpcs.push(vpc)
+        state.vpcDns[vpc.VpcId] = { EnableDnsSupport: true, EnableDnsHostnames: false }
+        return { Vpc: vpc }
+      }
+      case 'ec2:modify-vpc-attribute': {
+        const attr = ['EnableDnsSupport', 'EnableDnsHostnames'].filter(key => input[key])
+        assert.equal(attr.length, 1)
+        assert.ok(state.vpcDns[input.VpcId])
+        assert.equal(input[attr[0]].Value, true)
+        state.vpcDns[input.VpcId][attr[0]] = true
+        return {}
+      }
+      case 'ec2:create-internet-gateway': {
+        assert.ok(!state.internetGateways.some(row => row.InternetGatewayId === preparedGatewayId))
+        const gateway = testInternetGateway(scope.account, preparedGatewayId, null,
+          { Tags: input.TagSpecifications.find(row => row.ResourceType === 'internet-gateway').Tags })
+        state.internetGateways.push(gateway)
+        return { InternetGateway: gateway }
+      }
+      case 'ec2:attach-internet-gateway': {
+        const gateway = state.internetGateways.find(row => row.InternetGatewayId === input.InternetGatewayId)
+        assert.ok(state.vpcs.some(row => row.VpcId === input.VpcId))
+        assert.ok(gateway && gateway.Attachments.length === 0)
+        assert.ok(!state.internetGateways.some(row => row.Attachments.some(attachment => attachment.VpcId === input.VpcId)))
+        gateway.Attachments = [{ VpcId: input.VpcId, State: 'available' }]
+        return {}
+      }
       case 'route53:list-hosted-zones-by-name': return { HostedZones: state.zone ? state.ambiguousZone ?
         [state.zone, { ...state.zone, Id: '/hostedzone/ZDUPLICATE' }] : [state.zone] : [] }
       case 'route53:get-hosted-zone':
@@ -101,6 +197,14 @@ export async function createFoundationPrepareOfflineTransport({ target, director
       state.calls.push(key)
       if (!/^(list|get|describe|head)-/.test(action)) state.writes.push(key)
       try {
+        if (key === 'ec2:describe-vpcs' && !input.VpcIds && state.appearVpcOnInventory) {
+          if (--state.appearVpcOnInventory.remaining === 0) {
+            const { vpc } = state.appearVpcOnInventory
+            state.vpcs.push(vpc)
+            state.vpcDns[vpc.VpcId] = { EnableDnsSupport: true, EnableDnsHostnames: true }
+            delete state.appearVpcOnInventory
+          }
+        }
         if (state.denyOnce === key) {
           delete state.denyOnce
           throw denied('AccessDeniedException')

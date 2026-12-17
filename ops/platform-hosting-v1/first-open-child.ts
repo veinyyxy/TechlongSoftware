@@ -19,6 +19,13 @@ type Options = Omit<FirstOpenPrepareOptions, "env" | "signal"> & {
   run?: typeof runPreparedFirstOpenWebChild;
   materialize?: ClaimedFirstOpenMaterializer;
   installationProvisioning?: FirstOpenInstallationProvisioning;
+  installationIo?: {
+    media?: Parameters<typeof createInstalledFirstOpenProvisioning>[2];
+    execution?: Parameters<typeof createInstalledFirstOpenProvisioning>[3];
+    observeCleanupPermissions?: Parameters<typeof createInstalledFirstOpenProvisioning>[4];
+    credentials?: Parameters<typeof bindFirstOpenInstallationProvisioning>[2];
+    orderSessionClient?: NonNullable<Parameters<typeof assumeFirstOpenOrderSession>[1]>["client"];
+  };
 };
 
 /** Production CLI supplies only args. The optional ports support locally
@@ -28,7 +35,8 @@ export async function runFirstOpenWebChildCommand(args: readonly string[], optio
     throw Error("WEB_FIRST_OPEN_CHILD_SCOPE");
   }
   const { env = process.env, signal: suppliedSignal, verifyImage = checkFirstOpenImageDependencies,
-    run = runPreparedFirstOpenWebChild, createResources, createAdmission, materialize: suppliedMaterializer, installationProvisioning, ...ports } = options;
+    run = runPreparedFirstOpenWebChild, createResources, createAdmission, materialize: suppliedMaterializer,
+    installationProvisioning, installationIo, ...ports } = options;
   const interrupted = new AbortController();
   const signals = [interrupted.signal, AbortSignal.timeout(3_600_000)];
   if (suppliedSignal) signals.push(suppliedSignal);
@@ -62,13 +70,16 @@ export async function runFirstOpenWebChildCommand(args: readonly string[], optio
     const installed = hasInstalledMaterial || !overrides ? readFirstOpenInstallation(env, readFirstOpenEnvironment(env)) : undefined;
     const bindResources = createResources ?? createFirstOpenRdsResourceFactory(env,
       { now: ports.now, tenantExecutionRoleBoundaryArn: installed?.tenantExecutionRoleBoundaryArn }, "web_child");
-    const provisioning = installed ? createInstalledFirstOpenProvisioning(installed, now) : installationProvisioning;
+    const provisioning = installed ? createInstalledFirstOpenProvisioning(installed, now, installationIo?.media,
+      installationIo?.execution, installationIo?.observeCleanupPermissions) : installationProvisioning;
     const materialize = provisioning ?
-      bindFirstOpenInstallationProvisioning(provisioning, environment => readBoundRdsCa(env, environment.region)) :
+      bindFirstOpenInstallationProvisioning(provisioning, environment => readBoundRdsCa(env, environment.region), installationIo?.credentials) :
       suppliedMaterializer;
     if (materialize && (!bindResources || createAdmission)) throw Error("WEB_FIRST_OPEN_PROVISIONING_SCOPE");
     const admission = materialize && bindResources ? createFirstOpenClaimedResourceAdmission({ materialize, bindResources,
-      ...(installed && { scopeOrderIdentity: assumeFirstOpenOrderSession }) }) : createAdmission;
+      ...(installed && { scopeOrderIdentity: installationIo?.orderSessionClient ?
+        (input: Parameters<typeof assumeFirstOpenOrderSession>[0]) => assumeFirstOpenOrderSession(input,
+          { now, client: installationIo.orderSessionClient }) : assumeFirstOpenOrderSession }) }) : createAdmission;
     const admit: FirstOpenPrepareOptions["createAdmission"] = installed && admission ? async input => {
       await assertInstalledFirstOpenApproval(installed, input, now());
       return admission(input);

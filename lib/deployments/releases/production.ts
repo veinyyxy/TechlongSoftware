@@ -130,9 +130,11 @@ export interface RegistryReadback {
 /** Accept only actual ECR BatchGetImage original bytes, not a publisher's success boolean.
  * Config digest, single-platform manifest digest and OCI-index digest stay distinct. */
 export type RegistryBuildTarget = Pick<ReleaseBuildCandidate, "imageRepository" | "imageConfigDigest" | "validUntil">;
-export async function verifyRegistryBuild(candidate: RegistryBuildTarget, readback: RegistryReadback, now: number) {
+type RegistryVerificationOptions = { existingCatalogOnly?: true };
+export async function verifyRegistryBuild(candidate: RegistryBuildTarget, readback: RegistryReadback, now: number,
+  { existingCatalogOnly }: RegistryVerificationOptions = {}) {
   must(digest(candidate.imageConfigDigest) &&
-    Number.isSafeInteger(candidate.validUntil) && now < candidate.validUntil &&
+    Number.isSafeInteger(candidate.validUntil) && (existingCatalogOnly || now < candidate.validUntil) &&
     Number.isSafeInteger(now) && Number.isSafeInteger(readback.observedAt) && readback.observedAt <= now &&
     now < readback.observedAt + RELEASE_SNAPSHOT_MAX_AGE_MS, "RELEASE_REGISTRY_FACTS_REJECTED");
   const match = /^(\d{12})\.dkr\.ecr\.([a-z]{2}-[a-z]+-\d)\.amazonaws\.com\/(.+)$/.exec(candidate.imageRepository);
@@ -161,9 +163,10 @@ export async function verifyRegistryBuild(candidate: RegistryBuildTarget, readba
   return { manifestDigest: root.imageId.imageDigest, platformDigest: platform.imageId.imageDigest };
 }
 
-export async function verifyPublishedRelease(candidate: ReleaseBuildCandidate, readback: RegistryReadback, now: number): Promise<SoftwareRelease> {
+export async function verifyPublishedRelease(candidate: ReleaseBuildCandidate, readback: RegistryReadback, now: number,
+  options?: RegistryVerificationOptions): Promise<SoftwareRelease> {
   must(candidate.status === "candidate" && candidate.executionAuthorized === false, "RELEASE_REGISTRY_FACTS_REJECTED");
-  const digests = await verifyRegistryBuild(candidate, readback, now), imageProof = { candidate, ...digests };
+  const digests = await verifyRegistryBuild(candidate, readback, now, options), imageProof = { candidate, ...digests };
   return { id: candidate.id, productId: candidate.productId, component: "tenant_api", version: candidate.version, status: "ecr_verified",
     source: { repository: candidate.source.repository, commit: candidate.source.commit, buildRunId: candidate.source.buildRunId,
       buildAttempt: candidate.source.buildAttempt, artifactSha256: candidate.source.artifactSha256 },
@@ -174,8 +177,8 @@ export async function verifyPublishedRelease(candidate: ReleaseBuildCandidate, r
 /** Read-only adapter over the existing fixed ecr:BatchGetImage metadata port. At most two reads.
  * The root digest is from separately trusted publication evidence, never a mutable tag. */
 export async function readRegistryBuild(candidate: RegistryBuildTarget, manifestDigest: string,
-  api: Pick<ReleaseMetadataApi, "read">, now: () => number) {
-  must(digest(manifestDigest) && now() < candidate.validUntil, "RELEASE_REGISTRY_REFERENCE_REJECTED");
+  api: Pick<ReleaseMetadataApi, "read">, now: () => number, options?: RegistryVerificationOptions) {
+  must(digest(manifestDigest) && (options?.existingCatalogOnly || now() < candidate.validUntil), "RELEASE_REGISTRY_REFERENCE_REJECTED");
   const target = /^(\d{12})\.dkr\.ecr\.([a-z]{2}-[a-z]+-\d)\.amazonaws\.com\/(.+)$/.exec(candidate.imageRepository);
   must(target, "RELEASE_REGISTRY_REPOSITORY_REJECTED");
   const read = (value: string) => api.read<RegistryReadback["root"]>("ecr", "batch-get-image", {
@@ -190,11 +193,11 @@ export async function readRegistryBuild(candidate: RegistryBuildTarget, manifest
   if (children) must(children.length === 1 && digest(children[0].digest), "RELEASE_REGISTRY_PLATFORM_REJECTED");
   const platform = children ? await read(children[0].digest) : undefined;
   const readback = { observedAt: now(), root, platform };
-  return { readback, digests: await verifyRegistryBuild(candidate, readback, now()) };
+  return { readback, digests: await verifyRegistryBuild(candidate, readback, now(), options) };
 }
 
 export async function readPublishedRelease(candidate: ReleaseBuildCandidate, manifestDigest: string,
-  api: Pick<ReleaseMetadataApi, "read">, now: () => number): Promise<SoftwareRelease> {
-  const result = await readRegistryBuild(candidate, manifestDigest, api, now);
-  return verifyPublishedRelease(candidate, result.readback, now());
+  api: Pick<ReleaseMetadataApi, "read">, now: () => number, options?: RegistryVerificationOptions): Promise<SoftwareRelease> {
+  const result = await readRegistryBuild(candidate, manifestDigest, api, now, options);
+  return verifyPublishedRelease(candidate, result.readback, now(), options);
 }

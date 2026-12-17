@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
+import { DescribeSecretCommand, GetSecretValueCommand, SecretsManagerClient, type DescribeSecretCommandOutput } from "@aws-sdk/client-secrets-manager";
 import { GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
 import type { TenantExternalOperationFence } from "../../lib/deployments/execution/contracts.ts";
 import { FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE } from "../../lib/deployments/execution/first-open-shared-rds.mjs";
@@ -33,10 +33,11 @@ type Input = {
   /** Supply the independently verified CA for the configured RDS region. */
   readCa(signal: AbortSignal): Promise<string>;
 };
-type ReadSecret = (pin: FixedPin, signal: AbortSignal) => Promise<{
+type ReadSecret = (pin: FixedPin & { versionStage?: "AWSCURRENT" }, signal: AbortSignal) => Promise<{
   ARN?: string; VersionId?: string; SecretString?: string; SecretBinary?: Uint8Array;
 }>;
 type ReadCaller = (signal: AbortSignal) => Promise<{ Account?: string; Arn?: string }>;
+type ReadPaymentMetadata = (pin: FixedPin, signal: AbortSignal) => Promise<DescribeSecretCommandOutput>;
 const rolePattern = /^(?!(?:pg_|rds_|tenant_))[a-z][a-z0-9_]{0,62}$/;
 const pinTail = /^[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$/;
 
@@ -104,7 +105,8 @@ function bootstrapLogin(raw: unknown, env: FirstOpenEnvironmentScope, role: stri
 /** Read existing, exact Secret versions under one independently checked claim. */
 export function createFirstOpenReviewedCredentialSources({ environment, identity, fence: supplied, pins: suppliedPins, assertClaim,
   assertPaymentAuthorization, readCa }: Input,
-  { readSecret, readCaller }: { readSecret?: ReadSecret; readCaller?: ReadCaller } = {}) {
+  { readSecret, readCaller, readPaymentMetadata }: { readSecret?: ReadSecret; readCaller?: ReadCaller;
+    readPaymentMetadata?: ReadPaymentMetadata } = {}) {
   const fence = structuredClone(supplied);
   const target = structuredClone(environment);
   assertTenantResourceFence(fence.resourceFence);
@@ -118,13 +120,35 @@ export function createFirstOpenReviewedCredentialSources({ environment, identity
   }
   const pins = checkedPins(suppliedPins, target, fence);
   const paymentMode = pins.payment.purpose === "tenant-live-payments" ? "live" : "test";
-  if (paymentMode === "live" && !assertPaymentAuthorization) fail("PAYMENT_AUTHORIZATION");
+  if (paymentMode === "live" && (!assertPaymentAuthorization || readSecret && !readPaymentMetadata)) fail("PAYMENT_AUTHORIZATION");
+  const describe: ReadPaymentMetadata = readPaymentMetadata ?? (async (pin, signal) => {
+    const endpoint = `https://secretsmanager.${target.region}.amazonaws.com`;
+    const client = new SecretsManagerClient({ region: target.region, credentials: identity.credentials, endpoint,
+      maxAttempts: 1, requestHandler: createFirstOpenHttpsHandler(endpoint, "official", target.region) });
+    try { return await client.send(new DescribeSecretCommand({ SecretId: pin.arn }), { abortSignal: signal }); }
+    finally { client.destroy(); }
+  });
   async function checkPaymentAuthorization(signal: AbortSignal) {
-    if (paymentMode === "live") await assertPaymentAuthorization!(signal);
+    if (paymentMode !== "live") return;
+    await assertClaim(signal);
+    await assertPaymentAuthorization!(signal);
+    const { arn, versionId } = pins.payment;
+    try {
+      const metadata = await describe({ arn, versionId }, signal);
+      signal.throwIfAborted();
+      const current = Object.entries(metadata.VersionIdsToStages ?? {}).filter(([, stages]) => stages.includes("AWSCURRENT"));
+      const versionTags = metadata.Tags?.filter(tag => tag.Key === "AuthorizedVersionId");
+      if (metadata.ARN !== arn || metadata.DeletedDate !== undefined || current.length !== 1 || current[0][0] !== versionId ||
+        versionTags?.length !== 1 || versionTags[0].Value !== versionId) throw Error();
+    } catch {
+      signal.throwIfAborted();
+      throw Error("WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED");
+    }
   }
   const load = readSecret ?? (() => {
     const send = createFirstOpenPrivateSecretReader(identity, "official", target.region);
-    return (pin: FixedPin, signal: AbortSignal) => send(new GetSecretValueCommand({ SecretId: pin.arn, VersionId: pin.versionId }), signal);
+    return (pin: Parameters<ReadSecret>[0], signal: AbortSignal) => send(new GetSecretValueCommand({ SecretId: pin.arn,
+      VersionId: pin.versionId, ...(pin.versionStage && { VersionStage: pin.versionStage }) }), signal);
   })();
   const caller = readCaller ?? (() => {
     const endpoint = `https://sts.${target.region}.amazonaws.com`;
@@ -133,7 +157,7 @@ export function createFirstOpenReviewedCredentialSources({ environment, identity
     return (signal: AbortSignal) => sts.send(new GetCallerIdentityCommand({}), { abortSignal: signal });
   })();
   let verifiedCaller = false;
-  async function read(pin: FixedPin, signal: AbortSignal): Promise<Record<string, unknown>> {
+  async function read(pin: FixedPin, signal: AbortSignal, versionStage?: "AWSCURRENT"): Promise<Record<string, unknown>> {
     signal.throwIfAborted();
     await assertClaim(signal);
     signal.throwIfAborted();
@@ -150,7 +174,7 @@ export function createFirstOpenReviewedCredentialSources({ environment, identity
       await assertClaim(signal);
     }
     try {
-      const response = await load({ arn: pin.arn, versionId: pin.versionId }, signal);
+      const response = await load({ arn: pin.arn, versionId: pin.versionId, ...(versionStage && { versionStage }) }, signal);
       signal.throwIfAborted();
       if (response.ARN !== pin.arn || response.VersionId !== pin.versionId || response.SecretBinary !== undefined ||
           typeof response.SecretString !== "string" || Buffer.byteLength(response.SecretString) > 65_536) fail("READ");
@@ -169,7 +193,8 @@ export function createFirstOpenReviewedCredentialSources({ environment, identity
       if (canonicalJson(input.fence) !== canonicalJson(fence.resourceFence) ||
           canonicalJson(input.externalFence) !== canonicalJson(fence)) fail("PAYMENT_SCOPE");
       await checkPaymentAuthorization(input.signal);
-      const { stripe_secret_key, stripe_webhook_secret } = await read(pins.payment, input.signal);
+      const { stripe_secret_key, stripe_webhook_secret } = await read(pins.payment, input.signal,
+        paymentMode === "live" ? "AWSCURRENT" : undefined);
       await checkPaymentAuthorization(input.signal);
       if (typeof stripe_secret_key !== "string" || !new RegExp(`^sk_${paymentMode}_[A-Za-z0-9]{16,256}$`).test(stripe_secret_key) ||
           typeof stripe_webhook_secret !== "string" || !/^whsec_[A-Za-z0-9]{16,256}$/.test(stripe_webhook_secret)) fail("PAYMENT");

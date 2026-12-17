@@ -75,7 +75,7 @@ const CLAIM_LIFECYCLE_WEB_CHILD_APPROVED = CLAIM_WEB_CHILD_APPROVED.replace("WHE
     JOIN subscription_purchase_orders purchase ON purchase.id = opened.purchase_order_id
     JOIN payment_records payment ON payment.id = purchase.payment_record_id AND payment.workspace_id = purchase.workspace_id
       AND payment.subscription_id = purchase.subscription_id
-    WHERE opened.binding_version = '${LIFECYCLE_FIRST_OPEN_VERSION}' AND opened.environment_id = $14
+    WHERE opened.binding_version = '${LIFECYCLE_FIRST_OPEN_VERSION}' AND opened.superseded_at IS NULL AND opened.environment_id = $14
     AND opened.environment_binding_sha256 = $27
     AND opened.approved_scope = jsonb_build_object('jobId', $1::text, 'workspaceId', $11::text, 'deploymentId', $5::text,
       'appInstanceId', $10::text, 'environmentId', $14::text, 'planHash', $8::jsonb->>'planHash',
@@ -88,11 +88,16 @@ const CLAIM_LIFECYCLE_WEB_CHILD_APPROVED = CLAIM_WEB_CHILD_APPROVED.replace("WHE
     AND payment.provider_payment_id = purchase.provider_payment_id
     AND opened.id = $2`)
   .replace("FOR SHARE OF opened, actor", "FOR SHARE OF opened, actor, ordered, purchase, payment")
+  .replace("status='running',attempts=1", "status='running',attempts=j.attempts+1")
+  .replace("j.attempts=0 AND j.max_attempts=1", "j.attempts=j.max_attempts-1 AND j.max_attempts BETWEEN 1 AND 20")
   .replace("AND EXISTS (SELECT 1 FROM approval)", "AND e.admission_state = 'open' AND EXISTS (SELECT 1 FROM approval)");
 const WRITE_WEB_CHILD_EVENT = WRITE_EVENT.replace(
   "opened.dispatch_task_arn = $3", "opened.dispatch_kind = 'web_child' AND opened.dispatch_host_task_arn = $3")
   .replace("opened.dispatch_task_definition_arn = $10",
     "opened.dispatch_host_task_definition_arn = $10 AND opened.dispatch_child_pid = $11 AND opened.dispatch_child_token_sha256 = $12");
+const WRITE_LIFECYCLE_WEB_CHILD_EVENT = WRITE_WEB_CHILD_EVENT.replace(
+  "job.attempts = 1 AND job.max_attempts = 1",
+  "opened.superseded_at IS NULL AND job.attempts = job.max_attempts AND job.max_attempts BETWEEN 1 AND 20");
 
 const stepSequence = { database_initialization: 4, api_deployment: 6, self_check: 8 } as const;
 
@@ -151,11 +156,12 @@ export function createEcsFirstOpenControlPorts(input: TaskPortInputs): Omit<EcsF
       async record(approval, job, event) {
         signal?.throwIfAborted();
         const sequence = stepSequence[event.step] + (event.status === "started" ? 0 : 1);
-        const updated = await db.prepare(child ? WRITE_WEB_CHILD_EVENT : WRITE_EVENT).bind(approval.executionId, job.id, taskArn, job.leaseToken,
+        const statement = approvalLifecycle ? WRITE_LIFECYCLE_WEB_CHILD_EVENT : child ? WRITE_WEB_CHILD_EVENT : WRITE_EVENT;
+        const updated = await db.prepare(statement).bind(approval.executionId, job.id, taskArn, job.leaseToken,
           approval.writeBefore, sequence, event.step, event.status, event.errorCode ?? null, taskDefinitionArn, ...childArgs).first();
         if (!updated) throw Error("ECS_FIRST_OPEN_PROGRESS_UNCONFIRMED");
       },
-      complete: createEcsFirstOpenCompletion({ db, readDb, child, signal }),
+      complete: createEcsFirstOpenCompletion({ db, readDb, child, signal, approvalLifecycle }),
     },
   };
 }

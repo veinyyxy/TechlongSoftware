@@ -197,11 +197,16 @@ SELECT x.id,11,'activation',$2,${clockMs},$3 FROM public.first_open_executions x
 ${runningActivation}
 WHERE x.id=$1 ON CONFLICT DO NOTHING RETURNING execution_id AS "executionId"`;
 
-const webChildCompletion = (sql: string) => sql.replace("x.dispatch_task_arn IS NOT NULL",
-  `x.dispatch_kind='web_child' AND x.dispatch_host_task_arn=i.req#>>'{child,taskArn}'
+const webChildCompletion = (sql: string, approvalLifecycle?: true) => {
+  const bound = sql.replace("x.dispatch_task_arn IS NOT NULL",
+    `x.dispatch_kind='web_child' AND x.dispatch_host_task_arn=i.req#>>'{child,taskArn}'
     AND x.dispatch_host_task_definition_arn=i.req#>>'{child,taskDefinitionArn}'
     AND x.dispatch_child_token_sha256=i.req#>>'{child,tokenSha256}'
     AND x.dispatch_child_pid=(i.req#>>'{child,pid}')::integer`);
+  return approvalLifecycle ? bound
+    .replace("j.attempts=1 AND j.max_attempts=1", "x.superseded_at IS NULL AND j.attempts=j.max_attempts AND j.max_attempts BETWEEN 1 AND 20")
+    .replace("o.created_by_attempt=1", "o.created_by_attempt=j.attempts") : bound;
+};
 const MARK_WEB_CHILD_ACTIVATION_FAILURE = MARK_ACTIVATION_FAILURE.replace("WHERE x.id=$1", `WHERE x.id=$1
   AND x.dispatch_token=x.id AND x.dispatch_outcome='acknowledged' AND x.dispatch_kind='web_child'
   AND x.dispatch_host_task_arn=$4 AND x.dispatch_host_task_definition_arn=$5
@@ -262,14 +267,14 @@ async function completionRequest(input: EcsFirstOpenCompletionInput, child?: Web
 
 /** Each write is autocommitted. If the activation write or fresh readback is
  * uncertain, retain the exact execution and record an unconfirmed result. */
-export function createEcsFirstOpenCompletion({ db, readDb, child, signal }: {
-  db: ApplicationDatabase; readDb: ApplicationDatabase; child?: WebChildFirstOpenReceipt; signal?: AbortSignal;
+export function createEcsFirstOpenCompletion({ db, readDb, child, signal, approvalLifecycle }: {
+  db: ApplicationDatabase; readDb: ApplicationDatabase; child?: WebChildFirstOpenReceipt; signal?: AbortSignal; approvalLifecycle?: true;
 }) {
   if (db === readDb) throw Error("ECS_FIRST_OPEN_FRESH_READ_CONNECTION_REQUIRED");
-  const startSql = child ? webChildCompletion(START_ACTIVATION) : START_ACTIVATION;
-  const commitSql = child ? webChildCompletion(COMPLETE_ECS_FIRST_OPEN) : COMPLETE_ECS_FIRST_OPEN;
-  const readSql = child ? webChildCompletion(READ_ECS_FIRST_OPEN_COMPLETION) : READ_ECS_FIRST_OPEN_COMPLETION;
-  const confirmSql = child ? webChildCompletion(CONFIRM_ACTIVATION) : CONFIRM_ACTIVATION;
+  const startSql = child ? webChildCompletion(START_ACTIVATION, approvalLifecycle) : START_ACTIVATION;
+  const commitSql = child ? webChildCompletion(COMPLETE_ECS_FIRST_OPEN, approvalLifecycle) : COMPLETE_ECS_FIRST_OPEN;
+  const readSql = child ? webChildCompletion(READ_ECS_FIRST_OPEN_COMPLETION, approvalLifecycle) : READ_ECS_FIRST_OPEN_COMPLETION;
+  const confirmSql = child ? webChildCompletion(CONFIRM_ACTIVATION, approvalLifecycle) : CONFIRM_ACTIVATION;
   return async function complete(input: EcsFirstOpenCompletionInput): Promise<EcsFirstOpenCompletionResult> {
     const { approval, job, review } = input;
     const executionId = approval.executionId;
@@ -300,10 +305,11 @@ export function createEcsFirstOpenCompletion({ db, readDb, child, signal }: {
       if (!payload) return { outcome: await mark("failed") };
       signal?.throwIfAborted();
       const committed = await db.prepare(commitSql).bind(payload, job.leaseToken)
-        .first<{ instanceId: string; committed: number }>();
-      if (!committed) return { outcome: await mark("failed") };
-      if (committed.instanceId !== approval.instanceId || committed.committed !== 1) return { outcome: await mark("unknown") };
+        .first<{ instanceId: string; committed: number }>().catch(() => undefined);
+      if (committed === null) return { outcome: await mark("failed") };
 
+      // The exact committed-state query can establish success even if the
+      // write reply was lost. The durable intent never permits a resend.
       signal?.throwIfAborted();
       const readback = await readDb.prepare(readSql).bind(payload)
         .first<{ instanceId: string; revision: number | string }>();

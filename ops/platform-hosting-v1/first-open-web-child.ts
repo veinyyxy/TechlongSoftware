@@ -116,6 +116,7 @@ export function createFirstOpenWebReviewBinding(environment: Env) {
     if (environment.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED !== "true") return undefined;
     const scope = readFirstOpenEnvironment(environment);
     const installation = readFirstOpenInstallation(environment, scope);
-    return (review: FirstOnboardingReview) => assertInstalledFirstOpenReview(installation, scope, review, Date.now());
+    return Object.assign((review: FirstOnboardingReview) => assertInstalledFirstOpenReview(installation, scope, review, Date.now()),
+      { tenantPaymentMode: installation.tenantPayment.mode });
   };
 }

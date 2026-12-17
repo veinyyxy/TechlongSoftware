@@ -68,7 +68,8 @@ export async function prepareTenantManagementTlsRotation(input: {
   signal.throwIfAborted();
   if (!validPin(previous) || !versionPattern.test(candidateVersionId) || previous.versionId === candidateVersionId) fail("PLAN");
   const prior = checkVersion(await readVersion(store, previous.arn, previous.versionId, signal), previous.arn, previous.versionId);
-  tenantManagementTls.inspectTenantManagementTls(prior.material, hostname, { now: now(), fingerprint: previous.managementTlsFingerprintSha256 });
+  tenantManagementTls.inspectTenantManagementTlsRotationSource(prior.material, hostname,
+    { now: now(), fingerprint: previous.managementTlsFingerprintSha256 });
   let found = await readVersion(store, previous.arn, candidateVersionId, signal);
   if (!found) {
     const replacement = await generate(hostname, { signal });

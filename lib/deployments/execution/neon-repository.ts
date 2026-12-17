@@ -102,6 +102,7 @@ function tenantStableStem(value: string): string {
 
 async function assertStableTenantResourceIdentity(
   identity: TenantResourceIdentity,
+  firstOpenEnvironment?: FirstOpenEnvironmentScope,
 ): Promise<void> {
   const stableIdentityHash = await sha256Hex({
     appInstanceId: identity.appInstanceId,
@@ -112,12 +113,14 @@ async function assertStableTenantResourceIdentity(
   });
   const token = `${tenantStableStem(identity.appInstanceId)}_${stableIdentityHash.slice(0, 10)}`;
   const postgresIdentifier = /^[a-z][a-z0-9_]{2,62}$/;
+  const environmentKey = firstOpenEnvironment?.environmentKey ?? "sandbox";
   if (
     identity.schemaVersion !== 1 ||
     identity.stableIdentityHash !== stableIdentityHash ||
+    (firstOpenEnvironment && (identity.environmentId !== firstOpenEnvironment.environmentId || identity.cellKey !== firstOpenEnvironment.cellKey)) ||
     !postgresIdentifier.test(identity.databaseName) ||
     !postgresIdentifier.test(identity.roleName) ||
-    identity.secretName !== `techlong/sandbox/tenant/${token}/runtime`
+    identity.secretName !== `techlong/${environmentKey}/tenant/${token}/runtime`
   ) {
     throw Object.assign(
       new Error("Tenant resource stable identity is invalid."),
@@ -135,8 +138,9 @@ function expectedTenantOwnershipMarker(
 
 async function assertTenantResourceFenceInput(
   fence: TenantResourceFence,
+  firstOpenEnvironment?: FirstOpenEnvironmentScope,
 ): Promise<void> {
-  await assertStableTenantResourceIdentity(fence.identity);
+  await assertStableTenantResourceIdentity(fence.identity, firstOpenEnvironment);
   if (
     fence.schemaVersion !== 1 ||
     !Number.isSafeInteger(fence.generation) ||
@@ -175,8 +179,9 @@ function sameTenantResourceFence(
 
 async function assertTenantExternalOperationFenceInput(
   fence: TenantExternalOperationFence,
+  firstOpenEnvironment?: FirstOpenEnvironmentScope,
 ): Promise<void> {
-  await assertTenantResourceFenceInput(fence.resourceFence);
+  await assertTenantResourceFenceInput(fence.resourceFence, firstOpenEnvironment);
   if (
     fence.schemaVersion !== 1 ||
     !Number.isSafeInteger(fence.epoch) ||
@@ -567,15 +572,18 @@ export class NeonDeploymentExecutionRepository
 {
   private readonly sql: SqlClient;
   private readonly claimScope: Readonly<SingleDeploymentClaimScope> | undefined;
+  private readonly firstOpenEnvironment?: FirstOpenEnvironmentScope;
 
   constructor(connection: string | SqlClient, claimScope?: SingleDeploymentClaimScope,
-    sqlFactory: (databaseUrl: string) => SqlClient = url => neon(url, { fullResults: true })) {
+    sqlFactory: (databaseUrl: string) => SqlClient = url => neon(url, { fullResults: true }),
+    firstOpenEnvironment?: FirstOpenEnvironmentScope) {
     if (typeof connection === "string" && !/^postgres(?:ql)?:\/\//.test(connection)) {
       throw new Error("Deployment worker requires a PostgreSQL DATABASE_URL.");
     }
     this.claimScope = claimScope === undefined ? undefined : isExpressDeploymentClaimScopeV1(claimScope)
       ? claimScope : validateSingleDeploymentScope(claimScope);
     this.sql = typeof connection === "string" ? sqlFactory(connection) : connection;
+    this.firstOpenEnvironment = firstOpenEnvironment;
   }
 
   /** Reference-only read for the separate supervised cleanup path. Never
@@ -875,6 +883,13 @@ export class NeonDeploymentExecutionRepository
       policy,
       status: text(row.environment_status) as DeploymentEnvironment["status"],
     };
+    const firstOpen = this.firstOpenEnvironment;
+    if (firstOpen && (environment.id !== firstOpen.environmentId || environment.key !== firstOpen.environmentKey ||
+      environment.expectedAccountId !== firstOpen.account || environment.region !== firstOpen.region ||
+      environment.cellKey !== firstOpen.cellKey || environment.baseDomain !== firstOpen.tenantDomain ||
+      !policy.firstOpenEnvironment || canonicalJson(policy.firstOpenEnvironment) !== canonicalJson(firstOpen))) {
+      throw Error("SINGLE_DEPLOYMENT_CONTEXT_CHANGED");
+    }
     const countRows = await query<Record<string, unknown>>(
       this.sql,
       `SELECT count(DISTINCT app_instance_id)::bigint AS tenant_count
@@ -896,7 +911,7 @@ export class NeonDeploymentExecutionRepository
     }
     const tenantResources = tenantResourceRecord(row);
     if (tenantResources) {
-      await assertStableTenantResourceIdentity(tenantResources.identity);
+      await assertStableTenantResourceIdentity(tenantResources.identity, firstOpen);
     }
     if (
       tenantResources &&
@@ -1703,7 +1718,7 @@ export class NeonDeploymentExecutionRepository
     reason: "ttl_cleanup" | "rollback";
     now: number;
   }): Promise<boolean> {
-    await assertTenantResourceFenceInput(input.fence);
+    await assertTenantResourceFenceInput(input.fence, this.firstOpenEnvironment);
     const rows = await query(
       this.sql,
       `WITH db_clock AS MATERIALIZED (
@@ -1815,8 +1830,8 @@ export class NeonDeploymentExecutionRepository
   async recordTenantResourceLifecycle(
     input: DeploymentTenantResourceLifecycleWrite,
   ): Promise<boolean> {
-    await assertTenantResourceFenceInput(input.fence);
-    await assertTenantExternalOperationFenceInput(input.externalFence);
+    await assertTenantResourceFenceInput(input.fence, this.firstOpenEnvironment);
+    await assertTenantExternalOperationFenceInput(input.externalFence, this.firstOpenEnvironment);
     if (
       input.lease.deploymentId !== input.fence.ownerDeploymentId ||
       input.externalFence.intent !== "provision" ||
@@ -1971,7 +1986,7 @@ export class NeonDeploymentExecutionRepository
     identity: TenantResourceIdentity;
     now: number;
   }): Promise<TenantResourceGenerationClaim> {
-    await assertStableTenantResourceIdentity(input.identity);
+    await assertStableTenantResourceIdentity(input.identity, this.firstOpenEnvironment);
     const rows = await query<Record<string, unknown>>(
       this.sql,
       `WITH db_clock AS MATERIALIZED (
@@ -2317,7 +2332,7 @@ export class NeonDeploymentExecutionRepository
         { code: "TENANT_RESOURCE_GENERATION_CLAIM_REJECTED", retryable: true },
       );
     }
-    await assertStableTenantResourceIdentity(record.identity);
+    await assertStableTenantResourceIdentity(record.identity, this.firstOpenEnvironment);
     const fence: TenantResourceFence = {
       schemaVersion: 1,
       identity: record.identity,
@@ -2325,7 +2340,7 @@ export class NeonDeploymentExecutionRepository
       ownerDeploymentId: record.ownerDeploymentId,
       ownershipMarker: record.ownershipMarker,
     };
-    await assertTenantResourceFenceInput(fence);
+    await assertTenantResourceFenceInput(fence, this.firstOpenEnvironment);
     return {
       outcome: text(row.claim_outcome) as TenantResourceGenerationClaim["outcome"],
       previousOwnerDeploymentId: nullableText(row.previous_owner_deployment_id),
@@ -2341,7 +2356,7 @@ export class NeonDeploymentExecutionRepository
     operationHash: string;
     now: number;
   }): Promise<TenantExternalOperationClaim> {
-    await assertTenantResourceFenceInput(input.resourceFence);
+    await assertTenantResourceFenceInput(input.resourceFence, this.firstOpenEnvironment);
     if (!/^[a-f0-9]{64}$/.test(input.operationHash)) {
       throw Object.assign(new Error("Tenant external operation hash is invalid."), {
         code: "TENANT_EXTERNAL_OPERATION_HASH_INVALID",
@@ -2576,7 +2591,7 @@ export class NeonDeploymentExecutionRepository
     now: number;
   }): Promise<TenantExternalOperationFence | null> {
     const pendingFence = input.proof.pendingFence;
-    await assertTenantExternalOperationFenceInput(pendingFence);
+    await assertTenantExternalOperationFenceInput(pendingFence, this.firstOpenEnvironment);
     assertSafeTenantResourceEvidence(input.proof.evidence);
     if (
       input.proof.schemaVersion !== 1 ||
@@ -2747,7 +2762,7 @@ export class NeonDeploymentExecutionRepository
     requiredState: "active";
     now: number;
   }): Promise<boolean> {
-    await assertTenantExternalOperationFenceInput(input.externalFence);
+    await assertTenantExternalOperationFenceInput(input.externalFence, this.firstOpenEnvironment);
     if (input.requiredState !== "active") return false;
     const resource = input.externalFence.resourceFence;
     const provisionPredecessor =
@@ -2819,7 +2834,7 @@ export class NeonDeploymentExecutionRepository
     lease: Parameters<DeploymentExecutionRepository["beginTenantResourceCleanup"]>[0]["lease"];
     now: number;
   }): Promise<TenantResourceFence | null> {
-    await assertTenantResourceFenceInput(input.fence);
+    await assertTenantResourceFenceInput(input.fence, this.firstOpenEnvironment);
     const identity = input.fence.identity;
     const rows = await query<Record<string, unknown>>(
       this.sql,
@@ -2931,7 +2946,7 @@ export class NeonDeploymentExecutionRepository
     >[0]["phase"];
     now: number;
   }): Promise<boolean> {
-    await assertTenantResourceFenceInput(input.fence);
+    await assertTenantResourceFenceInput(input.fence, this.firstOpenEnvironment);
     const identity = input.fence.identity;
     const rows = await query(
       this.sql,
@@ -2990,8 +3005,8 @@ export class NeonDeploymentExecutionRepository
     receipt: TenantResourceCleanupReceipt;
     now: number;
   }): Promise<boolean> {
-    await assertTenantResourceFenceInput(input.fence);
-    await assertTenantResourceFenceInput(input.receipt.fence);
+    await assertTenantResourceFenceInput(input.fence, this.firstOpenEnvironment);
+    await assertTenantResourceFenceInput(input.receipt.fence, this.firstOpenEnvironment);
     if (
       !sameTenantResourceFence(input.receipt.fence, input.fence) ||
       input.receipt.order.join(",") !== "workload,database,secret" ||
@@ -3106,7 +3121,7 @@ export class NeonDeploymentExecutionRepository
     provisionPredecessor: TenantProvisionPredecessor;
     now: number;
   }): Promise<TenantResourceCleanupRun | null> {
-    await assertTenantExternalOperationFenceInput(input.externalFence);
+    await assertTenantExternalOperationFenceInput(input.externalFence, this.firstOpenEnvironment);
     if (input.externalFence.intent !== "cleanup" || input.externalFence.state !== "active") {
       return null;
     }
@@ -3255,7 +3270,7 @@ export class NeonDeploymentExecutionRepository
     phase: TenantResourceCleanupPhase;
     now: number;
   }): Promise<TenantResourceCleanupPhaseClaim | null> {
-    await assertTenantExternalOperationFenceInput(input.externalFence);
+    await assertTenantExternalOperationFenceInput(input.externalFence, this.firstOpenEnvironment);
     if (input.externalFence.intent !== "cleanup" || input.externalFence.state !== "active") {
       return null;
     }
@@ -3414,7 +3429,7 @@ export class NeonDeploymentExecutionRepository
     receipt: Parameters<DeploymentExecutionRepository["completeTenantResourceCleanupPhase"]>[0]["receipt"];
     now: number;
   }): Promise<TenantResourceCleanupRun | null> {
-    await assertTenantExternalOperationFenceInput(input.externalFence);
+    await assertTenantExternalOperationFenceInput(input.externalFence, this.firstOpenEnvironment);
     if (
       input.externalFence.intent !== "cleanup" ||
       input.externalFence.state !== "active" ||
@@ -3574,7 +3589,7 @@ export class NeonDeploymentExecutionRepository
     reason: "ttl_cleanup" | "rollback";
     now: number;
   }): Promise<boolean> {
-    await assertTenantExternalOperationFenceInput(input.externalFence);
+    await assertTenantExternalOperationFenceInput(input.externalFence, this.firstOpenEnvironment);
     if (
       input.externalFence.intent !== "cleanup" ||
       input.externalFence.state !== "active" ||

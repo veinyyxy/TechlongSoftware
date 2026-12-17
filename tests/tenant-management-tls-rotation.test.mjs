@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { X509Certificate } from 'node:crypto';
 import { test } from "node:test";
 import tls from "../ops/platform-hosting-v1/tenant-management-tls.cjs";
 import { prepareTenantManagementTlsRotation, publishTenantManagementTlsRotation } from "../ops/platform-hosting-v1/tenant-management-tls-rotation.ts";
+import { tenantManagementTlsExpiryFixture } from './fixtures/tenant-management-tls-expiry.mjs';
 
 const hostname = "restaurant.sandbox.example.net";
 const arn = "arn:aws:secretsmanager:ca-central-1:123456789012:secret:techlong/demo/tenant/restaurant/runtime/g1-f1f1f1";
@@ -93,4 +95,50 @@ test("rotation retains business secrets, checks lost replies, and restores the e
   assert.deepEqual(active.pin, previous);
   assert.equal(writes, 3);
   assert.equal(versions.size, 2);
+});
+
+test('rotation can stage a replacement one second after the prior certificate expires, but cannot restore the expired destination', async t => {
+  const fixture = await tenantManagementTlsExpiryFixture(hostname);
+  const versionId = 'a'.repeat(32), candidateVersionId = 'b'.repeat(32);
+  const material = { ...business, ...fixture.material };
+  const previous = { arn, versionId, managementTlsFingerprintSha256:
+    tls.inspectTenantManagementTls(material, hostname).managementTlsFingerprintSha256 };
+  const now = () => fixture.expiresAt + 1000;
+  assert.throws(() => tls.inspectTenantManagementTls(material, hostname, { now: now() }), /TENANT_MANAGEMENT_TLS_CERTIFICATE/);
+  const versions = new Map([[versionId, { arn, versionId, material }]]);
+  let generated = 0, staged = 0, published = 0;
+  const store = {
+    async read(secret, version) { assert.equal(secret, arn); return versions.get(version) ?? null; },
+    async stage(item) { staged++; versions.set(item.versionId, item); throw Error('synthetic lost stage reply'); },
+  };
+  const target = { hostname, previous, candidateVersionId, store, signal };
+  const generate = async name => { generated++; return issue(name); };
+
+  const notBefore = Date.parse(new X509Certificate(material.management_tls_certificate).validFrom);
+  await assert.rejects(prepareTenantManagementTlsRotation(target, { now: () => notBefore - 1000, generate }),
+    /TENANT_MANAGEMENT_TLS_CERTIFICATE/);
+  const wrongPin = { ...previous, managementTlsFingerprintSha256: '0'.repeat(64) };
+  await assert.rejects(prepareTenantManagementTlsRotation({ ...target, previous: wrongPin }, { now, generate }),
+    /TENANT_MANAGEMENT_TLS_CERTIFICATE/);
+  const foreignPem = await issue('different.sandbox.example.net');
+  versions.set(versionId, { arn, versionId, material: { ...business, ...foreignPem } });
+  await assert.rejects(prepareTenantManagementTlsRotation(target, { now, generate }), /TENANT_MANAGEMENT_TLS_CERTIFICATE/);
+  assert.deepEqual([generated, staged], [0, 0]);
+  versions.set(versionId, { arn, versionId, material });
+
+  let rotation;
+  try { rotation = await prepareTenantManagementTlsRotation(target, { now, generate }); }
+  finally { t.diagnostic(`expired source by 1s generated=${generated} staged=${staged}`); }
+  assert.deepEqual(await prepareTenantManagementTlsRotation(target, { now, generate }), rotation);
+  assert.deepEqual([generated, staged], [1, 1]);
+  for (const [key, value] of Object.entries(business)) assert.equal(versions.get(candidateVersionId).material[key], value);
+  versions.set(versionId, { arn, versionId, material: { ...material, management_tls_private_key: foreignPem.management_tls_private_key } });
+  await assert.rejects(prepareTenantManagementTlsRotation(target, { now, generate }), /TENANT_MANAGEMENT_TLS_PRIVATE_KEY/);
+  assert.deepEqual([generated, staged], [1, 1]);
+  versions.set(versionId, { arn, versionId, material });
+  await assert.rejects(publishTenantManagementTlsRotation({ rotation, direction: 'rollback', store, signal, workload: {
+    async read() { return { pin: rotation.candidate, ready: true, previousTasks: 0 }; },
+    async publish() { published++; },
+  } }, now), /TENANT_MANAGEMENT_TLS_CERTIFICATE/);
+  assert.equal(published, 0);
 });

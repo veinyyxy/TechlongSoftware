@@ -111,7 +111,10 @@ export async function bindControlReceipt({ receipt, scope, environment, control,
       purchaseReady = true;
     }
     if (target.firstOpen.enabled === true) {
-      requireEvidence(evidence.firstOpenLifecycleSha256 === hash({ version: 'lifecycle/v2', environment: firstOpenEnvironment }),
+      const tenantRelease = receipt.tenantRelease;
+      requireEvidence(tenantRelease?.id === target.firstOpen.tenantReleaseCandidate?.id &&
+        typeof tenantRelease?.sha256 === 'string' && digest.test(tenantRelease.sha256) &&
+        evidence.firstOpenLifecycleSha256 === hash({ version: 'lifecycle/v4', environment: firstOpenEnvironment, tenantRelease }),
         'CONTROL_OPENING_LIFECYCLE_BINDING');
       lifecycleReady = true;
     }

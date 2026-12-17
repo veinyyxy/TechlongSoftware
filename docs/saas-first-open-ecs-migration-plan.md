@@ -1,6 +1,6 @@
 # SaaS 租户首次开通总方案
 
-**当前独立改造。** 正式调用链、逐单清理权限、失败开通资源核销、首单付款草稿恢复及正式租户收款固定版本消费已完成离线检查。平台部署与租户开通生命周期分离，离线验收通过。真实部署与镜像发布保持暂停。T4.2 保留历史收尾及现场双库免测记录，T4.3 正式切换继续暂停。 [当前复核](#tenant-opening-separation-local-audit) · [真实准备暂停台账](#sandbox-live-preparation-paused)
+**当前独立改造｜ECS 任务分页及租户 TLS 证书恢复修复完成，平台部署与租户开通生命周期分离离线验收通过。** 唯一继续点为离线验收交付。真实启用须另行授权，T4.3 正式切换继续暂停。 [第 6.1 节](#tenant-opening-ecs-task-pagination) · [真实准备暂停台账](#sandbox-live-preparation-paused)
 
 **2026-11-27（温尼伯）历史架构记录。** Web 容器按单启动独立 Node.js 子进程。基础设施定稿为单 VPC、共享公网 ALB、平台与租户独立 Fargate 服务、一个私有 RDS 实例内两个业务库。T1–T3、T4.1 原完成记录及 Web 子进程离线证据保留。 [共享 ALB 与 RDS 变更定稿](saas-first-open-shared-alb-rds-change.md) · [Web 子进程变更](saas-first-open-web-child-process-change.md)
 
@@ -170,6 +170,41 @@
 
 ### 6.1 跟踪表：每次推进更新哪一行
 
+<a id="foundation-prepare-network-planning"></a>
+#### 平台前置网络自动规划 · 已实现并通过离线验收
+
+- **交付与范围。** 在现有准备入口规划标准可用区、VPC CIDR 和专用应用／RDS 子网，按同一份准确预览执行与回填。保留真实材料、历史回执和 T4.3 暂停。本地代码、模板、文档及合成 AWS 替身验收，真实云端操作为零。
+- **网络检查点。** 新增自动规划器，沿用 CIDR 校验、VPC／互联网网关准备、计划摘要和写入 journal。正式 npm 入口支持省略整个网络、六项为空、部分配置、保留范围、失效 ID 恢复及第二区域，自动避开主／附加／对等／路由网段，优先 `/16`，容量许可时尝试 `/17` 至 `/24`。同一预览固定两区四子网，竞争 VPC 出现在首次写入交接、可用区失效、网段被占用时模拟写入均为 0。准备及网络模板回归 75 项通过。同一原摘要重复执行及受阻费用复验通过。 [准备回归](../outputs/platform-foundation-auto-network/verified-preparation.tap) · [原计划重复](../outputs/platform-foundation-auto-network/approved-network-repeat.tap)
+- **部署及删除。** 正式 `foundation:config` 和部署预览使用实际准备回填数据，模板按批准 CIDR 规划四段子网，已有附加 CIDR 中的外部子网保持，主路由表和两项 Gateway Endpoint 职责原样沿用。第二账号正式模拟安装、更新和同版重复通过。独占 VPC／网关使用准备回执及现网依赖验证删除，共享网络保留，批准后出现外部引用时模拟写入为 0。8 项正式可移植性回归和 82 项既有部署删除回归通过。 [验收命令和证据](../outputs/platform-foundation-auto-network/verification.md)
+- **最终范围与唯一下一步。** 165 项定向回归及另外 4 次复验均通过，0 失败。真实材料 9 个文件的 SHA-256 保持一致。AWS、真实数据库连接、资源创建删除、GitHub 推送及真实部署均为零。新增网络固定费用 USD 0/月，公网 IPv4 与流量费用仍按用量计。唯一下一步是获批后使用真实材料执行新版 `foundation:prepare` 只读预览。T4.3 继续暂停。
+
+<a id="tenant-opening-ecs-task-pagination"></a>
+#### ECS 任务分页及租户 TLS 证书恢复修复，离线验收通过
+
+- **修复前。** 101 和 301 条停止任务均在第 1 页返回 `TENANT_MANAGEMENT_TLS_AWS_TASKS`，详情批次、证书生成、Secret 暂存、角色改动、工作负载更新和管理探测均为 0。上轮 430 次通过保留为历史证据。 [修复前 TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/pagination-before.tap)
+- **已实现。** 轮换按 RUNNING 和 STOPPED 分开完整分页，单页和单批最多 100 条。每个选择器最多 20 页和 2,000 条。独立详情回读逐批核对归属与请求集合，发现重复、跨状态冲突或就绪期间清单不一致时停止。Web 私网探测亦支持短页，活动副本总上限保持 16。 [共享清单读取](../ops/platform-hosting-v1/first-open-ecs-task-list.ts) · [轮换入口](../ops/platform-hosting-v1/tenant-management-tls-aws.ts)
+- **本轮证据。** 冻结 2,694 个源码及测试文件，测试前后 SHA-256 一致。19 组共 490 次通过、0 失败、0 跳过、0 取消，组间覆盖可重叠。四个原 P0、R01–R15、七个错误 DDL 均重验。TLS 和分页专项 97 项通过，Web、权限及实际 HTTPS 专项 47 项通过。加拿大和爱尔兰在各自同一 Web 宿主上各开通三单。B 轮换分别读取 101、301 条历史，每次完整读 2／4 页及 2／4 批，两环境各核对 23 次。管理请求均为 503、200、200，生成、暂存、扩权、更新和收窄各 1 次。 [逐项验收](saas-platform-deployment-tenant-opening-separation-change.md#separation-ecs-task-pagination) · [双环境 TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) · [命令、时间、计数与文件摘要](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/acceptance-receipt.json)
+- **范围核对。** 本机 Node.js Web、开通子进程、TLS 握手及正式租户管理路由实际运行。AWS、Stripe、数据库及私网寻址使用本地替身。真实调用、数据库连接及启停、临时库、GitHub 操作、镜像构建发布及真实租户操作均为 0。用户现有 `target.json` 测试前后摘要一致。新增常驻资源和固定月费均为 0。
+- **剩余项与唯一下一步。** 唯一继续点为离线验收交付。真实启用须另行授权，T4.3 正式切换继续暂停。
+
+<a id="tenant-opening-tls-recovery-readiness"></a>
+#### P1 租户证书过期恢复与新任务实际就绪核验补充修正，离线验收通过
+
+- **修复前回执。** 零运行、准确旧版本已停止、启动反复失败、暂存后退出和临时放开权限期间到期五条新反例暴露了旧实现的阻塞。新任务健康未知、健康缺失或管理入口不可用时，旧实现都返回了 `ALREADY_READY`，未做管理探测就收窄了权限。 [旧任务](../outputs/platform-tenant-opening-separation/section8-p1-1-old-roster-before.tap) · [新任务](../outputs/platform-tenant-opening-separation/section8-p1-candidate-before.tap)
+- **完成项。** 正式轮换核对原栈、服务、旧固定版本及执行角色。准确的旧任务全退出、原版本重启循环或中途到期时允许按原计划恢复。写入前由 Web 验证当前租户仍有效及无冲突作业。新任务及容器的明确健康、排空、签名 TLS 9443 实际读回和最终角色权限读回共同决定成功。健康未知、缺失或管理核验失败返回 `PENDING`，响应不明返回 `UNCONFIRMED`。再次执行 `ALREADY_READY` 也重新检查实际接口。 [正式轮换](../ops/platform-hosting-v1/tenant-management-tls-aws.ts) · [Web 核验](../ops/platform-hosting-v1/tenant-management-tls-probe-web.ts) · [真实 TLS 定向验收](../outputs/platform-tenant-opening-separation/section8-p1-readiness-real-probe-final.tap)
+- **证据。** 19 组共 430 次通过、0 失败、0 跳过，组间覆盖可重叠。四个原 P0、R01–R15、P2 七组错误 DDL 均重验。两环境各一次平台部署，在同一个持续 Web 进程内完成 A、B、C 三单。每环境 B 恢复的生成、暂存和工作负载更新各 1，角色扩权和收窄各 1，管理接口实测 503、200、200。C 保持可用，越权及其他租户、共享资源写入均为 0。正式 Web SSR 构建和回环授权冒烟通过。定向 TypeScript 检查无诊断，整仓默认堆内存检查到上限。 [逐项结果](saas-platform-deployment-tenant-opening-separation-change.md#separation-p1-tls-recovery-readiness) · [命令、次数及文件摘要](../outputs/platform-tenant-opening-separation/section8-p1-readiness-acceptance-receipt.json) · [双环境记录](../outputs/platform-tenant-opening-separation/section8-expiry-management-dual-source-guard.tap)
+- **范围核对。** 真实本机 Web、Node.js 子进程和 HTTPS 握手。AWS、数据库、Stripe 和 VPC 寻址使用本地替身。真实 AWS 调用、数据库连接或启停、临时数据库、GitHub 操作、镜像发布及客户开通均为 0。真实 `target.json` 摘要一致，新增常驻资源和固定月费均为 0。
+- **剩余项与唯一下一步。** 本轮停在离线验收完成点。实际启用需另批现有 Web 发布和按单限定的 CloudFormation 事件读取权限。T4.3 正式切换继续暂停。
+
+<a id="foundation-prepare-vpc-igw"></a>
+#### 平台部署前置网络准备 · 已实现并通过离线验收
+
+- **本轮交付。** 在现有 `foundation:prepare` 中发现或创建 VPC 及其互联网网关，回填目标配置，并接入部署预检及整套删除的归属核对。保留已有历史回执及 T4.3 暂停状态。
+- **准备与部署检查点。** 复用目标校验、身份门禁、预览摘要、写入 journal、配置生成及部署网络预检。新增 VPC／网关独立回读、失效 ID 恢复、DNS 属性、已有子网冲突判断及准备回执。正式 `foundation:prepare` 和原域名／CA 替身用例 25 项通过，配置与回执用例 20 项通过。实际 `foundation:config` 生成的配置通过 `deploy.mjs plan`，预览只为专用应用路由表创建 Gateway Endpoint 关联，主路由表未变。第二套账号、区域、CIDR 使用同一套工具通过。 [准备入口](../outputs/platform-foundation-network-20261216/prepare-network.tap) · [配置和回执](../outputs/platform-foundation-network-20261216/config-and-receipt.tap)
+- **删除检查点。** 复用整套删除的计划审批、依赖排序、单次写入和终态回读。在首次写前复核 VPC、网关物理归属和实际依赖，共享 VPC 连同其网关保留。加入异环境子网、RDS 子网组和私有 DNS 后，模拟删除 `apply` 写入为 0。移除合成冲突后，先清理栈，再按解除网关、删除网关、删除 VPC 的次序执行并回读查无。同环境之外的资源保持原值，历史边缘资源删除入口回归通过。
+- **最终验收。** 正式可移植性命令入口 9 项、既有部署和删除回归 86 项通过。四组共 140 项通过、0 项失败。AWS、数据库和网站回读均由本地替身提供。真实材料目录 8 个文件的原始 SHA-256 均相同。新增网络固定费用为 USD 0/月，公网 IPv4 和传输照原口径计费。 [测试命令和证据](../outputs/platform-foundation-network-20261216/verification.md)
+- **范围与唯一下一步。** 本轮实际 AWS 调用、数据库连接、GitHub 推送、部署和资源删除均为零。唯一下一步是获批后使用真实材料执行新版 `foundation:prepare` 只读预览。T4.3 继续暂停。
+
 <a id="tenant-opening-lifecycle-separation"></a>
 #### 平台部署与租户开通生命周期分离的历史验收记录
 
@@ -275,7 +310,7 @@
 <a id="tenant-opening-separation-local-audit"></a>
 ##### 生命周期分离正式调用链续作，完整离线验收进行中
 
-**当前继续点｜平台部署与租户开通生命周期分离，离线验收通过。** 两套环境中 A 开通失败或退役后，B、C 的业务与管理入口均继续可用，六类资源对调均无越权写入。以生命周期分离变更文档为唯一实施依据。离线任务已收尾，真实 AWS、数据库连接和部署均为零。T4.3 正式切换继续暂停。 [本轮证据](saas-platform-deployment-tenant-opening-separation-change.md#separation-dynamic-tenant-isolation)
+**当前状态｜平台部署与租户开通生命周期分离，离线验收通过。** 已修复单租户 TLS 证书过期后的受控恢复及数据库替身的建表 CHECK 校验。新增反例、R01–R15、双环境完整开通及两次单租户过期恢复均通过。当前停在本地离线验收完成点，真实云端操作和 T4.3 正式切换继续暂停。 [P1、P2 本轮审核](#tenant-opening-expired-tls-and-ddl)
 
 **前次逐项审核记录。** 以下三条保留当时的结果。
 
@@ -303,8 +338,46 @@
 
 - **改动、证据和范围。** 退役校验兼容当前 v3 绑定的工作区来源，旧字段冲突仍拒绝。真实本机 Web、开通与租户进程、HTTPS 和正式路由，AWS、Stripe、数据库、镜像及公网使用替身。双环境联测 1 项、定向回归 42 项、Worker 22 项通过，失败和跳过均为 0。AWS、数据库实连、真实部署、云资源操作、GitHub 和真实开通均为 0。真实 `target.json` 摘要未变。 [变更文档及命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-dynamic-tenant-isolation) · [双环境](../outputs/platform-tenant-opening-separation/dynamic-tenant-isolation-two-environments.tap) · [定向](../outputs/platform-tenant-opening-separation/dynamic-tenant-isolation-focused.tap) · [Worker](../outputs/platform-tenant-opening-separation/dynamic-tenant-isolation-worker.tap)
 
-- **后续。** 独立改造的离线验收已收尾。当前无待执行云端步骤，T4.3 正式切换继续暂停。
+- **此前的后续。** 当时的独立改造已完成离线验收。当前无待执行云端步骤，T4.3 正式切换继续暂停。
 
+<a id="tenant-opening-separation-section-8"></a>
+##### 生命周期分离第 8 节补充修正
+
+- **已落实。** 控制库入口先补发布目录及依赖角色，再应用授权和增量迁移。使用封存的租户镜像候选与注册表清单核验，复用 `registerVerifiedRelease`，换连接回读确切记录及 Writer 领取列权限。保留原迁移与校验和，追加 `0022`（收款授权与重新审批）和 `0023`（Writer 领取权限）。审批和启动权 SQL 统一绑定规范 JSON 的 UTF-8 原文。 [第 8 节](saas-platform-deployment-tenant-opening-separation-change.md#separation-development-fixes)
+- **反例与回读。** 漏建发布目录、先授权后建角色、Writer 缺列三种旧错误各回滚，提交和就绪回执均为 0。正式控制库入口完成空库安装、已有环境增量升级及同版回读。环境摘要反例覆盖中文、空格、转义、嵌套结构和键顺序，换内容时启动写入为 0。 [控制库 7 项](../outputs/platform-tenant-opening-separation/section8-control-source-final.tap) · [摘要 2 项](../outputs/platform-tenant-opening-separation/section8-canonical-digest.tap)
+- **收款授权恢复。** 缺少有效授权时原单保持已付款，审批前停止。工作区补齐授权后可批准原单。固定版本撤销、变化或失去 `AWSCURRENT` 时停止，符合安全边界的重新审批保留历史执行和累计领取次数。激活提交回包不明时先独立回读原执行。 [收款与恢复定向回归](../outputs/platform-tenant-opening-separation/section8-payment-recovery-final.tap)
+- **实际范围。** 本地源码、模板和 SQL 文件、文档及离线替身。AWS API、真实数据库连接、数据库服务启停、GitHub、镜像发布、DNS、实际 IAM、真实资源变更及实际租户开通均为 0。真实 `aws_deploy_materials/target.json` 的 SHA-256 保持 `bc821c7f6522dfff79422c7e7e413e12d92ca12930a2640bdd70791c8bf5ca15`。T4.3 正式数据库切换继续暂停。
+- **本轮双环境联合。** Sandbox 使用现有环境键及环境级测试收款，第二环境使用工作区授权。各从零订单安装一次，在同一部署和同一 Web 进程中完成 A、B、C 各三次真子进程、领取、激活及独立回读。订单引起的配置、栈和 Web 定义改动均为 0。两边第九单、隔夜、54:59、55:00、60:00 均通过。两环境各六项跨租户对调、退役后的其他租户及共享资源写入均为 0。 [联合回执](../outputs/platform-tenant-opening-separation/section8-two-environments-verified.tap) · [R01–R15 和命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-section-8-results)
+- **当时的缺证。** 正式组件定向回归 95 项通过。该次双环境联测通过测试装配端口提供部分云观测、配置载荷及基线应用结果。当时搜索的租户仓迁移归档与固定摘要不符。该缺项按下方固定基线续作更新。 [正式组件回执](../outputs/platform-tenant-opening-separation/section8-native-ports-focused.tap) · [基线摘要](../lib/deployments/execution/first-onboarding-baseline-versions.ts)
+
+<a id="tenant-opening-separation-fixed-baseline"></a>
+###### 固定基线与正式资源工厂离线续作
+
+- **本机材料。** 在历史 F2a4 原件目录找到 `empty-baseline.dump`（203375 字节）及 `empty-baseline.manifest.json`（26502 字节），两项 SHA-256 均与正式版本代码相符。F2b3 冻结副本也逐项匹配。已核实同机便携工具 `pg_restore (PostgreSQL) 16.14`。正式编译处理 73 张零行表，生成 443 条恢复语句及 75 条验证语句，产物摘要符合历史回执。 [固定摘要](../lib/deployments/execution/first-onboarding-baseline-versions.ts) · [本机编译回执](../outputs/platform-tenant-opening-separation/section8-fixed-baseline-compilation.json)
+- **目录与提交。** 从原保留的真实迁移后目录移除经归档与迁移代码共同核实的七列和一条约束，所得迁移前目录重新计算后精确匹配历史固定摘要。正式 SQL 适配器使用该事实作为本机 SQL 替身输入，完成一次模拟提交、新连接回读和独立 Inspector 读取。经核验的共享 RDS 租户管理角色在逻辑结构摘要中映射至历史角色名，数据库 OID、凭据、归属及 ACL 约束仍先核对。混入其他租户所有者或未映射的历史角色时回滚，提交为 0。 [目录推导回执](../outputs/platform-tenant-opening-separation/section8-fixed-baseline-catalog.json) · [恢复定向证据](../outputs/platform-tenant-opening-separation/section8-native-baseline-adapter.tap)
+- **正式路径修正。** 同次部署的真实子进程通过审批和领取后，正式资源工厂调用原资源仓库时被仅允许 `techlong/sandbox/tenant/` 的历史校验拒绝。仓库改从已核验的环境绑定取得命名空间，增量 `0024` 限制新写入的环境、实例逻辑名称和带代次的 Secret ARN，保留已有迁移与历史记录。清理证据改为在读回后采样同一时钟，保持原有效期校验。 [旧行为复现](../outputs/platform-tenant-opening-separation/section8-native-baseline-chain-next.tap) · [命名空间迁移](../db/postgres-migrations/0024_first_open_tenant_namespace.sql)
+- **同次部署联测通过。** `ca-central-1` 和 `eu-west-1` 各从零订单运行正式准备、配置、基础设施、控制库和 Web 发布入口。A、B、C 使用该次部署出具的控制库环境、实际模拟栈输出及 Web 任务定义，经过正式资源工厂、不可变配置编译器及租户数据库适配器。每套环境各有 3 次基线恢复、3 次校验、3 次提交、3 次新连接回读和 3 次激活后业务回读。6 单均先提交、回读，才产生模拟租户工作负载创建。本机真实 TLS 使用租户正式管理路由，Inspector 验证 `/health` 与 `/ready`。每单领取一次，目标文件、平台及 Cell 栈、Web 定义、镜像摘要和 Web PID 均无订单引起的变化，重算部署为 `noop`。两环境各六项跨租户交换的越权写入为 0。第九单、失败及退役等反例同批复验，沿用各自的定向故障替身。 [最终联合回执](../outputs/platform-tenant-opening-separation/section8-native-baseline-final-verified.tap) · [首次通过回执](../outputs/platform-tenant-opening-separation/section8-native-baseline-dual.tap) · [验收与命令](saas-platform-deployment-tenant-opening-separation-change.md#separation-section-8-results)
+- **范围对照与剩余项。** 本机真实 Node.js Web、子进程、HTTPS、正式基线编译及正式 SQL 适配器。AWS、Stripe、数据库引擎、镜像和外部网络用替身。联合测试 1 项、基线适配器 10 项、资源工厂相关回归 38 项、控制库及 Writer 权限复跑 7 项均通过，各组失败及跳过均为 0。AWS API、真实数据库连接或启停、GitHub、云端部署与删除、镜像发布及真实租户开通均为 0。真实 `target.json` 摘要保持原值。固定基线材料无缺项，本轮离线交付已完成。唯一下一步为按用户的新指令推进，T4.3 正式切换继续暂停。 [基线适配器](../outputs/platform-tenant-opening-separation/section8-native-baseline-adapter.tap) · [资源工厂回归](../outputs/platform-tenant-opening-separation/section8-native-factory-regression.tap) · [控制库复跑](../outputs/platform-tenant-opening-separation/section8-native-baseline-control-recheck.tap) · [真实准备暂停台账](#sandbox-live-preparation-paused)
+
+<a id="tenant-opening-separation-section-8-audit-recheck"></a>
+###### 第 8 节独立审核修正与重新验收
+
+- **审核发现。** 发布目录回读对 PostgreSQL 16 的自动 CHECK 命名及 `IS NOT DISTINCT FROM` 反解析形式存在误拒；旧替身采用与校验器相同的表示。Writer 领取字段提取遗漏三个带 `sha256` 的实际字段。原验收与固定基线证据保留，本轮重新取证。 [第 8 节](saas-platform-deployment-tenant-opening-separation-change.md#separation-development-fixes)
+- **已修复。** 正式初始化在引用的两处 CHECK 上显式命名，原 SQL 历史文件和迁移校验和保留。回读仅接受两条精确的旧自动名称和两种完整表达式，依照 `pg_constraint` 核对表、字段、类型及有效状态。修复前四组合法样例有三组误拒，修复后四组通过，13 个异常样例均拒绝。Writer 检测从正式领取 SQL 找到 11 张表、113 个唯一字段，缺失 SELECT 为 0。写入事务和新只读连接各回读 145 项窄列权限。六种单独缺列均为零提交、零就绪回执。 [正式目录](../outputs/platform-tenant-opening-separation/section8-audit-pg16-after.tap) · [Writer 回读](../outputs/platform-tenant-opening-separation/section8-audit-writer-cli-final.tap) · [缺列反例](../outputs/platform-tenant-opening-separation/section8-audit-r01-r03-final.tap)
+- **重验。** 四个原 P0、R01–R15 和第 7 节均重新取证。两套环境各从空控制库和零客户订单开始，在同一次模拟部署、同一真实 Web 父进程中完成三单。各 3 次一次性启动、领取、固定基线恢复、提交、独立回读及激活。第九单两副本竞争各只启动和领取一次，隔夜与时限边界通过。跨环境、跨租户越权写入为 0。A′ 失败及 A 退役后，B、C 和共享资源继续可用。 [R01–R15 与双环境计数](saas-platform-deployment-tenant-opening-separation-change.md#separation-section-8-audit-recheck) · [最终联测](../outputs/platform-tenant-opening-separation/section8-audit-dual-host-verified.tap)
+- **范围。** 真实本机 Node.js、TLS、租户正式管理路由及 `pg_restore 16.14`，AWS、Stripe、SQL 引擎、镜像及外部 HTTP 使用替身。AWS API、实库连接、PostgreSQL 服务启停、临时数据库、云资源及 GitHub 操作、镜像发布和实际开通均为 0。新增固定月费为 0。真实 `target.json` 摘要在本轮前后有变化，来源未核实，验收使用隔离目标副本，保留真实文件现状。 [命令、结果与范围](../outputs/platform-tenant-opening-separation/section8-audit-acceptance-receipt.json)
+- **停点。** 16 组实际命令，合计 321 次通过、0 失败、0 跳过，各组覆盖可重叠。预期失败的修复前重现单独保留。无本轮离线缺项，唯一下一步为等待用户的新指令。T4.3 正式切换继续暂停。 [最终证据](../outputs/platform-tenant-opening-separation/section8-audit-acceptance-receipt.json)
+- **再次复核。** 两项修复在当前工作区均已存在，独立复核未发现新的实现缺项，保留代码、权限和历史迁移。重新执行 16 组离线命令，321 次通过、0 失败、0 跳过，修复前回执保留。两环境各自以 Web PID `15492`、`26424` 处理 A、B、C，各 3 次领取、固定基线提交、独立回读和激活。跨租户与跨环境越权写入均为 0。真实目标配置前后 SHA-256 一致。云端操作、实库连接、PostgreSQL 服务启停及临时数据库创建为 0。无待完成验收项，停在离线完成点。T4.3 继续暂停。 [本次命令及结果](../outputs/platform-tenant-opening-separation/section8-repeat-acceptance-receipt.json) · [新双环境回执](../outputs/platform-tenant-opening-separation/section8-repeat-dual-native.tap)
+
+<a id="tenant-opening-expired-tls-and-ddl"></a>
+###### 第 8 节 P1、P2 独立审核修正
+
+- **审核起点。** 证书过期一秒无法生成替换版本、旧任务不健康导致轮换拒绝、七组错误建表表达式被接受。上一轮 321 项属于 PostgreSQL 16 目录回读和 Writer 权限漏列，保留作历史回执。
+- **P1 修复前复现。** 专项测试记录过期一秒返回 `TENANT_MANAGEMENT_TLS_CERTIFICATE`，生成和暂存均为 0。正式 CLI 在同一过期证书及旧任务不健康时返回 `TENANT_MANAGEMENT_TLS_AWS_NOT_READY`，生成和模拟写入均为 0。 [修复前 2 项失败](../outputs/platform-tenant-opening-separation/section8-p1-tls-before.tap)
+- **P1 修复后定向通过。** 正式轮换单独核对已固定的来源证书身份、主机名、指纹和私钥。一秒过期生成和暂存各 1 次。旧任务不健康时只允许从已核验、已稳定且任务无混用的原部署切出。候选必须有效，独立回读健康和旧任务排空后收窄权限。到期版本禁止用作连接或回退目标。29 项定向通过，0 失败、0 跳过。 [修复后](../outputs/platform-tenant-opening-separation/section8-p1-tls-after.tap)
+- **P2 前后对照。** 同一正式控制库命令注入七组错误 `CREATE TABLE` CHECK。原替身把七组各提交 1 次。新替身对实际语句核对关系、名称和完整表达式，才返回独立 PostgreSQL 16 目录样本。七组全部回滚，提交和就绪回执均为 0。历史 SQL 和迁移保留。 [修复前](../outputs/platform-tenant-opening-separation/section8-p2-ddl-before.tap) · [修复后](../outputs/platform-tenant-opening-separation/section8-p2-ddl-after.tap)
+- **完整重验通过。** R01–R15 和第 7 节双环境开通重新执行。两环境各一次模拟部署，A、B、C 各启动和领取一次，各环境三次激活及独立回读。再分别使用现有 B 租户开通绑定，以过期一秒的模拟时钟和不健康的旧任务状态从正式轮换入口恢复。每环境生成、暂存和更新租户工作负载各 1 次，专属角色完成重叠授权及收窄 2 次。新证书通过本机 HTTPS，旧固定证书信任被拒绝，B/C 业务及管理入口和共享资源通过复核。 [双环境联测](../outputs/platform-tenant-opening-separation/section8-expiry-dual-native.tap) · [逐项记录](saas-platform-deployment-tenant-opening-separation-change.md#separation-expired-tls-and-ddl)
+- **范围与停点。** 18 组新运行合计 358 次通过、0 失败、0 跳过，测试可重叠。新增反例的预期失败及前次验收留存。真实本机 Node.js、HTTPS 和 `pg_restore 16.14` 实跑，过期时刻、AWS、Stripe、SQL 引擎、镜像部署和外部 HTTP 用替身。AWS API、实库连接、PostgreSQL 服务启停、临时数据库、GitHub 操作、镜像发布、云资源及实际租户变更均为 0。真实 `target.json` 摘要保持一致。无剩余离线验收项，停在本地完成点，唯一下一步为等待用户新指令。T4.3 继续暂停。 [命令、计数与实现文件](../outputs/platform-tenant-opening-separation/section8-expiry-acceptance-receipt.json)
 
 <a id="sandbox-live-preparation-paused"></a>
 ##### Sandbox 真实部署准备暂停台账

@@ -27,7 +27,7 @@ type AuthorityRepository = Pick<DeploymentExecutionRepository, "prepareTenantExt
   "activateTenantExternalOperation">;
 type Binding = {
   scope: SingleDeploymentClaimScope; approval: Approval; fence: TenantExternalOperationFence;
-  writeBefore: number; now?: () => number; environment?: FirstOpenEnvironmentScope;
+  writeBefore: number; now?: () => number; environment?: FirstOpenEnvironmentScope; attempt?: number;
 };
 
 const digest = /^[a-f0-9]{64}$/;
@@ -42,7 +42,7 @@ function requireScope(ok: unknown, code: string): asserts ok {
 
 function forbidden(): never { throw Error("ECS_FIRST_OPEN_REPOSITORY_OPERATION_DISABLED"); }
 
-function bindScope({ scope: supplied, approval: accepted, fence: expected, writeBefore, environment, now = Date.now }: Binding) {
+function bindScope({ scope: supplied, approval: accepted, fence: expected, writeBefore, environment, now = Date.now, attempt = 1 }: Binding) {
   const { account = FIRST_OPEN_TASK_ACCOUNT, region = FIRST_OPEN_TASK_REGION, environmentId = "env_aws_sandbox_ca_central_1",
     cellKey = "cell-sandbox-1" } = environment ?? {};
   const { deploymentId, appInstanceId, planHash, configurationHash, artifactRef } = supplied;
@@ -60,18 +60,20 @@ function bindScope({ scope: supplied, approval: accepted, fence: expected, write
     ownerDeploymentId === deploymentId && resourceFence.ownerDeploymentId === deploymentId &&
     identity.appInstanceId === appInstanceId && identity.workspaceId === workspaceId && identity.environmentId === environmentId &&
     identity.cellKey === cellKey && digest.test(operationHash) && marker === `tl_epoch_${identity.stableIdentityHash.slice(0, 24)}_g1_e1` &&
-    Number.isSafeInteger(writeBefore) && writeBefore > now() && writeBefore <= now() + 3_600_000, "ECS_FIRST_OPEN_OWNERSHIP_SCOPE");
+    Number.isSafeInteger(writeBefore) && writeBefore > now() && writeBefore <= now() + 3_600_000 &&
+    Number.isSafeInteger(attempt) && attempt >= 1 && attempt <= (environment ? 20 : 1), "ECS_FIRST_OPEN_OWNERSHIP_SCOPE");
   function checkWindow(signal?: AbortSignal) {
     signal?.throwIfAborted();
     requireScope(now() < writeBefore, "ECS_FIRST_OPEN_OWNERSHIP_WINDOW");
   }
   function checkLease(lease: DeploymentJobLeaseFence) {
     checkWindow();
-    requireScope(lease.jobId === jobId && lease.deploymentId === deploymentId && lease.workerId === executionId && lease.attempt === 1 &&
+    requireScope(lease.jobId === jobId && lease.deploymentId === deploymentId && lease.workerId === executionId && lease.attempt === attempt &&
       /^lease_[a-f0-9]{32}$/.test(lease.leaseToken), "ECS_FIRST_OPEN_OWNERSHIP_LEASE");
   }
   function checkContext(context: DeploymentExecutionContext) {
-    requireScope(context.job.id === jobId && context.job.attempt === 1 && context.job.deploymentId === deploymentId &&
+    requireScope(context.job.id === jobId && context.job.attempt === attempt && context.job.maxAttempts === attempt &&
+      context.job.deploymentId === deploymentId &&
       context.deployment.id === deploymentId && context.deployment.appInstanceId === appInstanceId &&
       context.deployment.environmentId === environmentId && context.deployment.planHash === planHash &&
       context.deployment.configurationHash === configurationHash && context.deployment.artifactRef === artifactRef &&
@@ -79,13 +81,13 @@ function bindScope({ scope: supplied, approval: accepted, fence: expected, write
       context.environment.cellKey === cellKey && context.appInstance.id === appInstanceId && context.appInstance.workspaceId === workspaceId &&
       context.appInstance.productId === identity.productId && context.workspace.id === workspaceId, "ECS_FIRST_OPEN_OWNERSHIP_CONTEXT");
   }
-  return { deploymentId, appInstanceId, executionId, planHash, fence, now, writeBefore, environmentId, checkWindow, checkLease, checkContext };
+  return { deploymentId, appInstanceId, executionId, planHash, fence, now, writeBefore, environmentId, attempt, checkWindow, checkLease, checkContext };
 }
 
 /** The first-open worker sees only its own leased application deployment and
  * the existing repository operations required by Management. */
 export function createFirstOpenRdsRepository(sql: RepositorySql, input: Binding): DeploymentExecutionRepository {
-  const scope = bindScope(input), repo = new NeonDeploymentExecutionRepository(sql);
+  const scope = bindScope(input), repo = new NeonDeploymentExecutionRepository(sql, undefined, undefined, input.environment);
   const { fence, writeBefore, environmentId, checkLease, checkContext, checkWindow } = scope;
   const pending = { ...fence, state: "pending_external" };
   let leaseToken: string | undefined;
@@ -103,7 +105,7 @@ export function createFirstOpenRdsRepository(sql: RepositorySql, input: Binding)
       checkLease({ jobId: job.id, deploymentId: job.deploymentId, workerId: scope.executionId,
         attempt: job.attempt, leaseToken: job.leaseToken });
       requireScope((leaseToken === undefined || leaseToken === job.leaseToken) && job.jobType === "apply" &&
-        job.maxAttempts === 1 && job.leaseExpiresAt === writeBefore && job.payload.deploymentId === scope.deploymentId &&
+        job.maxAttempts === scope.attempt && job.leaseExpiresAt === writeBefore && job.payload.deploymentId === scope.deploymentId &&
         job.payload.planHash === scope.planHash, "ECS_FIRST_OPEN_OWNERSHIP_LEASE");
       const context = await repo.loadContext(job);
       checkWindow();

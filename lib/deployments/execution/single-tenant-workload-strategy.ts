@@ -75,7 +75,7 @@ export interface TenantWorkloadExecutionStrategy {
   permanent?: true;
   readonly mode: "single-tenant-supervised";
   assertScope(context: DeploymentExecutionContext): void;
-  ensureCleanup(input: { context: DeploymentExecutionContext; signal: AbortSignal; now: number }): Promise<string>;
+  ensureCleanup(input: { context: DeploymentExecutionContext; signal: AbortSignal; now: () => number }): Promise<string>;
   render(input: { context: DeploymentExecutionContext; stackInput: AwsSandboxTenantStackInput }): Promise<SupervisedTenantStack>;
   apply(input: { aws: AwsDeploymentPort; stack: SupervisedTenantStack; signal: AbortSignal }): Promise<ApplyResult>;
 }
@@ -725,9 +725,8 @@ function createSupervisedStrategy(scope: Readonly<SingleDeploymentClaimScope>, c
     ...(rdsWorkload?.permanent && { permanent: true }),
     async ensureCleanup({ context, signal, now }) {
       assertScope(context); signal.throwIfAborted();
-      const startedAt = performance.now();
       const observed = structuredClone(await cleanup.verify({ scope, context, signal })); signal.throwIfAborted();
-      const checkedAt = now + Math.max(0, performance.now() - startedAt);
+      const checkedAt = now();
       if (window) {
         await assertFirstOpenCleanupReadiness(observed, scope, window, checkedAt);
         return `supervised-review:${observed.reviewSha256}`;

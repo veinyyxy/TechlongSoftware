@@ -8,6 +8,7 @@ import {
   type FirstOnboardingReview, type FirstOnboardingReviewRow,
 } from "./first-onboarding.ts";
 import type { SoftwareRelease } from "./releases/contract.ts";
+import { readFirstOpenPaymentPin, type FirstOpenPaymentMode, type FirstOpenPaymentPin } from "./first-open-payment-pin.ts";
 
 export type FirstOpenStep = "approval" | "task_start" | "database_initialization" | "api_deployment" | "self_check" | "activation";
 export type FirstOpenStatus = "waiting" | "running" | "failed" | "unknown" | "succeeded";
@@ -31,6 +32,7 @@ export interface FirstOpenInstanceSummary {
   instanceId: string;
   eligible: boolean;
   execution: FirstOpenExecutionView | null;
+  waitingForTenantPayment?: true;
 }
 
 export interface FirstOpenInstanceView extends FirstOpenInstanceSummary {
@@ -54,9 +56,17 @@ export interface FirstOpenApprovalOptions {
   dispatchKind?: "web_child";
   environment?: NonNullable<FirstOnboardingReviewRow["environment"]>;
   lifecycle?: true;
+  tenantPaymentMode?: FirstOpenPaymentMode;
+  verifyTenantPayment?(workspaceId: string, pin: FirstOpenPaymentPin): Promise<boolean>;
   reviewCheck?(review: FirstOnboardingReview): void;
   afterCommit(executionId: string): Promise<void>;
 }
+
+export class FirstOpenPaymentConfigurationRequired extends Error {
+  constructor() { super("TENANT_PAYMENT_CONFIGURATION_REQUIRED"); }
+}
+
+type PaymentEnvironment = Pick<FirstOpenApprovalOptions, "environment" | "tenantPaymentMode">;
 
 export interface FirstOpenAdminStore {
   approve(instanceId: string, actorId: string, options?: FirstOpenApprovalOptions): Promise<FirstOpenExecutionView | null>;
@@ -68,6 +78,7 @@ const publicFailureReasons = {
   AccessDenied: "执行身份无权操作目标资源。",
   TENANT_CAPACITY_UNAVAILABLE: "当前环境没有可用租户容量，尚未开始创建租户资源。",
   TENANT_PAYMENT_CONFIGURATION_REQUIRED: "本租户授权的收款配置缺失或已变更。",
+  TENANT_PAYMENT_PREWRITE_REQUIRED: "租户收款授权变更，开通已在创建资源前停止。",
   CHILD_PROCESS_CREATION_FAILED: "无法启动开通子进程。",
   DATABASE_INITIALIZATION_FAILED: "数据库初始化失败。",
   API_DEPLOYMENT_FAILED: "API 部署失败。",
@@ -108,17 +119,22 @@ type ApprovalTarget = FirstOnboardingReviewRow & { purchaseOrderId: string };
 // Conflicting clicks leave the winning execution and original audit time intact.
 // The caller reads persisted progress from a fresh statement within the same transaction.
 function registerApprovalStatement(child: boolean, lifecycle = false) {
-  const snapshotColumns = lifecycle ? ", binding_version, environment_id, environment_binding_sha256, approved_scope, approved_scope_sha256" : "";
-  const snapshotValues = lifecycle ? `, '${LIFECYCLE_FIRST_OPEN_VERSION}', "environmentId", $10, $8::jsonb, $9` : "";
+  const snapshotColumns = lifecycle ? ", binding_version, environment_id, environment_binding_sha256, approved_scope, approved_scope_sha256, tenant_payment_arn, tenant_payment_version_id" : "";
+  const snapshotValues = lifecycle ? `, '${LIFECYCLE_FIRST_OPEN_VERSION}', "environmentId", $10, $8::jsonb, $9, $12, $13` : "";
   const checkedSnapshot = lifecycle ? `
-      AND target.environment = $11::jsonb
+      AND target.environment = ($11::text)::jsonb
       AND $9 = encode(sha256(convert_to($8::text, 'UTF8')), 'hex')
       AND $10 = encode(sha256(convert_to($11::text, 'UTF8')), 'hex')
       AND $8::jsonb = jsonb_build_object('jobId', target.job->>'id', 'workspaceId', target."workspaceId",
         'deploymentId', target.deployment->>'id', 'appInstanceId', target."appInstanceId", 'environmentId', target."environmentId",
         'planHash', target.deployment->>'planHash', 'configurationHash', target.deployment->>'configurationHash', 'artifactRef', target.deployment->>'artifactRef')
       AND EXISTS (SELECT 1 FROM deployment_environments current_environment
-        WHERE current_environment.id = target."environmentId" AND current_environment.admission_state = 'open')` : "";
+        WHERE current_environment.id = target."environmentId" AND current_environment.admission_state = 'open')
+      AND (($14::text = 'test' AND $12::text IS NULL AND $13::text IS NULL)
+        OR ($14::text = 'tenant-authorized' AND EXISTS (
+          SELECT FROM public.read_current_tenant_payment_authorization(target."environmentId", target."workspaceId",
+            floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint) authorized
+          WHERE authorized.arn = $12 AND authorized.version_id = $13)))` : "";
   return `WITH target AS MATERIALIZED (${heldApprovalTarget(true)}),
   exact AS MATERIALIZED (
     SELECT target.*, (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS approved_at
@@ -135,7 +151,7 @@ function registerApprovalStatement(child: boolean, lifecycle = false) {
       (id, instance_id, job_id, deployment_id, purchase_order_id, release_id, artifact_ref, review_sha256, approved_by, approved_at${child ? ", dispatch_kind" : ""}${snapshotColumns})
     SELECT $4, "appInstanceId", job->>'id', deployment->>'id', "purchaseOrderId", job #>> '{payload,scope,releaseId}',
       deployment->>'artifactRef', $5, $3, approved_at${child ? ", 'web_child'" : ""}${snapshotValues} FROM exact
-    ON CONFLICT (instance_id) DO NOTHING RETURNING id, approved_at
+    ON CONFLICT ${lifecycle ? "(instance_id) WHERE superseded_at IS NULL " : ""}DO NOTHING RETURNING id, approved_at
   )
   INSERT INTO first_open_execution_events (execution_id, sequence, step, status, at)
   SELECT id, 1, 'approval', 'completed', approved_at FROM inserted`;
@@ -145,7 +161,8 @@ const REGISTER_APPROVAL = registerApprovalStatement(false);
 const REGISTER_CHILD_APPROVAL = registerApprovalStatement(true);
 const REGISTER_LIFECYCLE_APPROVAL = registerApprovalStatement(true, true);
 
-const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND instance.status = 'pending'
+const summaryColumns = (lifecycle: boolean) => `instance.id AS "instanceId", instance.workspace_id AS "workspaceId",
+  ((opened.id IS NULL${lifecycle ? " OR public.first_open_payment_retryable(opened.id)" : ""}) AND instance.status = 'pending'
   AND instance.provisioning_source = 'payment_success' AND instance.provisioned_at IS NULL AND instance.access_url = ''
   AND EXISTS (
     SELECT 1 FROM app_instance_deployments deployment
@@ -155,9 +172,10 @@ const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND ins
     WHERE deployment.app_instance_id = instance.id AND deployment.status = 'planned' AND deployment.mode IN ('aws_sandbox','aws_production')
       AND deployment.subscription_id = instance.subscription_id AND ${paidOrderMatches}
       AND job.dedupe_key = '${FIRST_ONBOARDING_PREFIX}' || instance.id AND job.id <> '${FIRST_OPEN_BASELINE_BINDING.jobId}'
-      AND job.job_type = 'apply' AND job.status = 'pending' AND job.attempts = 0 AND job.max_attempts = 1
-      AND job.available_at = ${FIRST_ONBOARDING_HOLD_AT} AND job.lease_owner IS NULL AND job.lease_token IS NULL
-      AND job.lease_expires_at IS NULL AND job.completed_at IS NULL
+      AND job.job_type = 'apply' AND job.available_at = ${FIRST_ONBOARDING_HOLD_AT}
+      AND (${lifecycle ? "public.first_open_payment_retryable(opened.id) OR " : ""}
+        (job.status = 'pending' AND ${lifecycle ? "job.attempts = job.max_attempts - 1" : "job.attempts = 0 AND job.max_attempts = 1"}
+          AND job.lease_owner IS NULL AND job.lease_token IS NULL AND job.lease_expires_at IS NULL AND job.completed_at IS NULL))
   )) AS eligible, opened.id AS "executionId", opened.approved_at AS "approvedAt",
   opened.dispatch_kind AS "dispatchKind", opened.dispatch_started_at AS "dispatchStartedAt",
   CASE
@@ -177,9 +195,9 @@ const SUMMARY_COLUMNS = `instance.id AS "instanceId", (opened.id IS NULL AND ins
     ELSE 'waiting'
   END AS status, coalesce(progress.step, 'approval') AS step`;
 
-const SUMMARY_TABLES = `FROM app_instances instance
+const summaryTables = (activeOnly: boolean) => `FROM app_instances instance
   JOIN users actor ON actor.id = $1 AND actor.status = 'active' AND actor.is_platform_admin = 1
-  LEFT JOIN first_open_executions opened ON opened.instance_id = instance.id
+  LEFT JOIN first_open_executions opened ON opened.instance_id = instance.id${activeOnly ? " AND opened.superseded_at IS NULL" : ""}
   LEFT JOIN app_instance_deployments bound_deployment ON bound_deployment.id = opened.deployment_id
     AND bound_deployment.app_instance_id = instance.id
   LEFT JOIN deployment_jobs bound_job ON bound_job.id = opened.job_id AND bound_job.deployment_id = bound_deployment.id
@@ -188,25 +206,26 @@ const SUMMARY_TABLES = `FROM app_instances instance
     ORDER BY sequence DESC LIMIT 1
   ) progress ON true`;
 
-const READ_SUMMARY = `SELECT ${SUMMARY_COLUMNS} ${SUMMARY_TABLES} WHERE instance.id = $2`;
-const READ_LIFECYCLE_SUMMARY = `SELECT ${SUMMARY_COLUMNS}, opened.binding_version AS "bindingVersion" ${SUMMARY_TABLES} WHERE instance.id = $2`;
-const LIST_SUMMARIES = `SELECT ${SUMMARY_COLUMNS} ${SUMMARY_TABLES}
+const READ_SUMMARY = `SELECT ${summaryColumns(false)} ${summaryTables(false)} WHERE instance.id = $2`;
+const READ_LIFECYCLE_SUMMARY = `SELECT ${summaryColumns(true)}, opened.binding_version AS "bindingVersion" ${summaryTables(true)} WHERE instance.id = $2`;
+const listSummariesSql = (lifecycle: boolean) => `SELECT ${summaryColumns(lifecycle)} ${summaryTables(lifecycle)}
   WHERE instance.id IN (SELECT jsonb_array_elements_text($2::jsonb))`;
-const LOG_COLUMNS = `${SUMMARY_COLUMNS}, coalesce((
+const logColumns = (lifecycle: boolean) => `${summaryColumns(lifecycle)}, coalesce((
     SELECT jsonb_agg(jsonb_build_object('step', event.step, 'status', event.status, 'at', event.at,
       'errorCode', event.error_code) ORDER BY event.sequence)
     FROM first_open_execution_events event WHERE event.execution_id = opened.id
   ), '[]'::jsonb) AS events`;
-const READ_LOG = `SELECT ${LOG_COLUMNS} ${SUMMARY_TABLES} WHERE instance.id = $2`;
-const READ_DISPATCH_LOG = `SELECT ${LOG_COLUMNS},
+const readLogSql = (lifecycle: boolean) => `SELECT ${logColumns(lifecycle)} ${summaryTables(lifecycle)} WHERE instance.id = $2`;
+const readDispatchLogSql = (lifecycle: boolean) => `SELECT ${logColumns(lifecycle)},
   opened.dispatch_token AS "dispatchToken", opened.dispatch_outcome AS "dispatchOutcome", opened.dispatch_task_arn AS "dispatchTaskArn",
   opened.dispatch_host_task_arn AS "dispatchHostTaskArn", opened.dispatch_child_pid AS "dispatchChildPid",
   opened.dispatch_child_exit_at AS "dispatchChildExitAt", opened.dispatch_child_exit_code AS "dispatchChildExitCode",
   opened.dispatch_child_exit_signal AS "dispatchChildExitSignal"
-  ${SUMMARY_TABLES} WHERE instance.id = $2 AND opened.id = $3`;
+  ${summaryTables(false)} WHERE instance.id = $2 AND opened.id = $3`;
 
 interface SummaryRow {
   instanceId: string;
+  workspaceId: string;
   eligible: boolean;
   executionId: string | null;
   approvedAt: number | string | null;
@@ -288,29 +307,37 @@ function logEvent(event: Omit<FirstOpenLogEvent, "reason">): FirstOpenLogEvent {
   return { step, status, at, errorCode, reason };
 }
 
-export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdminStore {
+export function createFirstOpenAdminStore(db: ApplicationDatabase, installed?: PaymentEnvironment): FirstOpenAdminStore {
+  const lifecycleRead = Boolean(installed?.environment);
+  async function visibleSummary(row: SummaryRow): Promise<FirstOpenInstanceSummary> {
+    const view = summary(row);
+    if (!view.eligible || installed?.tenantPaymentMode !== "tenant-authorized" || !installed.environment) return view;
+    const pin = await readFirstOpenPaymentPin(db, installed.environment, row.workspaceId);
+    return pin ? view : { ...view, eligible: false, waitingForTenantPayment: true };
+  }
   return {
     async listSummaries(instanceIds: readonly string[], actorId: string): Promise<FirstOpenInstanceSummary[]> {
       if (instanceIds.length === 0) return [];
-      const { results } = await db.prepare(LIST_SUMMARIES).bind(actorId, JSON.stringify(instanceIds)).all<SummaryRow>();
-      return results.map(summary);
+      const { results } = await db.prepare(listSummariesSql(lifecycleRead)).bind(actorId, JSON.stringify(instanceIds)).all<SummaryRow>();
+      return Promise.all(results.map(visibleSummary));
     },
     async read(instanceId: string, actorId: string, executionId?: string): Promise<FirstOpenInstanceView | null> {
       if (executionId !== undefined) {
         if (!isFirstOpenDispatchLookupId(executionId)) return null;
-        const row = await db.prepare(READ_DISPATCH_LOG).bind(actorId, instanceId, executionId).first<FirstOpenDispatchLogRow>();
+        const row = await db.prepare(readDispatchLogSql(lifecycleRead)).bind(actorId, instanceId, executionId).first<FirstOpenDispatchLogRow>();
         if (!row || row.instanceId !== instanceId || row.executionId !== executionId) return null;
         return { ...summary(row), events: row.events.map(logEvent), dispatch: dispatchObservation(row) };
       }
-      const row = await db.prepare(READ_LOG).bind(actorId, instanceId).first<FirstOpenLogRow>();
-      return row ? { ...summary(row), events: row.events.map(logEvent) } : null;
+      const row = await db.prepare(readLogSql(lifecycleRead)).bind(actorId, instanceId).first<FirstOpenLogRow>();
+      return row ? { ...await visibleSummary(row), events: row.events.map(logEvent) } : null;
     },
     async approve(instanceId: string, actorId: string, options?: FirstOpenApprovalOptions): Promise<FirstOpenExecutionView | null> {
       const lifecycle = options?.lifecycle === true;
-      if (lifecycle && (options?.dispatchKind !== "web_child" || !options.environment)) return null;
+      if (lifecycle && (options?.dispatchKind !== "web_child" || !options.environment || !options.tenantPaymentMode)) return null;
       const readLatest = () => db.prepare(lifecycle ? READ_LIFECYCLE_SUMMARY : READ_SUMMARY).bind(actorId, instanceId);
       const startApproved = async (row: SummaryRow, insertedId?: string) => {
-        if (!options || !row.executionId || (lifecycle && row.bindingVersion !== LIFECYCLE_FIRST_OPEN_VERSION) || (row.executionId !== insertedId &&
+        if (!options || !row.executionId || (lifecycle && row.bindingVersion !== LIFECYCLE_FIRST_OPEN_VERSION) ||
+          row.status !== "waiting" || (row.executionId !== insertedId &&
           (options.dispatchKind !== "web_child" || row.dispatchKind !== "web_child" || row.dispatchStartedAt !== null))) return;
         try { await options.afterCommit(row.executionId); }
         catch { console.error(options.dispatchKind === "web_child" ? "FIRST_OPEN_WEB_CHILD_START_UNCONFIRMED" : "FIRST_OPEN_WEB_INVOKE_UNCONFIRMED"); }
@@ -322,11 +349,21 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
       };
       const initial = await readLatest().first<SummaryRow>();
       if (!initial) return null;
-      if (initial.executionId || !initial.eligible) {
+      if (!initial.eligible || (initial.executionId && !lifecycle)) {
         await startApproved(initial);
         return summary(initial).execution;
       }
 
+      const paymentMode = options?.tenantPaymentMode ?? null;
+      const payment = lifecycle && paymentMode === "tenant-authorized" && options.environment
+        ? await readFirstOpenPaymentPin(db, options.environment, initial.workspaceId) : null;
+      if (paymentMode === "tenant-authorized" && (!payment || options?.verifyTenantPayment &&
+        !await options.verifyTenantPayment(initial.workspaceId, payment))) throw new FirstOpenPaymentConfigurationRequired();
+      if (initial.executionId && options?.environment) {
+        const reopened = await db.prepare(`SELECT public.reopen_first_open_payment_approval($1, $2, $3, $4) AS reopened`)
+          .bind(initial.executionId, instanceId, actorId, canonicalJson(options.environment)).first<{ reopened: boolean }>();
+        if (!reopened?.reopened) return readExecution();
+      }
       const jobId = await stableId("job", FIRST_ONBOARDING_PREFIX + instanceId);
       if (jobId === FIRST_OPEN_BASELINE_BINDING.jobId) return null;
       const target = await db.prepare(heldApprovalTarget(false)).bind(jobId, instanceId, actorId).first<ApprovalTarget>();
@@ -335,6 +372,7 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
       const review = await loadFirstOnboardingReview(jobId, {
         databaseProfile: options?.databaseProfile,
         environment: options?.environment,
+        allowReapproval: options?.lifecycle,
         readOne: async () => target,
         async readRelease(id) {
           const row = await db.prepare(READ_RELEASE).bind(id).first<{ document: SoftwareRelease }>();
@@ -350,11 +388,15 @@ export function createFirstOpenAdminStore(db: ApplicationDatabase): FirstOpenAdm
       const scopeJson = lifecycle ? canonicalJson(firstOpenApprovalScope(review)) : null;
       const environmentJson = lifecycle ? canonicalJson(options?.environment) : null;
       const snapshot = scopeJson && environmentJson ?
-        [scopeJson, await sha256Hex(scopeJson), await sha256Hex(environmentJson), environmentJson] : [];
+        [scopeJson, await sha256Hex(scopeJson), await sha256Hex(environmentJson), environmentJson, payment?.arn ?? null, payment?.versionId ?? null, paymentMode] : [];
       const [, current] = await db.batch<SummaryRow>([db.prepare(register).bind(jobId, instanceId, actorId,
         executionId, review.reviewSha256, canonicalJson({ configuration, desiredPlan, deployment, job, purchaseOrderId }),
         canonicalJson(release), ...snapshot), readLatest()]);
       const [row] = current.results;
+      if (!row?.executionId && payment && options?.environment) {
+        const latest = await readFirstOpenPaymentPin(db, options.environment, initial.workspaceId);
+        if (!latest || canonicalJson(latest) !== canonicalJson(payment)) throw new FirstOpenPaymentConfigurationRequired();
+      }
       if (row) await startApproved(row, executionId);
       return row ? summary(row).execution : null;
     },

@@ -1,6 +1,6 @@
 # SaaS 平台 AWS 常驻部署与整套删除
 
-**现行开通状态。** 正式业务调用链、逐单清理权限、失败开通资源核销、付款草稿恢复及正式租户收款固定版本消费通过本机离线验证。生命周期分离已完成离线验收。真实 AWS 部署和镜像发布保持暂停，旧上线与退役回执保留。 [双环境动态租户隔离](saas-platform-deployment-tenant-opening-separation-change.md#separation-dynamic-tenant-isolation) · [本地检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
+**现行开通状态。** 平台部署与租户开通生命周期分离，离线验收通过。第 8 节单租户 TLS 到期后的受控恢复、建表 CHECK 校验及双环境联测均已通过。真实 AWS 部署、镜像发布和 T4.3 正式数据库切换继续暂停。 [本地检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-expired-tls-and-ddl) · [验收回执](../outputs/platform-tenant-opening-separation/section8-expiry-acceptance-receipt.json) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
 
 **2026-12-08（温尼伯）｜六项审核修复已通过离线验收。** 同名栈和共享 Gateway 冲突会在写入前拦截。初始化、ECR 目标绑定及验收会话续发沿用每环境目标材料。 [审核修复证据](saas-first-open-ecs-migration-plan.md#platform-portability-review-fixes-20261208)
 
@@ -140,52 +140,66 @@ node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.m
 
 ### 5.0 目标配置、部署和删除
 
-每个环境维护一份 `target.json`。从[目标配置样例](../ops/platform-hosting-deploy-v1/target.example.json)复制字段，填写本次准确的 ARN、名称和资源 ID。样例中的 ID、域名、摘要均为合成值。脚本的 AWS Profile 从命令行选择。`plan` 独立验证 STS 返回的账号和执行身份。
+每个环境维护一份 `target.json`。首次安装时，把[最简目标样例](../ops/platform-hosting-deploy-v1/target.auto-network.example.json)复制到材料目录并改名为 `target.json`，再替换样例的账号、角色、资源引用和域名。网络方面只需填写 `region` 并在命令行指定 AWS Profile，整段 `network` 可以省略。`plan` 独立验证 STS 返回的账号和执行身份。需要显式复用网络时，可参考[含完整网络的目标样例](../ops/platform-hosting-deploy-v1/target.example.json)。
 
 | 配置 | 谁准备及如何核对 |
 |---|---|
 | `mode`、`account`、`region`、`environment`、`prefix`、`principalArn` | 首次安装用 `install`，两个栈名都必须空闲。预览会逐个列出已占用的栈名和物理 ID。已安装环境用 `update`，写入基础设施回执的 `environment.stackId`、`environment.cellStackId` 到 `stackIds.platform` 和 `stackIds.cell`。计划按准确栈 ID 回读两份 Original、物理资源、RoleARN 和模板摘要。`names` 可覆盖资源默认名称。 |
 | `roles`、`coordinationTableId` | 环境管理员先准备平台与 Cell 的 CloudFormation 执行角色、Web ECS 执行角色和协调表。表的分区键为字符串 `operationKey`。默认表名为 `<prefix>-operations`，可用 `names.coordination` 覆盖。使用表的 `TableId`，部署、控制库初始化和删除共享同一把环境锁。 |
-| `network` | 网络管理员提供 VPC、IGW 和两个实际可用区，选择四段互不重叠的 CIDR。脚本创建专用应用公网子网及 RDS 私有子网。如果复用外部应用路由表，填写 `applicationRouteTableId`，并逐个提供已关联 Gateway Endpoint 的 `id`、`policySha256`。缺少关联时计划报告 `GATEWAY_ASSOCIATION_REQUIRED`。部署和删除预览使用平台栈的实际端点 ID 核对全部关联。平台持有的端点若关联其他路由表，预览列出全部关联，删除执行遇到同一冲突时在变更前停止。 |
+| `network` | 首次安装由 `foundation:prepare` 填齐 VPC、互联网网关、两个可用区和四段子网 CIDR。合法的显式覆盖优先，部分配置只补缺项。复用外部应用路由表时，填写 `applicationRouteTableId` 和已关联端点的 `id`、`policySha256`。缺少关联时计划报告 `GATEWAY_ASSOCIATION_REQUIRED`。部署与删除预览均核对平台栈持有端点的全部路由表关联，关联其他环境时列出冲突。 |
 | `edge` | 填写 `zoneName`、平台 `domain` 和租户通配符基域 `tenantDomain`。首次准备时 `hostedZoneId`、`certificateArn` 可填 `null`。公网证书需覆盖 `domain` 和 `*.tenantDomain`。旧 `trustStoreArn` 只用于历史资源归属核对。 |
 | `repository`、`release`、`publication` | 镜像管理员在目标账号和区域准备私有 ECR。准备部署时填 `release.image`（完整 `仓库@sha256:…`）和 `release.sourceCommit`。GitHub Actions 直推使用 `publication.environment`、`publication.roleArn`，发布绑定从同一份 `target.json` 派生。部署计划读取准确镜像摘要，并模拟目标 ECS 执行角色的拉取权限。 |
 | `rds`、`control` | 环境管理员提供目标区域 KMS。首次准备时 `rds.ca.pin.arn`、`rds.ca.pin.versionId` 和待确认的 `rds.ca.sha256` 可填 `null`，`rds.ca.pin.jsonKey` 填 `pem`。控制库取基础设施独立回读的 `environment.rds.host`，可省略 `control.host`，显式值必须匹配。`control.database` 为 `techlong_control`。`control.logins.web` 和 `control.logins.stripe` 各有 `role`、`arn`、`jsonKey`、`versionId`，使用客户管理密钥时补 `kmsKeyArn`。私密值留在 Secret 或私有进程环境中。 |
 | `firstOpen` | 可选的开通候选输入。使用同一目标文件登记固定的租户 ECR 镜像、已准备的 Web 与开通角色、协调所需的归属表、固定基线桶、控制签名公钥 Secret 版本和支付公钥。配置这一节时补齐 `control.logins.reader` 与 `control.logins.writer` 固定版本。实际栈 ID、网络和 RDS 归属由部署回读登记。逐单绑定写入和完整链待验时，模板保持 Web 开通开关关闭。 |
 
-#### 第 0 步准备域名、证书和区域 CA
+<a id="第-0-步准备域名证书和区域-ca"></a>
 
-复制目标样例到材料目录，按上表填写目标环境和域名。登录同一 AWS Profile。`foundation:prepare` 默认只读，核对 STS 身份、公有托管区、ACM 公共证书和目标区域的 AWS 官方 RDS CA。计划逐项输出复用、创建、费用和人工操作。带 `--apply` 执行同一批计划，可额外传 `--approve` 与输出的 `approval` 做准确摘要比对。
+#### 第 0 步准备 VPC、互联网网关、域名和证书
+
+首次安装按上表填写环境和域名，再登录目标 AWS Profile。最简样例中字段按下列方式处理。
+
+| 分类 | 字段及操作 |
+|---|---|
+| 必填 | 样例中的 `schema`、`mode` 标识首次安装。替换 `environment`、`prefix`、`account`、`region`、`principalArn`、`coordinationTableId`、`repository`、三项 `roles`、`edge` 的区名及两个域名，以及 `rds.kmsKeyArn`。使用具备目标权限的 AWS Profile。样例的 CA `jsonKey` 使用 `pem`。 |
+| 可选覆盖 | 首次安装可按需固定 `network.vpcId`、`network.vpcCidr`、`network.internetGatewayId`、`network.zones`、`network.publicSubnets`、`network.databaseSubnets`。这六项的缺失值可省略或填 `null`、`[]`。可只给一个可用区，或在某类子网的一项中只固定可用区或 CIDR。可用 `network.reservedCidrs` 登记要避开的 CIDR 字符串。已有托管区、公网证书或区域 RDS CA 引用可以显式固定。 |
+| 工具生成 | 准备成功后，`target.json` 记录 VPC ID 和 CIDR、网关 ID、两个可用区和四段子网规划，以及托管区 ID、证书 ARN、CA Secret ARN、版本和摘要。原文件会备份，其他配置保留。 |
+
+`foundation:prepare` 默认只读，核对 STS 身份、公有托管区、ACM 公共证书和目标区域的 AWS 官方 RDS CA，并预览准备后的完整网络。计划展示目标账号和区域、两个可用区、VPC CIDR、两段应用公网子网和两段 RDS 私有子网，以及已有或待创建资源、失效 ID、冲突处理、费用和人工操作。带 `--apply` 执行同一批计划，可额外传 `--approve` 与输出的 `approval` 做准确摘要比对。
 
 ```powershell
-$Materials = '.\aws_deploy_materials\'
-$DeployProfile = 'techlong-sandbox-user'
-npm.cmd run foundation:prepare -- "$Materials" --profile "$DeployProfile"
-npm.cmd run foundation:prepare -- "$Materials" --profile "$DeployProfile" --apply
-npm.cmd run foundation:config -- "$Materials"
+npm.cmd run foundation:prepare -- .\aws_deploy_materials\ --profile techlong-sandbox-user
+npm.cmd run foundation:prepare -- .\aws_deploy_materials\ --profile techlong-sandbox-user --apply
+npm.cmd run foundation:config -- .\aws_deploy_materials\
 ```
 
 执行参数及结果：
 
 | 项目 | 用法 |
 |---|---|
-| 材料目录 | 放置 `target.json`，每套环境使用自己的目录。`--profile` 选择具备目标权限的 AWS CLI Profile。 |
-| `--apply`、可选 `--approve <SHA-256>` | 使用同目录 `foundation-prepare.plan.json` 的目标、身份、已预览资源和材料摘要。若这些输入在执行前变化，先看诊断再重新预览。 |
+| 材料目录 | 放置 `target.json`，每套环境使用自己的目录。`--profile` 选择具备目标权限的 AWS CLI Profile。规划读取目标区的可用区、VPC、对等连接、路由表及目标 VPC 的已有子网，准备阶段另外读取互联网网关和 VPC DNS 属性。新建网络的执行身份还需获准创建并标记 VPC 和互联网网关、启用 VPC DNS 属性及关联该网关。 |
+| `--apply`、可选 `--approve <SHA-256>` | 使用同目录 `foundation-prepare.plan.json` 的身份、材料摘要和已预览的网络方案。写入前重查已选可用区、网段占用和资源绑定。与计划冲突时停止，重新预览后再决定。 |
 | `FOUNDATION_PREPARE_WAITING_FOR_DNS_OR_ACM` | 按 `manual` 在父区 DNS 添加 NS，或在当前权威 DNS 添加 ACM 指定的 CNAME，再重复原 `--apply`。ACM 签发和目标 Route 53 委派均通过后才回填。既有 DNS 记录保持原值，冲突时单列。等待期间保留原计划和当批 journal。 |
-| `FOUNDATION_PREPARE_READY`、`FOUNDATION_PREPARE_ALREADY_READY` | 托管区 ID、公网证书 ARN、RDS CA Secret ARN 与版本及 CA SHA-256 已独立回读。工具备份原始 `target.json` 并回填。`foundation-prepare.receipt.json` 供部署配置和删除预览使用。 |
+| `FOUNDATION_PREPARE_READY`、`FOUNDATION_PREPARE_ALREADY_READY` | VPC ID 和 CIDR、互联网网关 ID、DNS 属性、网关关联，以及托管区 ID、公网证书 ARN、RDS CA Secret ARN、版本及 SHA-256 均已独立回读。回填的两区四子网规划供下一阶段 CloudFormation 创建资源。`foundation-prepare.receipt.json` 记录创建或复用来源和独占或共享归属，供配置生成和删除预览使用。 |
 | 中断或写入结果不明 | 继续使用原材料目录及已批 `--apply`。入口先按准确名称、调用标识、标签和版本回读；结果仍不明时报告到具体操作，防止重复申请或覆盖。保留 `foundation-prepare.<approval>.journal.json`。 |
+
+首次安装优先沿用合法的显式配置和归属明确的 VPC，选取两个可用的标准可用区，排除 Local Zone、Wavelength Zone 和不可用区。新建 VPC 时从 RFC 1918 私网范围优先选 `/16`，避开目标区已有 VPC 的主、附加 CIDR 及可识别的对等连接和路由网段。首选冲突则检查其他网段，必要时选择能够容纳四段子网的 `/17` 至 `/24`。每区规划一段默认 `/26` 应用公网子网和一段默认 `/27` RDS 私有子网，避开已有子网和配置的保留区间。已查无的 VPC 或网关 ID 会在预览中单列，必要时创建 VPC、启用两项 DNS 属性并关联网关。明确指定的 CIDR 或子网发生冲突时报告，已部署的 `update` 环境仍沿用实际栈绑定的 VPC、可用区和子网。
+
+自动规划、新 VPC 和互联网网关的网络固定费用增量为 USD 0/月。公网 IPv4 和实际数据传输按既有口径计费。准备步骤创建获批的 VPC 和互联网网关。专用子网、路由表、安全组及 S3/DynamoDB Gateway Endpoint 仍由 CloudFormation 部署。平台准备时报出的域名和 CA 费用继续适用。 [VPC 计费](https://aws.amazon.com/vpc/pricing/)
 
 租户管理身份使用程序生成的独立 TLS 私钥和证书。两项分别保存为 `management_tls_private_key` 和 `management_tls_certificate`，与业务字段复用同一个租户运行 Secret。ECS 固定到同一版本。平台从受信任的逐单绑定读取证书指纹，在私网 9443 验证证书域名、有效期和已解析的任务地址。托管区和 ACM 用于公网 HTTPS。开通 JWT Secret 保存 `signingPrivateKeyPem` 和 `signingPublicKeyPem`。原 HMAC 派生、`foundation-trust-ca.pem`、`foundation-trust.json` 与 S3 CA 对象版本归入历史记录。 [当前验收进度](saas-first-open-ecs-migration-plan.md#independent-tls-portable-first-open)
 
 ### 正式 Web 付款与首开材料
 
 1. 在同一个 `target.json` 的 `firstOpen.stripe` 指定 `secretKey` 和 `webhookSecret`，各用 `arn`、`jsonKey`、`versionId` 引用固定 Secret。`stripePublishableKey` 决定 test 或 live 模式。实际值由 ECS 注入，仅付款专用处理器可读取。Stripe 的回调地址使用本环境公开域名的 `/api/stripe/webhook`。Web 和回调继续使用各自的控制库角色。
-2. 按下文的 `prepare-platform-control.mjs plan/apply` 获得控制库回执。配置 Stripe 时，该入口安装 `platform_first_purchase` 的受限函数，换连接核对函数正文和授权，并把 `portablePurchaseSha256` 写入回执。已有环境须先具备 `0015–0016` 账本和四个运行身份，此后可单独追加付款函数或复用已经校验的函数。Web 发布预览缺此证明时会停止。
+2. 将环境租户镜像对应的已封存发布候选放在 `firstOpen.tenantReleaseCandidate`，其仓库与 `firstOpen.tenantImage` 一致。按下文的 `prepare-platform-control.mjs plan/apply` 核对注册表清单，安装并校验控制库发布目录，通过 `registerVerifiedRelease` 登记，再换连接回读。配置 Stripe 时同时核对 `platform_first_purchase` 的受限函数及授权。Web 发布预览使用目录登记摘要、`portablePurchaseSha256` 和首开权限证明。材料不匹配或独立回读缺失时停止。
 3. `firstOpen.installation` 只接收环境级版本和授权引用。填写 `baselineVersions`、`control`、`bootstrapLogin`、`bootstrapSeed`、`mediaRoleBoundaryArn`、`tenantExecutionRoleBoundaryArn`、`cleanup` 和 `tenantPayment`。两份 IAM 边界各有固定职责。`tenantPayment` 的测试模式固定本环境获批的测试 Secret，正式模式查询同环境同工作区的有效授权。付款回调登记作业，管理员批准时冻结执行范围，物理绑定由领取后的真实资源回读登记。
-4. 保持 `foundation:prepare`、`foundation:config` 和 `deploy.mjs plan/apply` 的材料目录与 Profile 用法。开启自动开通时，控制库入口追加 `0017–0020` 并独立回读。已有 `0017–0018` 时只追加尚未应用的迁移。零客户订单即可安装。Web 发布前按实际 RoleId、信任策略、自建托管策略的默认版本、CloudFormation 执行角色补件及两份权限边界回读。缺证或实际策略与候选发生变化时停止发布。Web 任务的受控 IAM 策略由同一生成器拆分，避免超出单文档及角色内联容量。 [IAM 生成器](../ops/aws-sandbox/first-open-web-iam-candidate.mjs) · [本轮检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-lifecycle-separation)
+4. 保持 `foundation:prepare`、`foundation:config` 和 `deploy.mjs plan/apply` 的材料目录与 Profile 用法。开启自动开通时，控制库入口补齐至 `0024`，已有环境只追加缺失的迁移并保留原校验和。控制库就绪须回读发布目录完整约束、Writer 列级权限和环境对应的 Secret 命名空间。已有 PostgreSQL 16 自动命名约束在结构和语义一致时可直接复用。零客户订单即可安装。Web 发布前按实际 RoleId、信任策略、自建托管策略的默认版本、CloudFormation 执行角色补件及两份权限边界回读。缺证或实际策略与候选发生变化时停止发布。Web 任务的受控 IAM 策略由同一生成器拆分，避免超出单文档及角色内联容量。 [IAM 生成器](../ops/aws-sandbox/first-open-web-iam-candidate.mjs) · [本轮检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-section-8-audit-recheck)
 
 **付款草稿恢复。** 已有环境仍通过 `prepare-platform-control.mjs plan/apply` 预览并审定付款目录的增量升级。只有新目录独立回读后签发的 `portablePurchaseSha256` 可用于带草稿恢复的 Web 发布。旧订单及现有权限边界保留。创建或附加失败时，在原草稿十分钟内用同一套餐及配置重新提交。超时、旧草稿缺摘要或凭据与请求发生变化时保留待核对。 [设计与验收](saas-platform-deployment-tenant-opening-separation-change.md#separation-checkout-draft-recovery)
 
 正式租户收款由工作区所有者通过同源 `/api/workspaces/<workspaceId>/tenant-payment-authorization` 查询和确认。批准的账号内凭据管理端先核定租户自己的收款材料和固定版本，发布规定的环境、工作区、所有者、使用模式及版本标签。应用通过确定性名称读取元数据。`POST` 提交本次所有者确认，`DELETE` 携带 `GET` 或 `POST` 返回的 `ETag`。本入口不接收租户提交的 ARN、版本或 Secret 值。 [授权实现](../ops/platform-hosting-v1/tenant-payment-authorization.ts)
+
+已付款但缺授权的实例显示“等待租户收款配置”。工作区所有者补齐后，管理员可继续审批原订单。审批只核对授权元数据并冻结固定版本；子进程读取值和写入前再次核对。授权撤销或变化时停止。只有旧执行明确未启动或已经结束、没有有效租约和资源写入时，才能重新审批原订单。控制库保留旧快照、日志和累计领取次数。已有部分资源时沿原单核销，结果不明确时先读回。 [第 8.2 节](saas-platform-deployment-tenant-opening-separation-change.md#82-缺少租户收款授权时保留原付款订单)
 
 获准后，开通子进程按本环境、工作区及审批时点读取准确的 Secret 版本。它在读取前后和写入租户运行 Secret 前复核授权，失效或版本不符时停止。付款凭据留在子进程和该租户的运行 Secret 中。 [验收与边界](saas-platform-deployment-tenant-opening-separation-change.md#separation-tenant-payment-fixed-version)
 
@@ -193,7 +207,26 @@ npm.cmd run foundation:config -- "$Materials"
 
 ### 租户管理 TLS 固定版本轮换
 
-部署操作员入口接收现行环境绑定、租户和操作员身份、准确堆栈和 ECS 服务、原始模板 SHA-256、当前 Secret ARN／版本／证书指纹，以及一个独立候选版本 ID。对于专属执行角色，计划还携带 `executionRole.fence` 及 `executionRole.role` 的准确回执。批准摘要使用规范化 JSON 的 SHA-256。`prepare` 在同一个 Secret 暂存候选，业务键值和 `AWSCURRENT` 标签保持原值。`activate` 先独立核对执行角色及原版本，再临时允许同一 ARN 的两个版本。只有角色回读通过才更新任务定义。旧任务排空后移除旧版本权限并回读。`rollback` 以同样次序恢复原版本。`READY` 或 `ALREADY_READY` 回执包含当前角色和版本，可作后续轮换输入。`PENDING` 表示可继续用原命令回读，`UNCONFIRMED` 时先核对栈和角色状态。初次开通记录保留。 [轮换入口](../scripts/rotate-tenant-management-tls.ts) · [操作计划字段](../ops/platform-hosting-v1/tenant-management-tls-aws.ts)
+部署操作员入口接收现行环境绑定、租户和操作员身份、准确堆栈和 ECS 服务、原始模板 SHA-256、当前 Secret ARN／版本／证书指纹，以及独立的候选版本 ID。过期恢复还需要专属执行角色的 `executionRole.fence` 和 `executionRole.role` 回执。批准摘要为规范化 JSON 的 SHA-256。用原 Profile 运行以下命令，并将第一条的成功 JSON 保存为第二条所用回执。
+
+```powershell
+node --experimental-strip-types scripts/rotate-tenant-management-tls.ts prepare "<计划文件>" "<批准摘要>" "<Profile>"
+node --experimental-strip-types scripts/rotate-tenant-management-tls.ts activate "<计划文件>" "<批准摘要>" "<Profile>" "<prepare 回执文件>"
+node --experimental-strip-types scripts/rotate-tenant-management-tls.ts rollback "<计划文件>" "<批准摘要>" "<Profile>" "<prepare 回执文件>"
+```
+
+`prepare` 在现有租户 Secret 暂存候选，保持业务字段及 `AWSCURRENT` 标签。正常轮换要求当前版本明确健康。原证书经签名、域名、指纹及私钥核对且确已过期时，允许使用准确的旧栈、任务定义、固定版本、执行角色、部署及任务回读恢复。旧任务全部退出或重复启动可以继续。服务期望数量为零、归属不明或部署冲突时停止。专属执行角色路径在暂存、放开版本权限和更新工作负载前，由 Web 用当前控制库验证本单仍有效、没有退役或冲突作业。`rollback` 仅适用于原证书仍有效的情况。
+
+轮换方分别读取同一服务的 RUNNING 和 STOPPED 清单。每页和每批详情读取最多 100 条，每种状态最多 20 页及 2,000 条。短页有 `nextToken` 时继续读取。发现令牌循环、跨页重复、两种状态中的任务重叠、详情集不齐或超限时停止。旧证书过期恢复仍要求已完成的单一原部署，零运行和已核实的原版本 PENDING 可以继续。FAILED 部署、未核实的过渡状态或其他任务版本须先完成独立复核。候选任务的私网核验也读取短页，活动副本总量上限仍为 16。 [分页恢复验收](saas-first-open-ecs-migration-plan.md#tenant-opening-ecs-task-pagination)
+
+`activate` 或 `rollback` 临时允许任务执行角色读取同一 Secret 的两个固定版本，独立回读后更新任务定义。操作员在本机运行脚本之前，私下设置 `TECHLONG_TENANT_TLS_ADMIN_COOKIE`（例如 `saas_session=<当前平台管理员会话>`）。会话值留在进程环境。CLI 通过获批平台 HTTPS 域名调用 Web。Web 用既有角色取得同租户只读会话，依据控制库绑定、最新租户栈变更令牌及当前任务／ENI 独立验证候选版本。它对每个明确健康的目标在私网 IPv4 TLS 9443 发起签名的 `GET /api/saas/control`，验证证书和租户配置，并返回与本次请求随机值、批准摘要及目标任务集合绑定的摘要。现有公网 ALB 仍拒绝租户域名的管理路径。控制库和 AWS 的读回分别执行，操作中有并发变化时沿用原计划重新核对。
+
+- `READY` 表示本次命令观察到了更新、全部新任务实际管理核验及角色最终权限回读。旧任务排空后，才收窄旧版本权限。
+- `ALREADY_READY` 表示预期版本已绑定，同一次命令仍重新完成真实管理核验和最终角色回读。两种成功回执均可用于后续轮换。
+- `PENDING` 表示仍缺明确健康、排空、管理接口或权限确认。恢复相应条件后用原计划、批准摘要和回执重跑 `activate` 或 `rollback`，无需重做 `prepare`。
+- `UNCONFIRMED` 表示回包或独立回读结果不明。先核对原计划的栈、任务和角色状态，再用同一操作回读。初次开通记录仍可追溯。
+
+部署此能力需安装包含 Web 只读入口的版本，并按实际 IAM 候选核对 Web 本单角色读取租户栈 `DescribeStackEvents` 的权限。当前分页修复已离线复验，真实启用须另行授权。 [轮换入口](../scripts/rotate-tenant-management-tls.ts) · [Web 核验](../ops/platform-hosting-v1/tenant-management-tls-probe-web.ts) · [本轮验收](saas-first-open-ecs-migration-plan.md#tenant-opening-ecs-task-pagination)
 
 ### 单租户退役
 
@@ -275,7 +308,9 @@ node --experimental-strip-types "$Ops/prepare-platform-control.mjs" renew-sessio
 
 将新令牌通过私有环境变量 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE` 传给同版本部署验收，格式为 `saas_session=<新令牌>`。验收成功返回 `ALREADY_READY`。令牌和 Cookie 留在进程环境，计划和证据只记录作用域、订单和到期时间。
 
-**整套删除。** 在同一环境的 `target.json` 添加 `deletion`。`principalArn` 为独立删除身份。`freeze` 绑定全部入口规则、服务、其他写入来源以及 `controlDatabase` 的实例标识、资源 ID、主机、库名和只读角色。`databases` 逐库确认归属、备份去留及移交。通过 `stacks`、`assets`、`containers` 和 `regions` 补充租户栈及栈外资源的准确范围和依赖证据。删除计划回读本环境归属标记及物理 ID，列出外部共享资源和相关对象。配置提供的运行 Secret 默认列为保留，可在已确认独占归属后单列处置。环境共用的 VPC、路由表、Gateway 端点、DNS 区、证书、信任存储、KMS、ECR 和协调表由原所有者持有。`TECHLONG_PLATFORM_RDS_CA_FILE` 和 `TECHLONG_PLATFORM_DELETE_CONTROL_RDS_URL` 供私网排空及最后回读使用。
+**整套删除。** 在同一环境的 `target.json` 添加 `deletion`。`principalArn` 为独立删除身份。`freeze` 绑定全部入口规则、服务、其他写入来源以及 `controlDatabase` 的实例标识、资源 ID、主机、库名和只读角色。`databases` 逐库确认归属、备份去留及移交。通过 `stacks`、`assets`、`containers` 和 `regions` 补充租户栈及栈外资源的准确范围和依赖证据。删除计划回读本环境归属标记及物理 ID，列出外部共享资源和相关对象。配置提供的运行 Secret 默认列为保留，可在已确认独占归属后单列处置。环境共用的 VPC、互联网网关、路由表、Gateway 端点、DNS 区、证书、信任存储、KMS、ECR 和协调表由原所有者持有。带平台独占准备回执的 VPC 和网关须通过实时关联和依赖核查，先清理下游栈和子网等资源，再解除并删除网关，最后删除 VPC。`TECHLONG_PLATFORM_RDS_CA_FILE` 和 `TECHLONG_PLATFORM_DELETE_CONTROL_RDS_URL` 供私网排空及最后回读使用。
+
+独占网络预览需要 EC2 网络依赖读取、`route53:ListHostedZonesByVPC`、`rds:DescribeDBSubnetGroups` 和针对现有子网的 `ram:ListResources`。依赖不明时停止。执行使用已核对网络的 `ec2:DetachInternetGateway`、`ec2:DeleteInternetGateway` 和 `ec2:DeleteVpc`，执行前再次核对归属与引用。共享 VPC 连同关联的互联网网关保留。
 
 ```powershell
 $DeleteProfile = '<独立删除 Profile>'

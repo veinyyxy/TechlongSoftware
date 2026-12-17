@@ -1,6 +1,6 @@
 import { get } from "node:https";
 import { checkServerIdentity, type TLSSocket } from "node:tls";
-import { CloudFormationClient, DescribeStacksCommand, GetTemplateCommand, ListStackResourcesCommand, ListChangeSetsCommand } from "@aws-sdk/client-cloudformation";
+import { CloudFormationClient, DescribeStackEventsCommand, DescribeStacksCommand, GetTemplateCommand, ListStackResourcesCommand, ListChangeSetsCommand } from "@aws-sdk/client-cloudformation";
 import { ECRClient, BatchGetImageCommand } from "@aws-sdk/client-ecr";
 import { ECSClient, DescribeServicesCommand, DescribeTaskDefinitionCommand, ListTasksCommand, DescribeTasksCommand } from "@aws-sdk/client-ecs";
 import { ElasticLoadBalancingV2Client, DescribeListenersCommand, DescribeLoadBalancersCommand, DescribeTargetGroupsCommand,
@@ -55,6 +55,7 @@ export function createFirstOpenInspectorSdk(credentials: Credentials, route53End
     const exact = input as never;
     switch (service + ":" + operation) {
       case "cloudformation:describe-stacks": return cfn.send(new DescribeStacksCommand(exact), options);
+      case "cloudformation:describe-stack-events": return cfn.send(new DescribeStackEventsCommand(exact), options);
       case "cloudformation:get-template": return cfn.send(new GetTemplateCommand(exact), options);
       case "cloudformation:list-stack-resources": return cfn.send(new ListStackResourcesCommand(exact), options);
       case "cloudformation:list-change-sets": return cfn.send(new ListChangeSetsCommand(exact), options);

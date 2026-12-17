@@ -133,16 +133,22 @@ export interface FirstOnboardingReviewFacts {
   release: SoftwareRelease | null;
 }
 
+export function isPendingFirstOnboardingAttempt(job: FirstOnboardingReviewFacts["job"], allowReapproval = false) {
+  return job.status === "pending" && Number.isSafeInteger(job.maxAttempts) &&
+    job.maxAttempts >= 1 && job.maxAttempts <= (allowReapproval ? 20 : 1) &&
+    job.attempts === job.maxAttempts - 1;
+}
+
 /** Prepares material for review only, never claims a row or admits cloud execution. */
 export async function reviewFirstOnboarding(facts: FirstOnboardingReviewFacts, taskRelease?: FirstOpenTaskRelease,
-  databaseProfile: SoftwareRelease["compatibility"]["databaseProfiles"][number] = "express_iam") {
+  databaseProfile: SoftwareRelease["compatibility"]["databaseProfiles"][number] = "express_iam", allowReapproval = false) {
   const expected = await buildFirstOnboardingJob(facts.scope);
   const { deployment: d, job: j, release: r } = facts;
   if (!expected || !facts.instancePendingFirstOpen || !facts.subscriptionActiveAndCurrent || !facts.scopeStillEligible || !facts.noOtherDeploymentOrTenantGeneration ||
     d.id !== expected.deploymentId || d.status !== "planned" || d.planHash !== facts.scope.planHash ||
     d.configurationHash !== facts.scope.configurationHash || d.artifactRef !== facts.scope.artifactRef ||
     j.id !== expected.jobId || j.deploymentId !== expected.deploymentId || j.dedupeKey !== expected.dedupeKey || j.jobType !== "apply" ||
-    j.status !== "pending" || j.attempts !== 0 || j.maxAttempts !== 1 || j.availableAt !== FIRST_ONBOARDING_HOLD_AT ||
+    !isPendingFirstOnboardingAttempt(j, allowReapproval) || j.availableAt !== FIRST_ONBOARDING_HOLD_AT ||
     j.leaseOwner !== null || j.leaseToken !== null || j.leaseExpiresAt !== null || j.completedAt !== null ||
     canonicalJson(j.payload) !== canonicalJson(expected.payload)) return null;
   // A normal catalog reader cannot authorize this exception. The exact
@@ -199,6 +205,7 @@ export async function loadFirstOnboardingReview(jobId: string, ports: {
   readRelease: (id: string) => Promise<SoftwareRelease | null>;
   databaseProfile?: SoftwareRelease["compatibility"]["databaseProfiles"][number];
   environment?: FirstOpenEnvironmentScope;
+  allowReapproval?: true;
 }) {
   if (!/^job_[a-f0-9]{24}$/.test(jobId)) return null;
   const row = await ports.readOne(SELECT_FIRST_ONBOARDING, [jobId]);
@@ -212,9 +219,9 @@ export async function loadFirstOnboardingReview(jobId: string, ports: {
     releaseId, artifactRef: row.deployment.artifactRef, configurationHash: await sha256Hex(row.configuration), planHash: await sha256Hex(row.desiredPlan) };
   // Do not load catalog evidence for unrelated, stale or already consumed jobs.
   const expected = await buildFirstOnboardingJob(scope);
-  if (!expected || job.status !== "pending" || job.attempts !== 0 || canonicalJson(job.payload) !== canonicalJson(expected.payload) ||
+  if (!expected || !isPendingFirstOnboardingAttempt(job, ports.allowReapproval) || canonicalJson(job.payload) !== canonicalJson(expected.payload) ||
     !row.instancePendingFirstOpen || !row.subscriptionActiveAndCurrent || !row.scopeStillEligible || !row.noOtherDeploymentOrTenantGeneration) return null;
-  return reviewFirstOnboarding({ ...row, scope, release: await ports.readRelease(releaseId) }, undefined, ports.databaseProfile);
+  return reviewFirstOnboarding({ ...row, scope, release: await ports.readRelease(releaseId) }, undefined, ports.databaseProfile, ports.allowReapproval);
 }
 
 export type FirstOnboardingReview = NonNullable<Awaited<ReturnType<typeof loadFirstOnboardingReview>>>;

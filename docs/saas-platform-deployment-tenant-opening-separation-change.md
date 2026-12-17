@@ -1,10 +1,12 @@
 # SaaS 变更定稿 · 平台部署与租户开通生命周期分离
 
-**当前复核结论。** 平台部署与租户开通生命周期分离，离线验收通过。目标为平台部署一次，此后新增租户无需修改 `target.json` 或重新发布、重启 Web。按第 1–7 节逐项查看现有实现、证据和缺项。真实 AWS 部署与镜像发布已暂停。 [双环境动态租户隔离](#separation-dynamic-tenant-isolation) · [正式租户收款授权](#separation-tenant-payment-fixed-version) · [付款草稿恢复](#separation-checkout-draft-recovery) · [失败开通资源核销](#separation-failed-first-open-retirement) · [正式调用链续作](#separation-formal-chain) · [前次本地复核](#separation-local-audit) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
+**当前开发依据为[第 8 节补充修正](#separation-development-fixes)，进行中。** 第 1–7 节继续适用，涉及控制库初始化、收款授权和联测的细节以第 8 节为准。前次通过记录只覆盖当时的测试范围。
+
+**前次复核结论。** 平台部署与租户开通生命周期分离，离线验收通过。目标为平台部署一次，此后新增租户无需修改 `target.json` 或重新发布、重启 Web。按第 1–7 节逐项查看现有实现、证据和缺项。真实 AWS 部署与镜像发布已暂停。 [双环境动态租户隔离](#separation-dynamic-tenant-isolation) · [正式租户收款授权](#separation-tenant-payment-fixed-version) · [付款草稿恢复](#separation-checkout-draft-recovery) · [失败开通资源核销](#separation-failed-first-open-retirement) · [正式调用链续作](#separation-formal-chain) · [前次本地复核](#separation-local-audit) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
 
 本变更调整[部署手册「正式 Web 付款与首开材料」](saas-platform-aws-deploy-and-delete.md#正式-web-付款与首开材料)中按订单准备材料和重新发布 Web 的流程。沿用[多环境部署约定](saas-platform-aws-deployment-portability.md)、[共享 ALB 与 RDS 架构](saas-first-open-shared-alb-rds-change.md)和 [Web 子进程模型](saas-first-open-web-child-process-change.md)。[总方案第 6.1 节](saas-first-open-ecs-migration-plan.md#independent-tls-portable-first-open)的既有验收记录保留，不能用作本次变更的通过证据。
 
-本次确认仅定稿变更要求。T4.2 保留历史收尾和双库现场免测记录，T4.3 正式数据库切换继续暂停。本文不授权真实 AWS 操作、IAM 变更、数据库连接、发布、客户开通或资源删除。
+本文定义本地开发与离线验收范围。T4.2 保留历史收尾和双库现场免测记录，T4.3 正式数据库切换继续暂停。AWS、IAM、实库连接、发布、客户开通及资源删除须按准确范围另行授权。
 
 ## 1. 现状与变更范围
 
@@ -172,6 +174,395 @@ IAM 生成器必须接受真实的 `process-lease/v1` 绑定。核对首次创�
 6. **部署边界。** 缺少公共配置、授权或实际回读时，不开启相应能力。离线验收期间，AWS 调用、真实数据库连接、GitHub 推送或派发、镜像发布和真实客户操作均为零。不恢复 Launcher、按单 ECS RunTask、GitHub 客户开通派发或整套删除兜底。
 
 实施时将实际改动、测试命令、通过与失败数、写入计数、证据路径、授权范围对照和未通过项写回[第 6.1 节](saas-first-open-ecs-migration-plan.md#tenant-opening-lifecycle-separation)，同步[执行手册](aws-auto-deployment-execution-runbook.md)、[主线](aws-auto-deployment-mainline.md)和部署文档。所有场景通过后方可登记“平台部署与租户开通生命周期分离，离线验收通过”。缺证保留“进行中”。
+
+<a id="separation-development-fixes"></a>
+## 8. 补充修正与开发验收
+
+**交付目标。** 从空控制库装好平台后，客户付款、补齐租户收款配置、管理员审批即可开通。后续订单无需改 `target.json`、重新发布或重启 Web。沿用现有命令、共享资源和 Web 子进程，不增加逐单配置、常驻 AWS 资源或固定月费。
+
+### 8.1 先修复四个 P0
+
+| 修改点 | 直接改法 | 通过条件 |
+|---|---|---|
+| 1. 补齐发布目录 | 在[控制库初始化入口](../ops/platform-hosting-deploy-v1/prepare-platform-control.mjs)中，先建 public 业务表，再建 `deployment_release` 及 `releases`、`instance_state` 和必要依赖。复用[现有定义](../ops/releases/schema.draft.sql)中核实需要的部分，纳入正式初始化，先于引用它们的授权和迁移执行。 | 从空库安装无须预建对象。缺表、归属冲突或结构不符时停止，不签发就绪回执。 |
+| 2. 先建角色再授权 | 创建 Web、Stripe 回调、Writer、Reader、Migrator 及所需对象所有者，再统一授予连接和对象权限。保留各角色的登录限制。 | 每条 `GRANT` 执行时，受权角色和目标对象都已存在。 |
+| 3. 补齐 Worker 权限 | 在[授权生成器](../ops/aws-sandbox/first-open-rds-control-grants.mjs)中给 `techlong_saas_first_open_writer` 补充 `first_open_executions` 的 `binding_version`、`environment_id`、`environment_binding_sha256`、`approved_scope` 四列 SELECT 权限。 | 按[正式领取 SQL](../lib/deployments/execution/ecs-first-open-runtime.ts)核对 Writer 实际使用的全部列，缺任一列即拒绝就绪。不得授予整表写权限。 |
+| 4. 统一环境摘要 | [审批](../lib/deployments/first-open-admin-store.ts)和[启动权领取](../lib/deployments/execution/ecs-first-open-dispatch-store.ts)共用 `canonicalJson(environment)` 的 UTF-8 原文。SQL 首次引用就把 `$11` 绑定为 `text`，计算摘要用 `$11::text`，比较内容用 `($11::text)::jsonb`。 | 两处对同一环境算出相同摘要。禁止把 JSONB 重新输出的文本用于摘要。 |
+
+完成授权及迁移后，由安装身份复用 [registerVerifiedRelease](../lib/deployments/releases/catalog.ts) 登记本环境已核验的租户发布记录。相同记录直接复用，仓库、镜像摘要或版本冲突即停止。禁止凭镜像地址自行标记 `ecr_verified`，Web 不增加发布目录写权限。
+
+已有环境只追加缺失的兼容迁移，保留已应用文件、校验和、业务数据及历史审批。首次安装、升级、同版重跑都要换连接回读目录、角色、列权限及唯一匹配的发布记录。核对通过后才能签发首开就绪回执。
+
+### 8.2 缺少租户收款授权时，保留原付款订单
+
+平台 Stripe 收取 SaaS 订阅费。租户收款使用[工作区所有者授权](../ops/platform-hosting-v1/tenant-payment-authorization.ts)的固定版本。Sandbox 沿用环境级测试配置。
+
+| 场景 | 平台行为 |
+|---|---|
+| 已付款，缺少有效授权 | 原实例显示“等待租户收款配置”。审批接口在写入前复核并返回缺项。新执行、子进程、领取次数和租户资源写入均为 0。 |
+| 所有者补齐授权 | 原订单恢复“等待管理员审批”，无需再次付款。审批事务按环境、工作区、当前所有者和有效版本复核。通过后冻结审批范围，提交后启动一次。 |
+| 审批后授权撤销或版本变化 | 子进程在读取凭据及写入运行 Secret 前复核，失效即停。禁止自动换用新版本或平台密钥。 |
+| 需要重新审批 | 确认旧执行未启动或已终止、租约不再有效且未创建资源后，允许管理员对原订单重新审批，保留原快照和日志。已有部分资源先走[按单核销](#separation-failed-first-open-retirement)。结果不明先独立回读，不自动重跑。 |
+
+复用现有页面及状态展示缺项。Web 只核对授权元数据，不读支付密钥正文。每个实例同时只允许一个有效执行，禁止修改旧审批时间、清零领取次数或删除历史记录来重试。
+
+### 8.3 用同一份部署结果跑通离线验收
+
+1. **先让测试识别旧错误。** 扩展[控制库替身](../tests/fixtures/platform-portable-aws.mjs)和[审批替身](../tests/fixtures/first-open-approval-db.mjs)，按正式 SQL 的执行顺序核对对象、角色、列权限、发布记录、摘要输入、唯一约束和事务可见性。只覆盖本次实际用到的语句。保留旧错误能被拦截、修复后通过的对照结果。
+2. **从零订单开始。** 在两套环境分别走 `foundation:prepare` → `foundation:config` → `deploy.mjs` 基础设施阶段 → `prepare-platform-control.mjs` → 继续发布 Web。沿用现有 `plan/apply`。从生成的 Web 任务定义取得环境变量及固定 Secret 引用，由本地替身注入合成值。子进程继承同一组材料，测试不得另造安装配置或补造已核验发布记录。
+3. **走正式业务入口。** [双环境联测](../tests/platform-deployment-portability.test.mjs)从购买 HTTP 和签名回调开始，经过管理员审批、真实 Node.js 子进程、Worker → Management → Inspector、原子激活、新连接回读及页面查询。使用本机真实 HTTPS 和租户管理路由。仅替换 AWS、Stripe、数据库及外部网络，禁止直接返回审批、领取、配置下发或激活成功。
+
+两套环境使用相同代码和镜像摘要。每套只部署一次，连续开通 A、B、C，按第 7 节逐项对账，并复验第九单、隔夜审批和时限边界。
+
+| 回归编号 | 必须验证的结果 |
+|---|---|
+| R01–R03 | 依次模拟漏建发布目录、先授权后建角色、Writer 缺列。三种情况均无法通过初始化验收。 |
+| R04–R05 | 嵌套对象、中文、空格和特殊字符参与摘要。仅键顺序变化时规范化结果一致，环境内容被替换时拒绝审批和启动。 |
+| R06–R08 | 缺授权零领取，补齐后原单可批准，审批后撤销授权时停止。 |
+| R09–R10 | 缺少匹配的发布记录时不创建付款会话。将部署材料换成另一环境的材料时在首次越权写入前停止。 |
+| R11–R13 | 两个 Web 副本竞争只启动和领取一次。中断不重放，激活回包丢失先回读，未证实不显示成功。 |
+| R14–R15 | A 失败或退役后 B、C 业务及管理入口可用，共享资源保留。跨租户、跨环境交换资源时越权写入为 0。 |
+
+**完成判定。** 全程不调用 AWS、不连真实数据库、不启停数据库服务、不推送或派发 GitHub、不发布镜像、不操作真实租户。T4.3 继续暂停。开发完成后将命令、通过和失败数、写入计数及证据位置回填总方案第 6.1 节，同步执行手册、主线和部署手册。区分真实本机进程及 TLS、数据库替身和模拟云资源。缺证标“进行中”，第 7、8 节全部通过后再标“平台部署与租户开通生命周期分离，离线验收通过”。
+
+<a id="separation-section-8-results"></a>
+### 第 8 节本轮证据
+
+| 回归 | 实际结果 |
+|---|---|
+| R01 | 漏建发布目录时停止，事务提交和就绪回执均为 0。修复后实际目录登记及独立回读成功，同版复用时登记写入为 0。 |
+| R02 | 角色不存在时授权失败，事务提交和就绪回执均为 0。修复后空库及兼容升级通过。 |
+| R03 | 去掉 Writer 的 `approved_scope` 读取权限后拒签就绪回执，事务提交为 0。实际领取 SQL 的十一张表逐列核对。 |
+| R04 | 旧 SQL 首次把 `$11` 解析为 JSONB 的反例被拒绝。修复后同一嵌套对象更换键顺序仍得到同一摘要，中文、空格及转义以 UTF-8 原文输入。 |
+| R05 | 替换环境内容时审批范围拦截，启动权写入为 0。 |
+| R06 | 第二环境已付款但缺租户授权时返回 409，执行、启动、领取和租户资源写入均为 0。 |
+| R07 | 第二环境补齐授权后批准原订单，仍为一次付款、一项审批。Sandbox 独立验证环境级测试收款。 |
+| R08 | 第二环境在审批后撤销授权，子进程在读取支付值及写入租户资源前停止。固定版本和 `AWSCURRENT` 均须吻合。定向测试验证重审仅在旧执行明确终止、过期且无资源时开放，历史和累计领取次数保留。 |
+| R09 | 两环境均在缺匹配目录记录时返回 409，付款会话及订单写入为 0。 |
+| R10 | 身份、栈 ID、域名、镜像、Secret 或控制库回执混用时，部署入口在首次越权写入前停止。 |
+| R11 | 并行审批由两个真实 Web 副本竞争，每环境只产生一个有效执行、一个启动和一次领取。 |
+| R12 | 真实子进程在资源初始化前中断，重复请求返回原执行，自动重放为 0。定向测试另覆盖创建失败、资源回包丢失及配置下发失败。 |
+| R13 | 激活回包丢失时读回原执行，确认一次提交后显示成功。独立回读失败时显示结果不明，重复审批没有启动第二个进程。 |
+| R14 | A′ 开通失败、A 独立退役后，B、C 的业务和管理入口仍可用，公网管理地址返回 404。每环境 A 退役产生 12 次模拟独占写入，其他租户和共享资源写入均为 0。 |
+| R15 | 每环境分别对调角色、Secret、证书、数据库、网络目标及 S3 前缀，六项均拒绝，越权写入为 0。 |
+
+R01–R03 通过正式控制库命令及 SQL 替身。R04–R05 通过摘要和审批绑定测试。R06–R08 另有定向验证撤销、版本变化及原单安全重审。R10 从部署及删除入口对比模拟写入。R06–R09、R11–R15 的业务场景通过双环境联合测试。 [控制库](../outputs/platform-tenant-opening-separation/section8-control-source-final.tap) · [摘要](../outputs/platform-tenant-opening-separation/section8-canonical-digest.tap) · [收款](../outputs/platform-tenant-opening-separation/section8-payment-recovery-final.tap) · [部署与删除](../outputs/platform-tenant-opening-separation/section8-portability-guards-final.tap) · [双环境](../outputs/platform-tenant-opening-separation/section8-two-environments-verified.tap)
+
+| A、B、C 的计数 | Sandbox `ca-central-1` | 第二环境 `eu-west-1` |
+|---|---:|---:|
+| 零订单平台安装、Web 发布 | 各 1 | 各 1 |
+| 付款、审批、真实子进程、领取、激活提交、独立回读 | 各 3 | 各 3 |
+| 订单造成的目标配置修改、平台栈更新、Web 任务定义更新、Web 重启、人工逐单准备 | 各 0 | 各 0 |
+| 隔离数据库、ECS 服务、Secret、TLS 身份 | 各 3 | 各 3 |
+| 共享 S3 桶、租户前缀 | 1、3 | 1、3 |
+| 两项已固定镜像摘要、Web PID、配置摘要、平台及 Cell 栈、Web 任务定义 | 订单前后相同 | 订单前后相同 |
+| 第九单、54 分 59 秒、55 分钟、60 分钟及隔夜审批 | 通过 | 通过 |
+
+**这份回执的证据边界。** 正式命令生成环境绑定及 Web 任务定义。使用真实本机 Node.js Web、开通子进程、HTTPS 握手、租户后端管理路由及各自独立的 Writer 和 Reader 连接接口。AWS、Stripe、SQL 引擎、镜像和外部 HTTP 使用替身。这次联合测试的装配端口提供了模拟云观测、配置载荷编译和基线恢复结果。正式资源工厂、不可变配置编译器及基线恢复的同链证据在第 6.1 节续记。生产组件定向回归 95 项通过，失败和跳过均为 0。现有兼容升级样本的发布目录初始缺失。早期草案建立的不同所有者属性和访问权限会触发目录校验，未作为本轮支持的升级样本。 [正式组件定向测试](../outputs/platform-tenant-opening-separation/section8-native-ports-focused.tap) · [固定基线续作](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-fixed-baseline)
+
+### 复跑命令与计数
+
+在仓库根目录执行。联合测试从两个合成材料目录运行正式 `foundation:prepare`、`foundation:config`、`deploy.mjs plan/apply` 及 `prepare-platform-control.mjs plan/apply`。进程只绑定本机，测试入口阻断非回环连接。将 `TEST_TENANT_BACKEND_ROOT` 指向已有本地租户仓。Windows 如需指定本机 OpenSSL，填 `TEST_OPENSSL_EXECUTABLE`。使用隔离施工环境，清除 AWS、数据库和 Stripe 凭据环境变量。
+
+```powershell
+$env:TEST_TENANT_BACKEND_ROOT = 'E:\NodejsProject\SpeedFeast_Backend_main'
+$env:TEST_OPENSSL_EXECUTABLE = 'G:\PortableGit\mingw64\bin\openssl.exe'
+$env:TEST_FIRST_OPEN_SECTION8 = '1'
+node --experimental-strip-types --test --test-name-pattern 'both zero-order' tests/platform-deployment-portability.test.mjs
+node --experimental-strip-types --test --test-name-pattern 'portable opening trusts only|formal control checkout upgrade|Writer catalog projection|R01–R03' tests/platform-deployment-portability.test.mjs
+node --experimental-strip-types --test --test-name-pattern 'first-open release rejects compatibility' tests/platform-deployment-portability.test.mjs
+node --experimental-strip-types --test --test-name-pattern 'foreign identities|deletes the approved|failed Web publish|shared routes' tests/platform-deployment-portability.test.mjs
+node --experimental-strip-types --test tests/first-open-environment-digest.test.mjs
+node --experimental-strip-types --test --test-concurrency=1 tests/first-open-lifecycle-approval.test.mjs tests/first-open-installed-provisioning.test.mjs tests/tenant-payment-authorization.test.mjs tests/first-open-resource-binding-store.test.mjs tests/platform-tenant-retirement.test.mjs tests/first-open-portable-business.test.mjs tests/first-open-reviewed-credentials.test.mjs tests/first-open-tenant-media.test.mjs
+node --experimental-strip-types --test --test-name-pattern 'portable Web-child' tests/deployment-s3-worker.test.ts
+node --experimental-strip-types --test --test-concurrency=2 tests/deployment-control-b1.test.ts tests/first-open-private-control.test.mjs tests/first-open-rds-management.test.mjs tests/first-open-runtime-environment.test.mjs tests/first-open-backend.test.mjs tests/t42-first-open-rds-control.test.mjs tests/t42-first-open-rds-cell.test.mjs tests/t42-first-open-rds-inspector.test.mjs tests/t42-first-open-resource-entry.test.mjs tests/first-open-rds-bootstrap.test.mjs tests/first-open-tenant-postgres.test.mjs tests/first-open-formal-tenant-control.test.ts
+node --experimental-strip-types --test tests/t42-first-open-rds-0014.test.mjs
+Remove-Item Env:TEST_FIRST_OPEN_SECTION8
+node --experimental-strip-types --test --test-name-pattern 'both zero-order' tests/platform-deployment-portability.test.mjs
+```
+
+| 测试组 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| [双环境联合](../outputs/platform-tenant-opening-separation/section8-two-environments-verified.tap) | 1 | 0 | 0 |
+| [控制库及 P0 反例](../outputs/platform-tenant-opening-separation/section8-control-source-final.tap) | 7 | 0 | 0 |
+| [发布兼容门禁](../outputs/platform-tenant-opening-separation/section8-release-compatibility-final.tap) | 4 | 0 | 0 |
+| [部署和删除边界](../outputs/platform-tenant-opening-separation/section8-portability-guards-final.tap) | 4 | 0 | 0 |
+| [环境摘要](../outputs/platform-tenant-opening-separation/section8-canonical-digest.tap) | 2 | 0 | 0 |
+| [授权恢复和生命周期](../outputs/platform-tenant-opening-separation/section8-payment-recovery-final.tap) | 60 | 0 | 0 |
+| [Worker 及不明结果](../outputs/platform-tenant-opening-separation/section8-worker-final.tap) | 22 | 0 | 0 |
+| [正式组件边界](../outputs/platform-tenant-opening-separation/section8-native-ports-focused.tap) | 95 | 0 | 0 |
+| [既有 0014 兼容性](../outputs/platform-tenant-opening-separation/section8-control-0014-compat.tap) | 6 | 0 | 0 |
+| [原付款联测兼容及六种拒绝](../outputs/platform-tenant-opening-separation/section8-legacy-fixture-confirmed.tap) | 1 | 0 | 0 |
+
+各组有重叠，以各 TAP 日志的计数为准。修改的生产 TypeScript 定向类型检查退出码为 0。ESLint 为 0 错误、9 条未使用变量警告，差异检查通过。历史失败日志保留用于定位本地替身、时间和摘要接线问题。 [ESLint](../outputs/platform-tenant-opening-separation/section8-eslint-final.log) · [类型检查配置](../outputs/platform-tenant-opening-separation/section8-typecheck.tsconfig.json)
+
+上次联测后，本机已找到匹配固定摘要的 F2a4 基线原件、F2b3 冻结副本及 `pg_restore 16.14`。正式恢复适配器的定向离线测试已覆盖事务恢复、提交后新连接和 Inspector 独立回读。双环境同链的最新结果见第 6.1 节。 [固定归档和清单摘要](../lib/deployments/execution/first-onboarding-baseline-versions.ts) · [续作](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-fixed-baseline)
+
+**前次联测状态。** 平台部署与租户开通生命周期分离，离线验收通过。两环境从正式命令到同一部署下的三笔订单，分别确认基线恢复、验证、提交、独立数据库回读、正式配置下发和应用激活各 3 次。使用了正式资源工厂和不可变配置编译器，保留原第 7 节与第 8 节反例回执。联合套件 1 项、基线适配器 10 项、资源工厂定向回归 38 项通过，失败及跳过均为 0。真实云端操作保持暂停。 [双环境同链](../outputs/platform-tenant-opening-separation/section8-native-baseline-final-verified.tap) · [基线适配器](../outputs/platform-tenant-opening-separation/section8-native-baseline-adapter.tap) · [资源工厂](../outputs/platform-tenant-opening-separation/section8-native-factory-regression.tap)
+
+复验固定基线时，在上方本机 OpenSSL、租户仓及隔离 Shell 设置上增加以下参数。`TEST_SECTION8_BASELINE_CATALOG` 指向本机已核验的历史目录投影，归档和清单仍分别使用原件。 [目录投影与摘要](../outputs/platform-tenant-opening-separation/section8-fixed-baseline-catalog.json)
+
+```powershell
+$env:TEST_FIRST_OPEN_SECTION8 = '1'
+$env:TEST_FIRST_OPEN_NATIVE_CONTROL = '1'
+$env:TEST_FIRST_OPEN_NATIVE_BASELINE = '1'
+$env:TEST_SECTION8_BASELINE_ARCHIVE = 'F:\ChatGPT_workshop\techlong-empty-baseline-20261005-f2a4\empty-baseline.dump'
+$env:TEST_SECTION8_BASELINE_MANIFEST = 'F:\ChatGPT_workshop\techlong-empty-baseline-20261005-f2a4\empty-baseline.manifest.json'
+$env:TEST_SECTION8_PG_RESTORE = 'F:\ChatGPT_workshop\techlong-pg16-20261006\portable\pgsql\bin\pg_restore.exe'
+$env:TEST_SECTION8_BASELINE_CATALOG = (Resolve-Path 'outputs/platform-tenant-opening-separation/section8-native-baseline-private/catalog.json').Path
+node --experimental-strip-types --test tests/first-open-tenant-postgres.test.mjs tests/section8-native-baseline.test.mjs
+node --experimental-strip-types --test --test-name-pattern 'both zero-order' tests/platform-deployment-portability.test.mjs
+```
+
+### 实际改动
+
+- **控制库、目录与就绪凭据。** `prepare-platform-control.mjs`、`permanent-release-catalog.mjs`、`permanent-target.mjs`、`permanent-acceptance.mjs`、`lib/deployments/releases/production.ts`、`first-open-rds-control-grants.mjs`。新增 `0022_first_open_payment_reapproval.sql`、`0023_first_open_writer_lifecycle_claim.sql`。
+- **审批、付款及页面。** 实例 first-open API 路由、`FirstOpenAdminControls.tsx`、`first-open-admin-http.ts`、`first-open-admin-runtime.ts`、`first-open-admin-store.ts`、`first-open-approval-snapshot.ts`、`first-open-payment-pin.ts`、`tenant-payment-authorization.ts`。
+- **派发、领取和结果。** `ecs-first-open-dispatch-store.ts`、`ecs-first-open-runtime.ts`、`ecs-first-open-completion.ts`、`ecs-first-open.ts`、`first-onboarding.ts`、`gates.ts`、`worker.ts`。保留批准、原执行、累计领取及独立提交回读。
+- **安装和授权。** `first-open-child.ts`、`first-open-installation.ts`、`first-open-task-runtime.ts`、`first-open-web-child.ts`、`first-open-rds-ownership.ts`、`first-open-rds-resources.ts`、`first-open-resource-binding-store.ts`、`first-open-tenant-materializer.ts`、`first-open-reviewed-credentials.ts`、`first-open-web-iam-candidate.mjs`，以及 `tenant-retirement-postgres.mjs`、`failed-tenant-retirement-postgres.mjs` 的历史执行兼容。租户仓用现有正式处理器，未修改。
+- **测试。** `platform-deployment-portability.test.mjs`、`first-open-web-child-process.test.mjs`、`deployment-s3-worker.test.ts` 及四项 P0、审批恢复、租户媒体、RDS Bootstrap、凭据和跨租户隔离定向用例。 [完整工作区文件及状态](../outputs/platform-tenant-opening-separation/section8-changed-files.txt)
+
+
+<a id="separation-section-8-audit-recheck"></a>
+### 独立审核修正与重新验收
+
+**本轮状态。** 平台部署与租户开通生命周期分离，离线验收通过。四个原 P0、R01–R15 及第 7 节双环境联测均重新执行，无本轮缺证。当前停在离线验收完成点，T4.3 正式切换继续暂停。
+
+**P0 发布目录。** 正式初始化从历史定义提取建表段时，只在两处准确的 CHECK 前加入显式约束名。保留已安装过的 `schema.draft.sql` 原字节和历史迁移校验和。正式回读把 `releases_check`、`instance_state_check` 映射到各自确定的约束，核对所属表、`conkey` 字段、类型、有效状态和完整表达式。发布继续由 `registerVerifiedRelease` 登记已经核验的 ECR 来源，保留 Web 目录访问限制、事务和新连接回读。 [正式目录校验](../ops/platform-hosting-deploy-v1/permanent-release-catalog.mjs) · [独立目录样本](../tests/fixtures/pg16-release-directory.mjs)
+
+PostgreSQL 16 的具体名称和反解析形式依据独立审核的目录观察。历史 `pg_dump 18.7` 导出保留同样的两条自动名称和 `NOT (... IS DISTINCT FROM ...)`，该文件曾在 PostgreSQL 16.14 恢复验证。当前回归使用独立的系统目录样本。 [历史导出](../outputs/t43-first-cutover-20261201/control-schema-neon-current-app-pg16.sql) · [历史 PG16.14 恢复](../outputs/t43-first-cutover-20261201/control-schema-pg16-rehearsal.json)
+
+| 正式目录校验输入 | 修复前 | 修复后 |
+|---|---|---|
+| 原替身名称和源表达式 | 通过 | 通过 |
+| 仅换 PostgreSQL 16 自动名称 | `CONTROL_RELEASE_CATALOG_CONSTRAINTS` | 通过 |
+| 仅换 PostgreSQL 16 回显表达式 | `CONTROL_RELEASE_CATALOG_CONSTRAINTS` | 通过 |
+| 自动名称与回显表达式同时使用 | `CONTROL_RELEASE_CATALOG_CONSTRAINTS` | 通过 |
+
+缺失、错误字段、少一项条件、语义或分组变化、错表、错类型、未验证、非继承、结构不完整、未知名称及重复别名均拒绝。数据库替身独立返回 `pg_constraint` 行和 `pg_get_constraintdef` 文本，并核对初始化实际声明的约束名称。 [修复前复现](../outputs/platform-tenant-opening-separation/section8-audit-pg16-before.tap) · [修复后 16 项](../outputs/platform-tenant-opening-separation/section8-audit-pg16-after.tap)
+
+**P1 Writer 领取权限。** 从正式领取 SQL 解析出 11 张表的 113 个唯一引用，旧提取规则得到 110 个。对照授权生成器与 `0022`、`0023` 后，实际字段的缺失权限为 0。空库安装和兼容升级时，提交前和新只读连接各通过 `has_column_privilege` 核对 145 项列级授权，覆盖所有 113 个引用。六个单列反例分别移除 `approved_scope`、`binding_version`、`environment_id`、`environment_binding_sha256`、`review_sha256`、`dispatch_child_token_sha256`，每个都拒发就绪回执，提交为 0。Writer 授权保持原样。 [SQL 投影](../outputs/platform-tenant-opening-separation/section8-audit-writer-projection.tap) · [独立权限回读](../outputs/platform-tenant-opening-separation/section8-audit-writer-cli-final.tap)
+
+#### 四个 P0 的本轮复核
+
+| 检查 | 实际结果 | 证据 |
+|---|---|---|
+| 1. 发布目录 | 空库显式名称安装提交 1 次，正式登记 1 次，换连接回读。已有自动名称升级提交 1 次，新增目录记录 0，旧约束、记录及账本前缀保留。重复执行提交 0。未验证约束拦截，提交与就绪回执 0。 | [正式目录 CLI](../outputs/platform-tenant-opening-separation/section8-audit-catalog-cli-final.tap) |
+| 2. 角色、对象与授权顺序 | 正式空库安装及兼容升级通过。模拟提前授权、目标缺失时，分别拒绝并保留零提交。 | [R01–R03](../outputs/platform-tenant-opening-separation/section8-audit-r01-r03-final.tap) · [控制库回读](../outputs/platform-tenant-opening-separation/section8-audit-writer-cli-final.tap) |
+| 3. Worker 列权限 | 正式领取 SQL 的 11 张表、113 个唯一字段全部都有有效 SELECT。六项缺列各自拒绝，提交及回执均为 0。 | [Writer 回读](../outputs/platform-tenant-opening-separation/section8-audit-writer-cli-final.tap) · [缺列反例](../outputs/platform-tenant-opening-separation/section8-audit-r01-r03-final.tap) |
+| 4. 环境摘要 | 中文、嵌套、空格及转义按规范 JSON 的 UTF-8 原文绑定。调整键顺序保持同一摘要，改内容不能通过审批或领取启动权。 | [摘要用例](../outputs/platform-tenant-opening-separation/section8-audit-digest.tap) |
+
+#### R01–R15 的本轮复跑
+
+| 编号 | 实际结果 |
+|---|---|
+| R01 | 缺目录及未验证约束在提交前拒绝。四组合法表示通过，13 个非法样本拒绝。空库登记、自动名称兼容升级及同版重复通过。 |
+| R02 | 缺受权角色时阻止授权，提交及就绪回执为 0。 |
+| R03 | 六种独立缺列各自拒签。实际使用的 113 个字段权限缺失为 0。 |
+| R04 | 同一环境交换 JSON 键顺序后摘要不变。中文、空格、转义和嵌套参与 UTF-8 摘要。 |
+| R05 | 环境内容改变时审批和启动权复核拒绝，启动权写入为 0。 |
+| R06 | 工作区授权缺失返回 409，原付款保留，执行、启动、领取、资源写入均为 0。 |
+| R07 | 补齐授权批准原订单，付款与审批各 1 次。Sandbox 验证独立测试授权。 |
+| R08 | 审批后撤销在读取支付值及写入租户资源前停止。固定版本变化、错误版本及历史执行恢复按原门禁验证。 |
+| R09 | 两环境缺匹配目录时均返回 409，结账会话及订单新增为 0。 |
+| R10 | 外来身份、栈 ID、域名、镜像、Secret 和控制库回执在写入前拦截，跨环境越权写入为 0。 |
+| R11 | 同单并发复用执行。原平台部署的第九单由两 Web 副本并行审批，各环境仅产生一个执行、一次启动及一次领取。 |
+| R12 | 真实子进程中断后返回原执行，自动重放、再次启动和误激活为 0。另有创建、资源回包及下发失败的定向回归。 |
+| R13 | 激活提交回包丢失时独立读回原执行，只提交一次。新连接读回失败时保持结果不明，无重复执行。 |
+| R14 | A′ 自检失败及 A 独立退役后，B、C 的业务及私网管理入口仍可用，公网管理路径返回 404。每环境 A 专属退役写入 12，其他租户及共享资源写入 0。 |
+| R15 | 每环境分别对调角色、Secret、证书、数据库、私网目标及 S3 前缀，六项全部拒绝，越权写入为 0。 |
+
+R04–R08、R10、R12–R15 补充回归包括跨夜审批、54 分 59 秒、55 分钟、60 分钟、错证书、错租户、错实例、错执行号及过期 JWT。发布失败未调用整套删除。每组命令及独立结果见本轮验收回执。 [权限与退役定向组](../outputs/platform-tenant-opening-separation/section8-audit-targeted-receipt.json) · [部署与删除边界](../outputs/platform-tenant-opening-separation/section8-audit-platform-cli.tap)
+
+#### 同一部署的双环境联测
+
+| 正式入口及 A、B、C 指标 | Sandbox `ca-central-1` | 第二环境 `eu-west-1` |
+|---|---:|---:|
+| 空控制库、零客户订单的初次部署及模拟 Web 发布 | 各 1 | 各 1 |
+| 付款、审批、真实子进程、领取 | 各 3 | 各 3 |
+| 固定基线恢复、校验、提交、独立回读 | 各 3 | 各 3 |
+| 正式租户管理下发、Inspector 核验、激活及新连接业务回读 | 各 3 | 各 3 |
+| 订单引起的目标配置、平台及 Cell 栈、Web 任务定义变更与 Web 重启 | 各 0 | 各 0 |
+| 独立租户逻辑库、ECS 服务、固定运行 Secret、TLS 身份 | 各 3 | 各 3 |
+| 共享桶及独立 S3 前缀 | 1 桶，3 前缀 | 1 桶，3 前缀 |
+| 实际 Web 宿主 PID，A、B、C 父进程一致 | 6068 | 17252 |
+| 每环境跨租户交换尝试的越权写入 | 0 | 0 |
+
+两套环境从正式 `foundation:prepare`、`foundation:config`、`deploy.mjs` 和 `prepare-platform-control.mjs` 运行。付款走正式 HTTP 和签名回调。两套部署复用相同的合成平台镜像摘要及固定租户镜像摘要，使用各自的部署绑定。Web、Node.js 子进程、回环 HTTPS、租户正式管理路由及 `pg_restore 16.14` 为本机实跑。数据库、AWS、Stripe、镜像运行环境及外部 HTTP 使用替身。两套环境各在第九单进行两 Web 副本竞争，以便直接核对前三单全部由同一真实 Web 进程启动。 [双环境完整回执](../outputs/platform-tenant-opening-separation/section8-audit-dual-host-verified.tap)
+
+本轮修改正式目录校验器、两份 PostgreSQL 16 目录回读测试与样本、控制库替身、可移植性测试及 Web 子进程联测。历史 SQL 文件和 Writer 权限保持原样。实际命令及每组通过、失败和跳过数见汇总回执。各组测试有交集，执行次数合计 321 项通过，失败及跳过均为 0。修复前重现的预期失败单独留证。 [命令与计数](../outputs/platform-tenant-opening-separation/section8-audit-acceptance-receipt.json) · [修复前反例](../outputs/platform-tenant-opening-separation/section8-audit-pg16-before.tap)
+
+AWS API、真实数据库连接、PostgreSQL 服务启停、临时数据库、云资源变更、GitHub 推送或派发、镜像发布及实际开通均为 0。新增常驻资源和固定月费为 0。验收只使用隔离生成的目标配置，未操作真实材料目录。工作区的真实 `aws_deploy_materials/target.json` 在本轮前后观测到摘要变化，来源未核实，保留其当前内容。 [范围核对](../outputs/platform-tenant-opening-separation/section8-audit-acceptance-receipt.json)
+
+#### 再次复核与全套离线重验
+
+当前工作区已含两项审核修正。再次复核确认正式目录读取仍逐项检查约束，Writer 仍按实际领取 SQL 计算权限覆盖。本次沿用现有源码、测试及历史迁移，修复前的三组误拒以原回执为准。新运行的 16 组命令合计 321 次通过、0 失败、0 跳过，各组覆盖可重叠。 [本次命令及计数](../outputs/platform-tenant-opening-separation/section8-repeat-acceptance-receipt.json)
+
+| 范围 | 本次实际结果 |
+|---|---|
+| R01 | 四种合法目录表示重新通过，13 个异常样本拒绝。空库显式命名登记 1 次，自动名称兼容升级新增登记 0，同版本重复写入 0。 [样本](../outputs/platform-tenant-opening-separation/section8-repeat-pg16-after.tap) · [正式 CLI](../outputs/platform-tenant-opening-separation/section8-repeat-catalog-cli-final.tap) |
+| R02–R03 | 授权顺序异常及六个缺列样本逐项通过，产生 0 提交、0 就绪回执。Writer 实际 11 表、113 唯一字段，缺失权限 0。 [负例](../outputs/platform-tenant-opening-separation/section8-repeat-r01-r03-final.tap) · [新连接权限回读](../outputs/platform-tenant-opening-separation/section8-repeat-writer-cli-final.tap) |
+| R04–R08 | 环境摘要、范围替换、授权缺失、补齐和撤销均按上表重新验证。 [摘要](../outputs/platform-tenant-opening-separation/section8-repeat-digest.tap) · [授权](../outputs/platform-tenant-opening-separation/section8-repeat-payment-recovery.tap) · [双环境](../outputs/platform-tenant-opening-separation/section8-repeat-dual-native.tap) |
+| R09–R15 | 缺目录与跨环境材料拦截、两副本竞争、中断、提交及回读不明、失败和退役后的业务隔离、六种资源交换均重新通过。 [部署边界](../outputs/platform-tenant-opening-separation/section8-repeat-platform-cli.tap) · [双环境](../outputs/platform-tenant-opening-separation/section8-repeat-dual-native.tap) |
+
+两环境各从空控制库与零客户订单出发。Sandbox Web PID `15492`、第二环境 Web PID `26424` 各连续处理三单，每环境各 3 次付款、审批、启动、领取、基线恢复提交、独立回读及激活。平台及 Cell 栈、Web 任务定义、镜像摘要和目标配置保持稳定。两边分别通过第九单、隔夜与时限边界、A 失败及退役后 B/C 可用、共享资源保护。真实本机 Node.js 子进程及 HTTPS 与 `pg_restore` 实跑，AWS、Stripe、SQL 引擎及外部 HTTP 使用替身。真实 `target.json` 前后摘要相同。真实云端操作、数据库连接、PostgreSQL 服务启停和临时数据库创建均为 0。验收状态为通过，停在本地验收完成点，T4.3 继续暂停。 [双环境详细结果](../outputs/platform-tenant-opening-separation/section8-repeat-dual-native.tap)
+
+<a id="separation-expired-tls-and-ddl"></a>
+#### P1、P2 独立审核修正与重验
+
+**历史验收状态为通过。** 当时的 P1 修复已过期的租户管理 TLS 证书及旧任务不健康时的受控恢复。P2 修复数据库替身接受语义错误的实际 `CREATE TABLE` 约束。上一轮验证 PostgreSQL 16 目录读回及 Writer 权限的 321 项保留为历史证据。 [第 6.1 节历史回执](saas-first-open-ecs-migration-plan.md#tenant-opening-expired-tls-and-ddl)
+
+| 新反例 | 修复前 | 修复后 |
+|---|---|---|
+| 固定来源证书过期一秒 | `TENANT_MANAGEMENT_TLS_CERTIFICATE`，生成和暂存均为 0 | 核验证书形态、签名、主机名、指纹和私钥后，生成并暂存 1 次，重复准备读回同一版本 |
+| 固定来源证书过期，旧任务不健康 | 正式轮换入口返回 `TENANT_MANAGEMENT_TLS_AWS_NOT_READY`，生成和模拟写入均为 0 | 精确核对原栈、任务定义及任务归属后，允许发布到该租户。新任务健康且旧任务排空后才收窄版本权限 |
+| 实际建表中的错误字段、缺必要项、AND 改 OR、错比较符、NOT 反转、错 JSON 键及放宽 SHA-256 格式 | 七组各被错误接受并提交一次 | 七组均返回 `OFFLINE_CONTROL_RELEASE_CHECK_EXPRESSION` 并回滚，提交和就绪回执均为 0 |
+
+P1 只在替换流程核查精确固定来源时接受过期证书的身份材料。到期仍然使连接和回退目标无效。旧任务不健康的例外仅适用于已过期且资源归属、版本、任务列表及部署状态都可独立确认的来源。新版本仍须通过原健康、排空与复读门禁。P2 从正式 CLI 实际提交的 `CREATE TABLE` 提取 CHECK，以独立源表达式核对字段、字面量、运算符及括号后才返回独立 PostgreSQL 16 目录样本。历史 DDL、迁移和 Writer 授权保留。 [P1 修复前](../outputs/platform-tenant-opening-separation/section8-p1-tls-before.tap) · [P1 修复后](../outputs/platform-tenant-opening-separation/section8-p1-tls-after.tap) · [P2 修复前](../outputs/platform-tenant-opening-separation/section8-p2-ddl-before.tap) · [P2 修复后](../outputs/platform-tenant-opening-separation/section8-p2-ddl-after.tap)
+
+- **P1 正式代码。** `tenant-management-tls.cjs` 核对轮换来源身份。`tenant-management-tls-rotation.ts` 暂存并重读固定候选版本。`tenant-management-tls-aws.ts` 只在已核验的过期原版本上放开旧任务健康前置，保留候选验证及权限收窄门槛。 [证书校验](../ops/platform-hosting-v1/tenant-management-tls.cjs) · [版本准备](../ops/platform-hosting-v1/tenant-management-tls-rotation.ts) · [正式轮换](../ops/platform-hosting-v1/tenant-management-tls-aws.ts)
+- **P2 测试替身。** `platform-portable-aws.mjs` 核对实际提交的八条 CHECK。`pg16-release-directory.mjs` 分别保留独立源表达式和目录回显。可移植性测试通过正式 CLI 注入七个错误并核对回滚。 [替身](../tests/fixtures/platform-portable-aws.mjs) · [独立样本](../tests/fixtures/pg16-release-directory.mjs) · [正式 CLI 回归](../tests/platform-deployment-portability.test.mjs)
+
+| 回归 | 本轮结果 |
+|---|---|
+| R01 | 七组错误建表 CHECK 及错误目录输入均被拒。空库登记、新连接回读、已有目录兼容升级和同版本重复通过。 |
+| R02 | 角色不存在时停止授权，提交与就绪回执均为 0。 |
+| R03 | 正式领取 SQL 引用 11 张表、113 个字段，权限缺失 0。六种缺列反例均为 0 提交、0 就绪。 |
+| R04 | 嵌套 JSON、中文、空格和转义均按 UTF-8 计算规范摘要。 |
+| R05 | 环境内容不匹配时，审批及启动权复核拒绝。 |
+| R06 | 缺收款授权时保留已付款订单，执行及开通写入为 0。 |
+| R07 | 补齐授权后批准原订单，付款与审批各 1 次。 |
+| R08 | 审批后撤销授权会在读取凭据及写租户资源前停止。 |
+| R09 | 两环境缺发布目录记录均拒绝购买，结账会话及订单新增均为 0。 |
+| R10 | 外来环境、身份、镜像、栈及控制库凭据在写入前拦截。 |
+| R11 | 第九单两 Web 副本竞争，每环境执行、启动、领取各 1 次。 |
+| R12 | 中断保持原执行，重放为 0。 |
+| R13 | 激活回包丢失先独立读回，读回失败保留结果不明。 |
+| R14 | A′ 失败及 A 退役后 B、C 业务与管理仍可读。退役仅写 A，其他租户与共享资源写入 0。 |
+| R15 | 每环境六种跨租户资源对调均拒绝，越权写入 0。 |
+
+双环境各从空控制库、零客户订单模拟部署一次，Web PID 分别为 `18076` 和 `4976`。各环境 A、B、C 在同一 Web 宿主上分别只启动和领取 1 次，累计激活和独立回读各 3 次，逐单重部署和 Web 重启均为 0。每环境再对实际测试中开通的 B 租户走正式轮换 CLI。时钟推进到固定来源证书过期一秒，旧任务健康状态由 AWS 替身提供。每环境生成、暂存及更新 B 工作负载各 1 次，模拟专属角色更新 2 次。真实本机 HTTPS 拒绝旧证书信任，新证书握手和配置回读通过，B、C 的业务和数据验证保持一致。 [双环境执行证据](../outputs/platform-tenant-opening-separation/section8-expiry-dual-native.tap)
+
+18 组命令合计 358 次通过、0 失败、0 跳过，各组覆盖可重叠。修复前的预期失败单列留证。真实 AWS API、数据库连接、PostgreSQL 服务启停、临时数据库、IAM 与云资源操作、GitHub、镜像发布和实际开通均为 0。新增固定月费为 0，真实 `target.json` 摘要保持一致。无剩余离线验收项，停在本地完成点，T4.3 正式切换继续暂停。 [本轮命令、计数及范围](../outputs/platform-tenant-opening-separation/section8-expiry-acceptance-receipt.json)
+
+<a id="separation-p1-tls-recovery-readiness"></a>
+#### P1 证书过期恢复与实际管理接口核验
+
+**租户 TLS 证书过期恢复与实际管理接口就绪核验已完成，平台部署与租户开通生命周期分离离线复验通过。** 19 组测试共 430 次通过、0 失败、0 跳过，组间覆盖可重叠。上线时需另批当前平台 Web 发布和该角色的按单栈事件读取权限。T4.3 正式切换继续暂停。 [正式命令、计数和文件摘要](../outputs/platform-tenant-opening-separation/section8-p1-readiness-acceptance-receipt.json)
+
+| 审核反例 | 修复前 | 修复后 |
+|---|---|---|
+| 证书过期，旧任务全部退出、准确旧任务已停止或同版本反复启动 | 正式入口返回 `TENANT_MANAGEMENT_TLS_AWS_NOT_READY` | 仅在受信任的原栈、唯一旧部署、原任务及角色均能回读，且期望任务数大于零时允许暂存或续跑 |
+| 已准备或已放开权限后旧任务退出，切换中途到期或栈更新回包丢失 | 原任务不足时，`activate` 持续等待 | 每个写入前重新检查原证书到期及旧任务归属。使用原计划和回执继续，不重复暂存或部署 |
+| 新任务 `UNKNOWN` 或缺少健康字段 | 返回 `ALREADY_READY` 并提前收窄权限 | 返回 `PENDING`，真实探测和权限收窄均为 0 |
+| 新任务健康，私网管理接口不可用或回包丢失 | 无管理探测即可成功 | 已知失败返回 `PENDING`，核验响应丢失返回 `UNCONFIRMED`。保持过渡权限，沿用原计划重查 |
+| 重复执行 `ALREADY_READY` | 可沿用单纯的 ECS 元数据 | 再次核验实际管理请求，仍需读回相同任务集合及最终角色权限 |
+
+修复前的旧任务五个失败分支、新任务三个误报分支分别留证。正常轮换、过期证书禁止回退以及跨租户资源拒绝继续回归。P2 七组错误 DDL 使用原严格替身重新通过。 [旧任务修复前](../outputs/platform-tenant-opening-separation/section8-p1-1-old-roster-before.tap) · [旧任务修复后](../outputs/platform-tenant-opening-separation/section8-p1-1-old-roster-after.tap) · [新任务修复前](../outputs/platform-tenant-opening-separation/section8-p1-candidate-before.tap) · [新任务修复后](../outputs/platform-tenant-opening-separation/section8-p1-candidate-after.tap) · [P2 重验](../outputs/platform-tenant-opening-separation/section8-p1-readiness-ddl-after.tap)
+
+平台管理员 CLI 使用获批计划指向的现有平台 HTTPS 域名请求核验。SaaS Web 从已登记的租户绑定和最近的栈操作独立确认本次摘要、目标版本及身份。Web 使用本单只读会话访问每个受信任的私网管理端点，经 TLS 9443 和正式 JWT 读取 `GET /api/saas/control`。核验结果绑定本次请求随机值、候选版本、实际任务集合及操作 SHA-256。旧任务已排空，且返回的任务集合复核相同后才收窄角色权限，随后独立回读。 [操作命令和状态](saas-platform-aws-deploy-and-delete.md#租户管理-tls-固定版本轮换) · [正式核验](../ops/platform-hosting-v1/tenant-management-tls-probe-web.ts)
+
+加入 Web 对当前控制库状态的源版本核验。已经登记的退役、冲突作业、过期会话或环境绑定变化会阻止后续写入。测试中，源状态在角色已经放开权限后变化时，确认工作负载写入、成功回执及权限收窄均为 0。 [正式轮换与源状态反例](../outputs/platform-tenant-opening-separation/section8-p1-readiness-full-tls.tap)
+
+| 回归 | 本轮结果 |
+|---|---|
+| R01 | 空库创建发布目录，原 PG16 名称及等价表达式兼容，核验真实发布候选和独立回读。七组错误建表 SQL 均回滚。 |
+| R02 | 缺受权角色阻止授权，提交及就绪回执均为 0。 |
+| R03 | Worker 使用 11 表的 113 个字段，缺失有效权限为 0。六项单列剥离反例均拒签。 |
+| R04 | JSON 键顺序、中文、空格和转义按同一 UTF-8 表示计算审批和领取摘要。 |
+| R05 | 环境摘要变化阻止审批或启动权领取。 |
+| R06 | 正式租户收款缺授权返回 409，已付款保留，执行、启动、领取及资源写入为 0。 |
+| R07 | 补齐后原订单获批。付款 1 次，审批 1 次。 |
+| R08 | 审批后撤销在读取实际凭据及写租户资源之前停止。 |
+| R09 | 两环境缺发布目录均拒绝购买，结账会话及订单新建为 0。 |
+| R10 | 跨环境角色、域名、镜像、栈、Secret 及控制库材料拦截。 |
+| R11 | 两 Web 副本同时审批第九单，批准执行、启动和领取各 1 次。 |
+| R12 | 真实子进程中断后保留原执行。自动重放为 0。 |
+| R13 | 激活回包丢失后独立读取，提交只 1 次。回读丢失保持结果不明。 |
+| R14 | A′ 开通失败、A 退役后，B 和 C 的业务与管理入口继续可用。 |
+| R15 | 每个环境分别对调角色、Secret、证书、数据库、私网目标及 S3 前缀，越权写入为 0。 |
+
+两套环境各一次模拟部署、三笔合成订单、三个真实子进程和三次独立激活回读。每套环境的 B 均先在原证书过期一秒时由不健康进入零运行，新版本 `UNKNOWN` 时探测次数为 0。明确健康后，真实节点 HTTPS 的正式租户管理接口依次返回 503、200、200。首次成功和重复确认均使用同一批准。每环境生成、暂存、工作负载更新各 1 次，执行角色扩权及收窄各 1 次。旧指纹被拒，C 在故障期间仍可用，A 退役后共享资源写入为 0。实际 AWS、Stripe、数据库和私网寻址使用本地替身。 [双环境完整执行](../outputs/platform-tenant-opening-separation/section8-expiry-management-dual-source-guard.tap) · [继续点与回执](saas-first-open-ecs-migration-plan.md#tenant-opening-tls-recovery-readiness)
+
+TLS、管理签名及配置摘要按部署绑定核验，Web 请求有独立超时。IAM 候选增加 `cloudformation:DescribeStackEvents` 读取权限，绑定当前环境及本单租户栈。新增常驻 AWS 资源和固定月费均为 0。源审核和 AWS 执行使用独立快照，运行中出现并发变化须按同一批准核对最新状态。 [权限候选](../ops/aws-sandbox/first-open-web-iam-candidate.mjs) · [实际 Web 构建](../outputs/platform-tenant-opening-separation/section8-web-ssr-build.json)
+
+<a id="separation-ecs-task-pagination"></a>
+#### ECS 任务分页及租户 TLS 证书恢复
+
+**ECS 任务分页及租户 TLS 证书恢复修复完成，平台部署与租户开通生命周期分离离线验收通过。** 最终同一份源码及测试执行 19 组，共 490 次通过、0 失败、0 跳过、0 取消。组间覆盖可重叠。真实启用须另行授权，T4.3 正式切换继续暂停。 [最终汇总回执](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/acceptance-receipt.json)
+
+轮换方分别按原账号、区域、集群、服务和任务状态完整读取清单。跟随 `nextToken`，单页及单批详情回读最多 100 条，每个选择器最多 20 页、2,000 条。按批核对请求集合、失败记录、账号区域、集群、服务、定义和任务状态，跨页 ARN 重复或同一任务同时出现在 RUNNING 与 STOPPED 时停止。私网核验也支持活动任务短页，保留 16 个活动副本的总上限。[分页实现](../ops/platform-hosting-v1/first-open-ecs-task-list.ts) · [轮换入口](../ops/platform-hosting-v1/tenant-management-tls-aws.ts) · [私网目标](../ops/platform-hosting-v1/first-open-private-target.ts)
+
+过期恢复仍要求稳定栈和唯一的 `COMPLETED` 原部署。原任务可全停、零运行或有同版本的明确 PENDING，期望数须大于零。FAILED、冲突部署及不明过渡状态需等待独立读回。角色收窄前比对 TLS 核验前后的活动任务及停止清单，结果变化时保留过渡权限。
+
+| 原版本 STOPPED 任务数 | 修复前 | 修复后每次完整读取页数／批数 | 最终结果 |
+|---:|---|---:|---|
+| 0 | 通过 | 1／0 | 成功，重复执行零新增写入 |
+| 1 | 通过 | 1／1 | 成功 |
+| 99 | 通过 | 1／1 | 成功 |
+| 100 | 通过 | 1／1 | 成功 |
+| 101 | `TASKS`，1／0 | 2／2 | 成功 |
+| 199 | `TASKS`，1／0 | 2／2 | 成功 |
+| 200 | `TASKS`，1／0 | 2／2 | 成功 |
+| 201 | `TASKS`，1／0 | 3／3 | 成功 |
+| 301 | `TASKS`，1／0 | 4／4 | 成功 |
+
+修复前 101 和 301 条的生成、暂存、角色修改、工作负载更新、成功回执和探测均为 0。另测 18／0／27／56 条的非均匀页与同原版本 PENDING 任务。完整读 4 页后两批回读 100／1 条，一条 RUNNING 选择器下的 PENDING 任务也从两页读全。准备后、角色进入过渡后分别增长至第二页，更新回应丢失时按原计划续跑。第二页仍有旧任务未退出时等待；恢复及复跑均只生成、暂存、扩权、更新和收窄各 1 次。业务密钥、外租户及共享资源写入为 0。[修复前 TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/pagination-before.tap) · [逐场景页数、批数及写入 TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/full-tls-final.tap)
+
+| 分页或回读反例 | 实际拦截 |
+|---|---|
+| 第二页其他租户 | 批量回读服务组不符，拒绝 |
+| 最后一页其他环境 | 清单 ARN 区域或账号不符，拒绝 |
+| 最后一页错误任务定义 | 过期来源身份不符，拒绝 |
+| 跨页重复 ARN | 清单重复，拒绝 |
+| RUNNING 与 STOPPED 重叠 | 两种清单冲突，拒绝 |
+| 下一页令牌重复 | `TASKS_PAGE_TOKEN` |
+| 下一页令牌成环 | `TASKS_PAGE_TOKEN` |
+| 超过 20 页 | `TASKS_PAGE_LIMIT` |
+| 单页 101 条 | 超过单页容量，拒绝 |
+| 第二页查询失败 | 停止，详情批次为 0 |
+| 最后一页响应丢失 | 停止，详情批次为 0 |
+| 批次遗漏任务 | 请求集合不齐，拒绝 |
+| 批次额外返回任务 | 请求集合不齐，拒绝 |
+| 批次用重复任务替换 | 请求集合不齐，拒绝 |
+| 批次返回 failures | 停止 |
+| 末批任务集群错误 | 归属不符，拒绝 |
+| 查询期间状态改变 | 任务状态与选择器不符，拒绝 |
+| 查询超时或第二批中断 | 原信号传递，停止 |
+| 扩权后清单缺页 | 保留过渡权限，工作负载写入和成功回执为 0 |
+| 工作负载更新后清单缺页 | 返回 `UNCONFIRMED`，仅保留已确认的更新 |
+| TLS 核验期间清单变化 | 保持 `PENDING`，收窄和成功回执为 0；原计划复读后完成 |
+
+首次写入前的反例逐项断言证书生成、Secret 暂存、角色改动、工作负载更新和成功回执为 0。实际管理专项复验正常轮换、过期与全停恢复、反复启动、`UNKNOWN` 和缺失健康、HTTP 503、超时、拒连、响应丢失、错主机名或指纹、错 Secret 版本、错租户或部署、变更中的任务集合、排空、复跑及过期回退拒绝。Web 短页经实际 TLS 核验两个任务，活动清单累计 17 条时在探测前停止。非法及过期管理员会话在正式 API 授权阶段拒绝。[实际 HTTPS 和管理授权 TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/real-probe-final.tap)
+
+| 模拟环境 | 平台部署／Web 发布 | 已付款／审批／子进程／领取／激活／回读 | 原 Web PID | B 的 STOPPED 清单 | B 恢复期间的实际管理 HTTPS |
+|---|---:|---|---:|---|---|
+| Sandbox 加拿大 | 1／1 | 各 3 | 9932 | 101 条。每次 2 页／2 批，23 次扫描共 46 页／46 批，读取 2,323 条详情 | 503 → 200 → 200 |
+| 爱尔兰 | 1／1 | 各 3 | 17540 | 301 条。每次 4 页／4 批，23 次扫描共 92 页／92 批，读取 6,923 条详情 | 503 → 200 → 200 |
+
+每环境三单使用同一 Web 宿主和固定镜像摘要。独立数据库、ECS 服务、Secret 和 TLS 身份各 3，一桶三前缀。候选任务健康未知时探测为 0，管理返回 503 时旧版本权限仍在。原计划完成和复跑各实测一次 200，旧指纹被拒。B 恢复期间 C 继续可用。A 退役只写 A 专属资源，订单驱动的配置修改、平台更新和 Web 重启均为 0。[双环境正式调用链 TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap)
+
+| 第 8 节回归 | 本轮实测结果 | 原始证据 |
+|---|---|---|
+| R01 | 空库登记并独立回读。PG16 自动名称和等价表达式通过，七种错误建表 SQL 回滚。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/r01-r03-final.tap) |
+| R02 | 先建角色和对象。缺角色的对照试验提交和就绪回执为 0。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/r01-r03-final.tap) |
+| R03 | 从正式 Worker SQL 提取 11 表、113 个唯一字段，缺失权限为 0。六个缺列反例均拒签。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/writer-cli-rerun.tap) |
+| R04 | 审批和启动权使用同一 canonicalJson UTF-8 摘要，嵌套键序、空格、中文和转义通过。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/digest.tap) |
+| R05 | 环境内容变更在审批及启动权写入前被拦截。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/digest.tap) |
+| R06 | 缺租户支付授权返回 409，执行、启动、领取和资源写入均为 0。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R07 | 补齐授权后继续原订单，一次付款和一次审批。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R08 | 审批后撤销授权，读取支付值和写入资源之前停止。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R09 | 两环境缺发布目录均返回 409，没有建立订单或结账会话。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R10 | 跨环境部署资料、身份、栈、镜像及 Secret 拒绝，越权写入为 0。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/platform-cli.tap) |
+| R11 | 两个 Web 副本同时审批第九单，各环境执行、启动、领取均为 1。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R12 | 子进程中断后保持原执行，原申请重查不启动第二个进程。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R13 | 激活回包丢失后独立回读，只提交 1 次。独立读回失败时保持未证实状态。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R14 | A′ 开通失败和 A 退役后 B、C 仍可用，退役仅写 A 的 12 项。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+| R15 | 每环境六种跨租户资源交换均被拦截，跨环境及跨租户越权写入为 0。 | [TAP](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/dual-native.tap) |
+
+R01–R04 分别复验四个原 P0。第 7 节同时复验容量拒绝、跨夜审批及 54 分 59 秒、55 分钟和 60 分钟边界。定向 ESLint 通过，TypeScript 对相关 2,101 个依赖文件的检查无诊断。测试前固定的平台及租户源码和测试共 2,694 个文件，测试结束摘要一致。真实 `target.json` 的 SHA-256 前后一致。各组命令、开始／结束时间、通过／失败／跳过／取消计数、原始 TAP 路径及摘要均在最终回执。真实本机 Web、子进程及 HTTPS 握手实际执行；AWS、Stripe、数据库及私网地址是本地替身。新增常驻资源和固定月费均为 0。 [时限回归](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/payment-recovery.tap) · [类型检查](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/typecheck-final.log) · [最终汇总回执](../outputs/platform-tenant-opening-separation/section8-ecs-task-pagination/verified-final/acceptance-receipt.json)
+
+## 历史验收记录
 
 ### 前次记录
 

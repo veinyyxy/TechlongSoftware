@@ -93,6 +93,16 @@ const writerRead = merge(reviewRead, paymentRead, approvalRead, childReceiptRead
   deployment_tenant_external_operation_events: "id",
   deployment_step_runs: "id job_id deployment_id attempt step_key status input_hash output finished_at",
 });
+const lifecycleApprovalRead = 'binding_version environment_id environment_binding_sha256 approved_scope';
+
+export const writerLifecycleClaimColumns = Object.freeze([...new Set([
+  ...writerRead['public.first_open_executions'], ...columns(lifecycleApprovalRead), 'superseded_at',
+])].sort());
+export const writerLifecycleClaimRead = Object.freeze(Object.fromEntries([
+  'app_instances', 'app_instance_deployments', 'deployment_environments', 'deployment_jobs', 'deployment_tenant_resources',
+  'payment_records', 'subscription_purchase_orders', 'subscriptions', 'users', 'workspaces',
+].map(table => ['public.' + table, writerRead['public.' + table]]).concat(
+  [['public.first_open_executions', writerLifecycleClaimColumns]])));
 
 export const stripeRoutineGrants = Object.freeze({
   [controlDatabaseRoles.web]: Object.freeze([
@@ -157,7 +167,8 @@ function grants(role, { read, insert = {}, update = {} }) {
   ];
 }
 
-export function firstOpenRdsControlGrantPlan({ portable = false } = {}) {
+export function firstOpenRdsControlGrantPlan({ portable = false, lifecycle = false } = {}) {
+  const claimRead = lifecycle ? { ...writerRead, 'public.first_open_executions': writerLifecycleClaimColumns } : writerRead;
   const sql = [
     "BEGIN", "SET LOCAL search_path = pg_catalog", loginPrecondition(portable),
     ...grants(controlDatabaseRoles.web, { read: merge(reviewRead, paymentRead, approvalRead, childReceiptRead, {
@@ -167,7 +178,7 @@ export function firstOpenRdsControlGrantPlan({ portable = false } = {}) {
     }), insert: merge({
       first_open_executions: `${approvalRead.first_open_executions} dispatch_kind`, first_open_execution_events: eventsInsert,
     }), update: merge(webLockColumns, { first_open_executions: webDispatchUpdates }) }),
-    ...grants(controlDatabaseRoles.writer, { read: writerRead, insert: merge({
+    ...grants(controlDatabaseRoles.writer, { read: claimRead, insert: merge({
       first_open_execution_events: eventsInsert,
       deployment_step_runs: "id deployment_id job_id step_key attempt status input_hash output started_at",
       deployment_environment_capacity_reservations: "deployment_id environment_id slot reserved_at",
@@ -202,6 +213,11 @@ export function firstOpenRdsControlGrantPlan({ portable = false } = {}) {
       ledger: "Ownership permits ACCESS EXCLUSIVE. The migration only reads filename/checksum and inserts the new filename/checksum/applied_at.",
     },
   };
+}
+
+export function firstOpenRdsReleaseDirectoryGrants() {
+  return firstOpenRdsControlGrantPlan({ portable: true }).sql.split('\n')
+    .filter(line => line.startsWith('GRANT') && /\bdeployment_release\b/.test(line));
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

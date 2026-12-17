@@ -12,11 +12,11 @@ function requireScope(valid, code) {
   if (!valid) throw Error("FIRST_OPEN_SHARED_INSTALL_" + code);
 }
 
-export function ipv4Range(value, maximumPrefix = 28) {
+export function ipv4Range(value, maximumPrefix = 28, minimumPrefix = 16) {
   const [address, prefixText, extra] = typeof value === "string" ? value.split("/") : [];
-  requireScope(extra === undefined && typeof address === "string" && isIPv4(address) && /^\d{2}$/.test(prefixText), "SUBNET_CIDR");
+  requireScope(extra === undefined && typeof address === "string" && isIPv4(address) && /^(?:[0-9]|[1-9][0-9])$/.test(prefixText), "SUBNET_CIDR");
   const prefix = Number(prefixText);
-  requireScope(prefix >= 16 && prefix <= maximumPrefix, "SUBNET_CIDR");
+  requireScope(prefix >= minimumPrefix && prefix <= maximumPrefix, "SUBNET_CIDR");
   const start = address.split(".").reduce((number, octet) => number * 256 + Number(octet), 0);
   const size = 2 ** (32 - prefix);
   requireScope(start % size === 0, "SUBNET_CIDR");
@@ -50,7 +50,8 @@ export function renderFirstOpenDedicatedNetwork(network, target) {
     (target || zones.every(zone => existingSubnets.some(subnet => subnet.availabilityZone === zone && subnet.routeTableId === mainRouteTableId))),
   "EXISTING_SUBNET_BINDING");
   const occupiedRanges = existingSubnets.map(subnet => ipv4Range(subnet.cidrBlock));
-  requireScope(occupiedRanges.every(range => inside(range, vpcRange)), "SUBNET_CIDR");
+  const associatedRanges = [vpcRange, ...(target ? network.associatedVpcCidrs ?? [] : []).map(cidr => ipv4Range(cidr))];
+  requireScope(occupiedRanges.every(range => associatedRanges.some(vpc => inside(range, vpc))), "SUBNET_CIDR");
   const application = candidates(network.publicSubnets, vpcRange, 27, selectedZones);
   const database = candidates(network.databaseSubnets, vpcRange, 28, selectedZones);
   for (const { range } of [...application, ...database]) {

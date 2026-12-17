@@ -1,0 +1,34 @@
+{
+  "schema": "techlong/platform-deployment-target/v1",
+  "mode": "install",
+  "environment": "example-staging",
+  "prefix": "example-staging",
+  "account": "123456789012",
+  "region": "eu-west-1",
+  "principalArn": "arn:aws:iam::123456789012:role/ExampleDeploy",
+  "coordinationTableId": "00000000-0000-4000-8000-000000000001",
+  "repository": "example-staging/web",
+  "roles": {
+    "platform": "arn:aws:iam::123456789012:role/ExamplePlatformCloudFormation",
+    "cell": "arn:aws:iam::123456789012:role/ExampleCellCloudFormation",
+    "webExecution": "arn:aws:iam::123456789012:role/ExampleWebTaskExecution"
+  },
+  "edge": {
+    "zoneName": "example.net",
+    "domain": "console.staging.example.net",
+    "tenantDomain": "tenants.staging.example.net",
+    "hostedZoneId": null,
+    "certificateArn": null
+  },
+  "rds": {
+    "kmsKeyArn": "arn:aws:kms:eu-west-1:123456789012:key/00000000-0000-4000-8000-000000000003",
+    "ca": {
+      "sha256": null,
+      "pin": {
+        "arn": null,
+        "jsonKey": "pem",
+        "versionId": null
+      }
+    }
+  }
+}

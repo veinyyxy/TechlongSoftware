@@ -47,7 +47,7 @@ export function firstOpenPaymentAuthorizationGuard(
 export function bindFirstOpenInstallationProvisioning(installation: FirstOpenInstallationProvisioning,
   readCa: (environment: Input["environment"]) => string,
   { credentials = createFirstOpenInitialCredentials, postgres = createFirstOpenRdsBootstrap,
-    credentialSources = createFirstOpenReviewedCredentialSources } = {}) {
+    credentialSources = createFirstOpenReviewedCredentialSources, now = Date.now } = {}) {
   const forOrder = new WeakMap<Input, ReturnType<typeof credentialSources>>();
   async function getSources(input: Input) {
     const existing = forOrder.get(input);
@@ -81,7 +81,7 @@ export function bindFirstOpenInstallationProvisioning(installation: FirstOpenIns
         verifyLease: async (_fence, scopeSignal) => input.assertClaim(scopeSignal) }).prepare({ fence: input.fence, passwords,
         expectedDatabaseOid: input.existingBinding?.management.target.databaseOid, signal: input.signal });
     },
-  });
+  }, now);
 }
 
 /** Bind the installed environment's reviewed input, credential and database

@@ -1,5 +1,5 @@
 import { apiError, apiSuccess } from "../api/response.ts";
-import { isFirstOpenDispatchLookupId, type FirstOpenAdminStore, type FirstOpenApprovalOptions } from "./first-open-admin-store.ts";
+import { FirstOpenPaymentConfigurationRequired, isFirstOpenDispatchLookupId, type FirstOpenAdminStore, type FirstOpenApprovalOptions } from "./first-open-admin-store.ts";
 
 export interface FirstOpenAdminActor {
   id: string;
@@ -66,7 +66,10 @@ export function createFirstOpenAdminHandlers(input: {
       }
       const view = await input.store().read(instanceId, actor.id, ids[0]);
       return view ? json(apiSuccess(view)) : notFound();
-    } catch {
+    } catch (error) {
+      if (approve && error instanceof FirstOpenPaymentConfigurationRequired) {
+        return json(apiError("TENANT_PAYMENT_CONFIGURATION_REQUIRED", "等待租户收款配置。授权补齐后可以批准原订单。"), 409);
+      }
       return approve ?
         json(apiError("FIRST_OPEN_APPROVAL_UNCONFIRMED", "审批结果未确认。请刷新或查看本实例的开通日志。"), 503) :
         json(apiError("FIRST_OPEN_READ_UNAVAILABLE", "暂时无法读取开通信息。"), 503);

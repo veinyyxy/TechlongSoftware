@@ -61,7 +61,7 @@ test('foreign ARN and region checks run before issuing requests for those target
     ['FOUNDATION_CERTIFICATE_SCOPE', 'FOUNDATION_RDS_CA_SECRET_SCOPE'])
   const observed = await fixture.state()
   assert.deepEqual(observed.writes, [])
-  assert.deepEqual(observed.calls, ['route53:list-hosted-zones-by-name'])
+  assert.deepEqual(observed.calls.filter(call => !call.startsWith('ec2:')), ['route53:list-hosted-zones-by-name'])
 })
 
 test('existing wrong certificate and foreign zone ownership are both reported in one preview', async t => {

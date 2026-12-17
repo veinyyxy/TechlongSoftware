@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { portableWebInjectedSecrets } from './platform-portable-web-secrets.mjs';
 import { registerHooks } from 'node:module';
+import { Socket } from 'node:net';
 import { delimiter, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,11 +18,23 @@ import { PORTABLE_FIXTURE_NOW, createPortableApprovalDatabase } from './first-op
 const main = fileURLToPath(import.meta.url);
 const close = () => { if (process.connected) process.disconnect(); };
 const send = message => new Promise((done, failed) => process.send(message, error => error ? failed(error) : done()));
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(?:SystemRoot|WINDIR|PATH|TEMP|TMP|TEST_OPENSSL_EXECUTABLE|TEST_TENANT_BACKEND_ROOT|FIRST_OPEN_TEST_DEPLOYED)$/i.test(key)));
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(?:SystemRoot|WINDIR|PATH|TEMP|TMP|TEST_OPENSSL_EXECUTABLE|TEST_TENANT_BACKEND_ROOT|FIRST_OPEN_TEST_DEPLOYED|FIRST_OPEN_TEST_CLOCK_MS)$/i.test(key)));
 const deployed = env.FIRST_OPEN_TEST_DEPLOYED ? JSON.parse(env.FIRST_OPEN_TEST_DEPLOYED) : undefined;
 export const deployedEnvironment = deployed && readFirstOpenEnvironment(deployed.variables);
 const installed = deployedEnvironment && readFirstOpenInstallation(deployed.variables, deployedEnvironment);
 if (deployed) assert.equal(deployed.variables.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED, 'true');
+if (deployed?.section8) {
+  const connect = Socket.prototype.connect;
+  Socket.prototype.connect = function loopbackOnly(...args) {
+    const [target, hostArgument] = Array.isArray(args[0]) ? args[0] : args;
+    const host = typeof target === 'object' ? target?.host
+      : typeof target === 'number' && typeof hostArgument === 'string' ? hostArgument : undefined;
+    if (host && !['localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(host)) {
+      throw Error('SECTION8_OFFLINE_EXTERNAL_NETWORK_FORBIDDEN');
+    }
+    return Reflect.apply(connect, this, args);
+  };
+}
 
 export function rpc() {
   const pending = new Map();
@@ -55,6 +70,111 @@ async function loadWorkerFixtures() {
   try { return await import(suite); } finally { hook.deregister(); }
 }
 
+function deploymentChildEnvironment() {
+  const { variables, secretBindings } = deployed;
+  assert.ok(Array.isArray(secretBindings) && secretBindings.length > 0);
+  const names = secretBindings.map(binding => binding.Name);
+  assert.equal(new Set(names).size, names.length);
+  for (const { Name, ValueFrom } of secretBindings) {
+    assert.ok(Name && ValueFrom.startsWith(`arn:aws:secretsmanager:${deployedEnvironment.region}:${deployedEnvironment.account}:secret:`));
+    assert.match(ValueFrom, /:[A-Za-z0-9_.-]+::[A-Za-z0-9-]{32,64}$/);
+  }
+  assert.ok(names.includes('TECHLONG_PLATFORM_RDS_CA_PEM'));
+  const ca = readFileSync(new URL(deployedEnvironment.region === 'ca-central-1'
+    ? '../../ops/platform-hosting-v1/amazon-rds-ca-central-1.crt' : './platform-foundation-eu-west-1-test-ca.crt', import.meta.url), 'utf8');
+  assert.equal(createHash('sha256').update(ca).digest('hex'), variables.TECHLONG_PLATFORM_RDS_CA_SHA256);
+  const injected = portableWebInjectedSecrets(variables, names);
+  return { ...variables, ...injected, TECHLONG_SAAS_CONTROL_RDS_URL: injected.TECHLONG_FIRST_OPEN_CONTROL_WRITE_RDS_URL,
+    TECHLONG_PLATFORM_RDS_CA_PEM: ca,
+    AWS_REGION: deployedEnvironment.region, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/v2/credentials/offline-fixture' };
+}
+
+async function runSection8Child(executionId, ask, runPortableFirstOpenFixture, runFirstOpenWebChildCommand) {
+  const processIdentity = { executionId, pid: process.pid, parentPid: process.ppid, argv: process.argv.slice(2) };
+  const reservation = JSON.parse(process.env.FIRST_OPEN_TEST_RESERVED_FIXTURE ?? 'null');
+  assert.ok(reservation?.snapshot && reservation.paid);
+  const { paid, snapshot, isolation } = reservation;
+  assert.equal(snapshot.executionId, executionId);
+  assert.ok(deployed.tenantRelease && deployed.tenantStackParameters);
+  const childIdentity = { ...processIdentity };
+  const childEnv = deploymentChildEnvironment();
+  const originalSend = process.send;
+  const originalDisconnect = process.disconnect;
+  const fixedTest = installed.tenantPayment.mode === 'test' ? installed.tenantPayment.pin : null;
+  const payment = fixedTest ? {
+    mode: 'test',
+    async readAuthorization() { assert.fail('Sandbox uses its environment-level payment pin'); },
+    async readMetadata() { assert.fail('Sandbox reads only its fixed Secret version'); },
+    async readSecret(pin) {
+      assert.deepEqual(pin, fixedTest);
+      const token = createHash('sha256').update(JSON.stringify(fixedTest)).digest('hex');
+      return { ARN: pin.arn, VersionId: pin.versionId,
+        SecretString: JSON.stringify({ stripe_secret_key: `sk_test_${token}`, stripe_webhook_secret: `whsec_${token}` }) };
+    },
+    async onDenied() { assert.fail('the installed Sandbox payment pin must be usable'); },
+  } : {
+    readAuthorization: scope => ask('portableReadPaymentAuthorization', childIdentity, scope),
+    readSecret: pin => ask('portableGetPaymentSecret', childIdentity, pin),
+    readMetadata: pin => ask('portableDescribePaymentSecret', childIdentity, pin),
+    async onDenied(proof) { assert.equal(await ask('portablePaymentDenied', childIdentity, proof), true); },
+  };
+  process.send = function captureReady(message, ...args) {
+    if (message?.type === 'techlong-first-open-web-child-ready/v1') {
+      assert.equal(childIdentity.tokenSha256, undefined);
+      childIdentity.tokenSha256 = message.tokenSha256;
+    }
+    return Reflect.apply(originalSend, this, [message, ...args]);
+  };
+  // This harness reports the observations after the real command closes its
+  // connections. Keep the local evidence channel until outer fixture teardown.
+  process.disconnect = () => {};
+  try {
+    return await runPortableFirstOpenFixture({
+      region: deployedEnvironment.region, environment: deployedEnvironment, executionId, paidOrder: paid, approvalSnapshot: snapshot,
+      deployment: { env: childEnv, tenantStackParameters: deployed.tenantStackParameters, release: deployed.tenantRelease,
+        ...(deployed.nativeControl && { nativeControl: deployed.nativeControl }),
+        ...(deployed.nativeBaseline && isolation?.retainEndpoints && { nativeBaseline: deployed.nativeBaseline, nativeFoundation: deployed.nativeFoundation }) },
+      taskArn: deployed.taskArn, taskDefinitionArn: deployed.taskDefinitionArn, platformDigest: deployed.imageDigest,
+      publicSubnets: installed.cell.publicSubnetIds, payment,
+      child: { pid: process.pid, get tokenSha256() { return childIdentity.tokenSha256; }, async announceReady() {} },
+      invokeChild: options => runFirstOpenWebChildCommand(process.argv.slice(2), options),
+      async readDispatchAck() {
+        const mode = await ask('loadApproved', childIdentity);
+        if (!mode) return { approvedBy: snapshot.approvedBy, startedAt: snapshot.approvedAt, ackAt: null, outcome: null,
+          pid: null, tokenSha256: null, taskArn: deployed.taskArn, taskDefinitionArn: deployed.taskDefinitionArn };
+        assert.equal(mode, `portable:${deployedEnvironment.region}`);
+        const persisted = await ask('portableApproval', childIdentity);
+        assert.deepEqual(persisted.snapshot, snapshot);
+        return persisted.dispatchAck;
+      },
+      async onExecutionEvent(event) { assert.equal(await ask('portableExecutionEvent', childIdentity, event), true); },
+      claimLease: scope => ask('portableClaimLease', childIdentity, scope),
+      ...(isolation?.retainEndpoints && { surviving: {
+        start: spec => ask('portableTenantEndpointStart', childIdentity, spec),
+        bind: fence => ask('portableTenantEndpointBind', childIdentity, fence),
+        inspect: () => ask('portableTenantEndpointInspect', childIdentity),
+        technical: path => ask('portableTenantEndpointTechnical', childIdentity, path),
+      } }),
+      ...(isolation?.sibling && { isolation: { sibling: isolation.sibling,
+        async onRejected(proof) { assert.equal(await ask('portableIsolationRejected', childIdentity, proof), true); },
+      } }),
+      ...(isolation?.failInspection && { failedAfterAdmission: 'inspect',
+        async onIsolationFailure(proof) { assert.equal(await ask('portableIsolationFailed', childIdentity, proof), true); },
+      }),
+      ...(isolation?.activationFault && { failedAfterAdmission: isolation.activationFault }),
+      ...(isolation?.interrupt && { async onInterruptible(signal) {
+        assert.equal(await ask('portableIsolationInterruptible', childIdentity), true);
+        await delay(60_000, undefined, { signal });
+        throw Error('strict child was not interrupted');
+      } }),
+      async onActivation(receipt) { assert.equal(await ask('portableActivated', childIdentity, receipt), true); },
+    });
+  } finally {
+    process.send = originalSend;
+    process.disconnect = originalDisconnect;
+  }
+}
+
 async function child(executionId, ask) {
   const { ecsFirstOpenFixture, runPortableFirstOpenFixture } = await loadWorkerFixtures();
   const imageChild = '/app/ops/platform-hosting-v1/first-open-child.mjs';
@@ -64,8 +184,12 @@ async function child(executionId, ask) {
   if (portableRegion) {
     assert.ok(['ca-central-1', 'eu-west-1'].includes(portableRegion));
     const authorizedPayment = installed?.tenantPayment.mode === 'tenant-authorized';
-    if (authorizedPayment && env.TEST_OPENSSL_EXECUTABLE) {
+    if ((deployed?.section8 || authorizedPayment) && env.TEST_OPENSSL_EXECUTABLE) {
       process.env.PATH = dirname(env.TEST_OPENSSL_EXECUTABLE) + delimiter + (process.env.PATH ?? '');
+    }
+    if (deployed?.section8) {
+      await runSection8Child(executionId, ask, runPortableFirstOpenFixture, runFirstOpenWebChildCommand);
+      return;
     }
     await runFirstOpenWebChildCommand(process.argv.slice(2), {
       ...(bundled ? {} : { verifyImage: async () => {} }),
@@ -91,9 +215,12 @@ async function child(executionId, ask) {
             publicSubnets: installed.cell.publicSubnetIds, mediaRoleBoundaryArn: installed.mediaRoleBoundaryArn,
             tenantExecutionRoleBoundaryArn: installed.tenantExecutionRoleBoundaryArn,
             taskArn: deployed.taskArn, taskDefinitionArn: deployed.taskDefinitionArn }),
+          ...(deployed?.tenantRelease && { deployment: { env: deploymentChildEnvironment(),
+            tenantStackParameters: deployed.tenantStackParameters, release: deployed.tenantRelease } }),
           ...(authorizedPayment && { payment: {
             readAuthorization: scope => ask('portableReadPaymentAuthorization', identity, scope),
             readSecret: pin => ask('portableGetPaymentSecret', identity, pin),
+            readMetadata: pin => ask('portableDescribePaymentSecret', identity, pin),
             async onDenied(proof) { assert.equal(await ask('portablePaymentDenied', identity, proof), true); },
           } }),
           ...(isolation?.retainEndpoints && { surviving: {
@@ -199,13 +326,16 @@ export function createWebFixture(ask) {
       if (!selection) return;
       launchStore = { ...deployedDispatch, begin: (executionId, currentHost) => deployedDispatch.begin(executionId, currentHost, selection) };
     }
+    const reservation = deployed?.section8 && await ask('portableFixtureReservation', id);
+    if (deployed?.section8 && !reservation?.snapshot) return;
     return launchFirstOpenWebChild(id, dispatchHost, launchStore, executionId => {
       void ask('spawn', id);
       if (mode === 'create-failure') {
         return spawn(`${process.execPath}-missing`, [main, executionId], { env, shell: false, windowsHide: true, stdio: 'ignore' });
       }
       const childProcess = fork(main, [executionId], {
-        env: region ? { ...env, FIRST_OPEN_TEST_PORTABLE_REGION: region } : env,
+        env: region ? { ...env, FIRST_OPEN_TEST_PORTABLE_REGION: region,
+          ...(reservation && { FIRST_OPEN_TEST_RESERVED_FIXTURE: JSON.stringify(reservation) }) } : env,
         execArgv: ['--experimental-strip-types'], silent: true, windowsHide: true,
       });
       children.set(executionId, childProcess);
@@ -284,7 +414,8 @@ if (process.argv[1] === main) {
   } else {
     try { await child(process.argv[2], ask); }
     catch (error) {
-      if (deployed) console.error(error.message);
+      if (deployed?.section8) console.error(String(error.stack).split('\n').slice(0, 8).join('\n'));
+      else if (deployed) console.error(error.message);
       process.exitCode = 1;
     }
     finally {

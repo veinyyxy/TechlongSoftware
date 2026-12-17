@@ -81,13 +81,14 @@ function readOnlyDeploymentAdapter(region: string, sdk: Pick<Clients, "describe"
 }
 
 /** Live observations before a scoped provisioning adapter can be constructed. */
-export function createFirstOpenRdsAdmissionObservation({ identity, environment, stackName, writeBefore, now = Date.now }: {
+export function createFirstOpenRdsAdmissionObservation({ identity, environment, stackName, writeBefore, now = Date.now, clients }: {
   identity: Identity; environment: FirstOpenEnvironmentScope; stackName: string; writeBefore: number; now?: () => number;
+  clients?: Pick<Clients, "describe" | "identity">;
 }) {
   const { account, region, webRoleArn } = environment;
   if (identity.roleArn !== webRoleArn || typeof identity.credentials !== "function" ||
     !Number.isSafeInteger(writeBefore) || writeBefore <= now() || writeBefore > now() + 3_600_000) throw Error("FIRST_ONBOARDING_ADMISSION_SCOPE");
-  const adapter = readOnlyDeploymentAdapter(region, productionClients(identity, "official", region));
+  const adapter = readOnlyDeploymentAdapter(region, clients ?? productionClients(identity, "official", region));
   const check = (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (now() >= writeBefore) throw Error("ECS_FIRST_OPEN_MANAGEMENT_WINDOW");

@@ -26,7 +26,7 @@ const controlSql = `SELECT x.id AS "executionId", e.id AS "environmentId", a.id 
   latest.step AS "lastStep", latest.sequence AS "lastSequence",
   ledger.approval_sha256 AS approval, ledger.lineage_sha256 AS "recordedLineageSha256",
   (ledger.completed_at IS NOT NULL) AS completed,
-  COALESCE((x.binding_version='lifecycle/v1' AND x.dispatch_kind='web_child'
+  COALESCE((x.binding_version='lifecycle/v1' AND x.superseded_at IS NULL AND x.dispatch_kind='web_child'
     AND x.dispatch_token=x.id AND x.dispatch_outcome='acknowledged' AND x.dispatch_child_pid>0
     AND x.dispatch_child_token_sha256 ~ '^[a-f0-9]{64}$' AND x.dispatch_host_task_arn IS NOT NULL
     AND x.dispatch_host_task_definition_arn IS NOT NULL AND x.dispatch_child_exit_at>=x.dispatch_started_at
@@ -34,7 +34,7 @@ const controlSql = `SELECT x.id AS "executionId", e.id AS "environmentId", a.id 
     AND e.status='active' AND e.apply_enabled=0 AND e.region=e.policy::jsonb#>>'{firstOpenEnvironment,region}'
     AND e.expected_account_id=e.policy::jsonb#>>'{firstOpenEnvironment,account}'
     AND e.id=e.policy::jsonb#>>'{firstOpenEnvironment,environmentId}' AND e.cell_key=d.cell_key
-    AND j.job_type='apply' AND j.dedupe_key='first-onboarding:v1:'||a.id AND j.max_attempts=1 AND j.attempts=1
+    AND j.job_type='apply' AND j.dedupe_key='first-onboarding:v1:'||a.id AND j.max_attempts BETWEEN 1 AND 20 AND j.attempts=j.max_attempts
     AND ((j.status IN ('dead_letter','canceled') AND j.completed_at IS NOT NULL AND j.lease_owner IS NULL
       AND j.lease_token IS NULL AND j.lease_expires_at IS NULL)
       OR (j.status='running' AND j.lease_owner=x.id AND j.lease_token ~ '^lease_[a-f0-9]{32}$'
@@ -165,7 +165,8 @@ export function createFailedTenantRetirementDatabase(connect) {
           if (row.jobStatus === 'running') {
             const changed = await client.query(`UPDATE public.deployment_jobs SET status='dead_letter', lease_owner=NULL,
               lease_token=NULL, lease_expires_at=NULL, completed_at=${nowMs}, updated_at=${nowMs}
-              WHERE id=$1 AND status='running' AND lease_owner=$2 AND lease_expires_at<=${nowMs} AND attempts=1 AND max_attempts=1`,
+              WHERE id=$1 AND status='running' AND lease_owner=$2 AND lease_expires_at<=${nowMs}
+                AND attempts=max_attempts AND max_attempts BETWEEN 1 AND 20`,
             [row.jobId, input.executionId])
             requireState(changed.rowCount === 1, 'FAILED_TENANT_RETIREMENT_LEASE_CHANGED')
           }

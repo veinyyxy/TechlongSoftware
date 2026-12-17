@@ -1,6 +1,7 @@
 import type { Stack, StackResourceSummary } from "@aws-sdk/client-cloudformation";
 import type { Service, Task, TaskDefinition } from "@aws-sdk/client-ecs";
 import { firstOpenControlAudience } from "../../lib/deployments/execution/control-jwt.ts";
+import { readFirstOpenEcsTaskArns } from "./first-open-ecs-task-list.ts";
 import { isFirstOpenPrivateV4 } from "./first-open-https-scope.ts";
 import type { InspectorRead } from "./first-open-inspector-sdk.ts";
 
@@ -29,6 +30,8 @@ export interface FirstOpenPrivateTargetBinding {
   executionRoleArn?: string;
 }
 
+type PrivateTargetReadOptions = { read: InspectorRead; assertActive?: (signal: AbortSignal) => Promise<void> };
+
 type NetworkInterfaceObservation = {
   NetworkInterfaceId?: string;
   OwnerId?: string;
@@ -48,7 +51,6 @@ const hostPattern = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$/;
 const zoneId = /^subnet-(?:[a-f0-9]{8}|[a-f0-9]{17})$/;
 const networkId = /^eni-(?:[a-f0-9]{8}|[a-f0-9]{17})$/;
-const idTail = /^[a-f0-9]{32}$/;
 const maxRunning = 16;
 
 function fail(reason: string, retryable = false): never {
@@ -69,9 +71,19 @@ function scopedArn(value: unknown, prefix: string, suffix: RegExp): value is str
 }
 
 /** All identity and network parameters come from the fenced server-side deployment binding. */
-export function createFirstOpenPrivateTarget(raw: FirstOpenPrivateTargetBinding, {
+export function createFirstOpenPrivateTarget(raw: FirstOpenPrivateTargetBinding, options: PrivateTargetReadOptions) {
+  const list = createFirstOpenPrivateTargetList(raw, options);
+  let nextReplica = 0;
+  return async (signal: AbortSignal): Promise<FirstOpenPrivateAddress> => {
+    const targets = await list(signal);
+    return targets[nextReplica++ % targets.length];
+  };
+}
+
+/** The rotation check uses the same resolver, but requires the entire healthy roster. */
+export function createFirstOpenPrivateTargetList(raw: FirstOpenPrivateTargetBinding, {
   read, assertActive = async () => {},
-}: { read: InspectorRead; assertActive?: (signal: AbortSignal) => Promise<void> }): (signal: AbortSignal) => Promise<FirstOpenPrivateAddress> {
+}: PrivateTargetReadOptions, expectedServiceArn?: string): (signal: AbortSignal) => Promise<FirstOpenPrivateAddress[]> {
   const binding = structuredClone(raw);
   const { account, region, vpcId, clusterArn, subnetIds, securityGroupId, stackName, stackId, instanceId,
     workspaceId, productId, cellKey, ownerDeploymentId, operationMarker, operationHash, executionId, hostname, image, applicationSecret,
@@ -99,8 +111,6 @@ export function createFirstOpenPrivateTarget(raw: FirstOpenPrivateTargetBinding,
     DeploymentId: ownerDeploymentId, ManagedBy: "techlong-provisioner", ExternalOperationIntent: "provision",
     ExternalOperationMarker: operationMarker, ExternalOperationHash: operationHash,
   };
-  let nextReplica = 0;
-
   return async signal => {
     signal.throwIfAborted();
     await assertActive(signal);
@@ -128,6 +138,7 @@ export function createFirstOpenPrivateTarget(raw: FirstOpenPrivateTargetBinding,
     const serviceArn = resource("TenantService", "AWS::ECS::Service");
     const definitionArn = resource("TenantTaskDefinition", "AWS::ECS::TaskDefinition");
     assert(scopedArn(serviceArn, `${ecs}service/${cluster}/`, /^[A-Za-z0-9_-]{1,128}$/) &&
+      (expectedServiceArn === undefined || serviceArn === expectedServiceArn) &&
       scopedArn(definitionArn, ecs + "task-definition/", /^[A-Za-z0-9_-]{1,128}:[1-9][0-9]*$/), "SERVICE_BINDING");
     const serviceName = serviceArn.split("/").at(-1)!;
     const [observed, definitions] = await Promise.all([
@@ -164,18 +175,28 @@ export function createFirstOpenPrivateTarget(raw: FirstOpenPrivateTargetBinding,
       !env(name)?.length && sameValues(values(name), [`${applicationSecret.arn}:${field}::${applicationSecret.versionId}`])),
     "TASK_SECRET_BINDING");
 
-    const taskList = await call("ecs", "list-tasks", { cluster: clusterArn, serviceName, desiredStatus: "RUNNING", maxResults: maxRunning }) as
-      { taskArns?: string[]; nextToken?: string };
-    assert(!taskList.nextToken && Array.isArray(taskList.taskArns) && taskList.taskArns.length <= maxRunning &&
-      new Set(taskList.taskArns).size === taskList.taskArns.length && taskList.taskArns.every(arn => scopedArn(arn, `${ecs}task/${cluster}/`, idTail)),
-    "TASK_LIST");
-    if (!taskList.taskArns.length) fail("NOT_READY", true);
-    const taskRead = await call("ecs", "describe-tasks", { cluster: clusterArn, tasks: taskList.taskArns }) as
+    const activeScope = { cluster: clusterArn, serviceName, desiredStatus: "RUNNING", maxResults: maxRunning };
+    const taskArns = await readFirstOpenEcsTaskArns({
+      readPage: nextToken => call("ecs", "list-tasks", { ...activeScope, ...(nextToken !== undefined && { nextToken }) }) as
+        Promise<{ taskArns?: string[]; nextToken?: string }>,
+      taskArnPrefix: `${ecs}task/${cluster}/`, pageSize: maxRunning, taskLimit: maxRunning, signal,
+      invalid: problem => fail("TASK_LIST" + problem),
+    });
+    if (expectedServiceArn !== undefined) {
+      const primary = service.deployments?.[0];
+      assert(service.desiredCount === taskArns.length && service.runningCount === service.desiredCount &&
+        service.pendingCount === 0 && service.deployments?.length === 1 && primary?.status === "PRIMARY" &&
+        primary.rolloutState === "COMPLETED" && primary.taskDefinition === definitionArn, "NOT_READY");
+    }
+    if (!taskArns.length) fail("NOT_READY", true);
+    const taskRead = await call("ecs", "describe-tasks", { cluster: clusterArn, tasks: taskArns }) as
       { tasks?: Task[]; failures?: unknown[] };
-    assert(!taskRead.failures?.length && sameValues(taskRead.tasks?.map(task => task.taskArn), taskList.taskArns), "TASK_LIST");
+    assert(!taskRead.failures?.length && sameValues(taskRead.tasks?.map(task => task.taskArn), taskArns), "TASK_LIST");
     const candidates: ExpectedAddress[] = [];
     for (const task of taskRead.tasks!) {
       assert(task.clusterArn === clusterArn && task.group === `service:${serviceName}`, "TASK_SERVICE");
+      if (expectedServiceArn !== undefined) assert(task.taskDefinitionArn === definitionArn &&
+        task.lastStatus === "RUNNING" && task.desiredStatus === "RUNNING" && task.healthStatus === "HEALTHY", "NOT_READY");
       // During a rolling update, skip owned tasks from a previous task definition or ones still starting.
       if (task.taskDefinitionArn !== definitionArn || task.lastStatus !== "RUNNING" || task.desiredStatus !== "RUNNING") continue;
       const interfaces = task.attachments?.filter(attachment => attachment.type === "ElasticNetworkInterface");
@@ -200,7 +221,6 @@ export function createFirstOpenPrivateTarget(raw: FirstOpenPrivateTargetBinding,
     }
     await assertActive(signal);
     signal.throwIfAborted();
-    const { address, taskArn, eniId } = candidates.sort((a, b) => a.taskArn.localeCompare(b.taskArn))[nextReplica++ % candidates.length];
-    return { address, taskArn, eniId };
+    return candidates.sort((a, b) => a.taskArn.localeCompare(b.taskArn)).map(({ address, taskArn, eniId }) => ({ address, taskArn, eniId }));
   };
 }

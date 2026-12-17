@@ -65,7 +65,7 @@ async function fixture(environment) {
   const saved = { appInstanceId, workspaceId, environment, environmentId: environment.environmentId, accountId: environment.account,
     slug: 'buyer', subscriptionActiveAndCurrent: true,
     deployment: { id: deploymentId, planHash: scope.planHash, configurationHash: scope.configurationHash, artifactRef: scope.artifactRef },
-    job: { id: jobId, status: 'pending', attempts: 0, payload: { scope: { releaseId } } } };
+    job: { id: jobId, status: 'pending', attempts: 0, maxAttempts: 1, payload: { scope: { releaseId } } } };
   const catalog = { id: deploymentId, app_instance_id: appInstanceId, environment_id: environment.environmentId,
     deployment_status: 'planned', plan_hash: scope.planHash, configuration_hash: scope.configurationHash, artifact_ref: scope.artifactRef,
     desired_plan: {}, created_at: now, environment_key: environment.environmentKey, environment_name: 'fixture',
@@ -225,26 +225,28 @@ test('foreign, modified, expired, unreviewed and private installation fields fai
 });
 
 test('production uses a preapproved tenant workspace payment reference and never falls back to the platform or test Stripe', async () => {
-  const { raw, cell, input } = await fixture(b);
+  const { raw, cell, input, snapshot } = await fixture(b);
   const variables = firstOpenInstallationVariables({ ...raw, tenantPayment: { mode: 'tenant-authorized' } }, b, cell);
   const source = createInstalledFirstOpenProvisioning(readFirstOpenInstallation(variables, b), () => now,
     undefined, undefined, firstOpenCleanupPermissionsFixture());
   const authorized = { arn: `arn:aws:secretsmanager:${b.region}:${b.account}:secret:techlong/${b.environmentKey}/tenant-payment/${workspaceId}-A00001`,
     versionId: '1'.repeat(32) };
+  Object.assign(snapshot, { paymentArn: authorized.arn, paymentVersionId: authorized.versionId });
   const prepare = input.readDb.prepare.bind(input.readDb);
   let authorization;
   input.readDb.prepare = sql => {
     if (!sql.includes('public.read_current_tenant_payment_authorization')) return prepare(sql);
-    assert.match(sql, /public\.read_current_tenant_payment_authorization\(\$1, \$2, \$3\)/);
+    assert.match(sql, /public\.read_current_tenant_payment_authorization\(\$1, \$2,[\s\S]*coalesce\(\$3::bigint/);
     return { bind(...parameters) {
       assert.deepEqual(parameters, [b.environmentId, workspaceId, input.approval.approvedAt]);
       return { async first() { return authorization; } };
     } };
   };
   for (const rejected of [null, raw.tenantPayment.pin, { ...authorized, arn: authorized.arn.replace(b.account, a.account) },
-    { ...authorized, arn: authorized.arn.replace(workspaceId, `wsp_${'0'.repeat(24)}`) }, { ...authorized, versionId: 'AWSCURRENT' }]) {
+    { ...authorized, arn: authorized.arn.replace(workspaceId, `wsp_${'0'.repeat(24)}`) }, { ...authorized, versionId: 'AWSCURRENT' },
+    { ...authorized, versionId: '2'.repeat(32) }]) {
     authorization = rejected;
-    await assert.rejects(source.readReviewedInputs(input), /WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED/);
+    await assert.rejects(source.readReviewedInputs(input), /WEB_FIRST_OPEN_TENANT_PAYMENT_PREWRITE_REQUIRED/);
   }
   authorization = authorized;
   await source.readReviewedInputs(input);

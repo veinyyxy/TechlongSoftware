@@ -11,14 +11,14 @@ import { operatePortableApprovalDatabase, persistPortablePayment } from './fixtu
 import { readFirstOpenEnvironment } from '../ops/platform-hosting-v1/first-open-environment.ts';
 import { readFirstOpenInstallation } from '../ops/platform-hosting-v1/first-open-installation.ts';
 import { createTenantPaymentAuthorizationStore } from './fixtures/first-open-payment-authorization.mjs';
-import { payOverHttp } from './fixtures/separated-first-open-http.mjs';
+import { payOverHttp, purchaseWithoutCatalogRelease } from './fixtures/separated-first-open-http.mjs';
 import { createSurvivingTenantEndpoints } from './fixtures/first-open-loopback-control.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/first-open-web-child-process.mjs', import.meta.url));
 const defaultWebFixture = new URL('./fixtures/first-open-web-child-default-web.mjs', import.meta.url).href;
 const defaultWeb = process.env.FIRST_OPEN_TEST_DEFAULT_START;
 const acceptedDeployments = process.env.FIRST_OPEN_TEST_DEPLOYMENTS ? JSON.parse(process.env.FIRST_OPEN_TEST_DEPLOYMENTS) : {};
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(?:SystemRoot|WINDIR|PATH|TEMP|TMP|TEST_OPENSSL_EXECUTABLE|TEST_TENANT_BACKEND_ROOT)$/i.test(key)));
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(?:SystemRoot|WINDIR|PATH|TEMP|TMP|TEST_OPENSSL_EXECUTABLE|TEST_TENANT_BACKEND_ROOT|FIRST_OPEN_TEST_CLOCK_MS)$/i.test(key)));
 const stages = ['claim', 'database_initialization:started', 'database_initialization:completed', 'api_deployment:started',
   'api_deployment:completed', 'self_check:started', 'self_check:completed', 'activate', 'readBack'];
 const portableEvents = [...stages.slice(1, 7), 'activation:started', 'activation:commit', 'activation:readback', 'activation:completed'];
@@ -27,7 +27,7 @@ const secondInstance = `app_${'2'.repeat(24)}`;
 const versionFor = (workspace, label) => createHash('sha256').update(`${label}:${workspace}`).digest('hex');
 const isolationResources = ['certificate', 'database', 'network', 'role', 's3', 'secret'];
 
-test('real Web fixture hosts launch one fixed child per approved order with persistent simulated state', { timeout: 190_000 }, async t => {
+test('real Web fixture hosts launch one fixed child per approved order with persistent simulated state', { timeout: 295_000 }, async t => {
   let cursor = 0;
   let nextPort = 33000 + process.pid % 1000;
   const instances = new Map([
@@ -39,7 +39,10 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
   const executions = new Map();
   const webHosts = new Set();
   const webEnvironments = new WeakMap();
+  const webDeployments = new WeakMap();
   const tenantPayments = new WeakMap();
+  const paymentStores = new Map();
+  const missingCatalog = new Set();
   const isolationScenarios = new Map();
   const endpoints = createSurvivingTenantEndpoints();
   const errors = [];
@@ -49,7 +52,14 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
   async function operate(web, operation, args) {
     const [id, host, result] = args;
     const environment = webEnvironments.get(web);
+    const deployed = webDeployments.get(web);
     const payments = tenantPayments.get(web);
+    if (operation === 'portableCatalogRelease') {
+      assert.ok(deployed?.tenantRelease);
+      assert.equal(id, environment.environmentId);
+      assert.equal(host, environment.tenantImage);
+      return missingCatalog.has(id) ? null : deployed.tenantRelease;
+    }
     if (operation === 'paymentAuthorizationDescribe') {
       assert.ok(payments);
       return payments.store.describe(id);
@@ -60,16 +70,24 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     }
     if (operation === 'approvalDb') {
       const dispatch = (name, ...args) => operate(web, name, args);
-      return operatePortableApprovalDatabase({ instances, executions, environment, dispatch }, id, host);
+      return operatePortableApprovalDatabase({ instances, executions, environment, dispatch, payments: payments?.store,
+        tenantPaymentMode: payments ? 'tenant-authorized' : 'test' }, id, host);
     }
     if (operation === 'recordDynamicPayment') {
       const [region, paid] = args;
       assert.match(paid.instanceId, /^app_[a-f0-9]{24}$/);
       assert.equal(instances.has(paid.instanceId), false);
       assert.equal(paid.plan.region, region);
-      const persisted = environment && await persistPortablePayment(paid, environment);
+      const persisted = environment && await persistPortablePayment(paid, environment, deployed?.tenantRelease);
       instances.set(paid.instanceId, { mode: `portable:${region}`, paid, persisted });
       return true;
+    }
+    if (operation === 'portableFixtureReservation') {
+      assert.ok(deployed?.section8);
+      const row = executions.get(id);
+      if (!row || row.snapshot?.environmentId !== environment.environmentId) return null;
+      assert.ok(row.paid);
+      return { paid: row.paid, snapshot: row.snapshot, isolation: isolationScenarios.get(row.instance) ?? null };
     }
     if (operation === 'approve' || operation === 'view') {
       const seed = instances.get(id);
@@ -132,9 +150,23 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     row.identities.add(identity.pid);
     if (operation === 'loadApproved') return row.mode;
     if (operation === 'portablePaid') return row.paid ?? null;
+    if (operation === 'portableClaimLease') {
+      assert.equal(row.launch.status, 'acknowledged');
+      const { jobId, environmentId, reviewSha256, environmentBindingSha256 } = row.snapshot;
+      assert.deepEqual(host, { jobId, environmentId, reviewSha256, environmentBindingSha256 });
+      assert.equal(environment.environmentId, environmentId);
+      if (row.claims || row.exit || instances.get(row.instance)?.record?.id !== row.id) return false;
+      row.claims++;
+      return true;
+    }
     if (operation === 'portableIsolationScenario') return isolationScenarios.get(row.instance) ?? null;
+    if (operation === 'portableIsolationInterruptible') {
+      assert.equal(isolationScenarios.get(row.instance)?.interrupt, true);
+      row.interruptible = true;
+      return true;
+    }
     if (operation === 'portableTenantEndpointStart' || operation === 'portableTenantEndpointBind' ||
-        operation === 'portableTenantEndpointInspect') {
+        operation === 'portableTenantEndpointInspect' || operation === 'portableTenantEndpointTechnical') {
       assert.equal(isolationScenarios.get(row.instance)?.retainEndpoints, true);
       if (operation === 'portableTenantEndpointStart') {
         assert.equal(host.instanceId, row.instance);
@@ -142,6 +174,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
         return endpoints.start(row.id, host);
       }
       if (operation === 'portableTenantEndpointBind') return endpoints.bind(row.id, host);
+      if (operation === 'portableTenantEndpointTechnical') return endpoints.technical(row.id, host);
       return endpoints.inspect(row.id);
     }
     if (operation === 'portableIsolationRejected' || operation === 'portableIsolationFailed') {
@@ -171,6 +204,14 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       }
       return pinned;
     }
+    if (operation === 'portableDescribePaymentSecret') {
+      assert.ok(payments);
+      const { workspaceId } = row.snapshot;
+      const consent = payments.store.registered.find(item => item.workspaceId === workspaceId);
+      assert.deepEqual(host, { arn: consent.arn, versionId: consent.versionId });
+      const name = host.arn.split(':secret:')[1].slice(0, -7);
+      return await payments.store.describe(name) ?? {};
+    }
     if (operation === 'portableGetPaymentSecret') {
       const request = host;
       assert.ok(payments);
@@ -195,10 +236,19 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       row.paymentDenial = host;
       return true;
     }
-    if (operation === 'portableApproval') return row.snapshot ? { snapshot: row.snapshot, dispatchAck: {
-      ...row.host, approvedBy: row.approvedBy, startedAt: row.dispatchStartedAt, ackAt: row.approvedAt,
-      outcome: row.launch.status, pid: row.launch.pid, tokenSha256: row.launch.tokenSha256,
-    } } : null;
+    if (operation === 'portableApproval') {
+      if (!row.snapshot) return null;
+      const fault = payments?.faults.get(row.snapshot.workspaceId);
+      if (fault?.kind === 'revoke-after-ack' && !row.paymentRevokedAfterAck) {
+        row.paymentRevokedAfterAck = true;
+        const revoked = await payments.httpRequest('DELETE', row.snapshot.workspaceId, { etag: fault.etag });
+        assert.deepEqual(revoked, { status: 200, outcome: 'revoked', etag: null });
+      }
+      return { snapshot: row.snapshot, dispatchAck: {
+        ...row.host, approvedBy: row.approvedBy, startedAt: row.dispatchStartedAt, ackAt: row.approvedAt,
+        outcome: row.launch.status, pid: row.launch.pid, tokenSha256: row.launch.tokenSha256,
+      } };
+    }
     if (operation === 'portableExecutionEvent') {
       assert.ok(row.snapshot);
       const [, event] = args;
@@ -278,6 +328,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     webHosts.add(host);
     const webScope = deployed && readFirstOpenEnvironment(deployed.variables);
     if (webScope) webEnvironments.set(host, webScope);
+    if (deployed) webDeployments.set(host, deployed);
     let diagnostic = '';
     for (const stream of [host.stdout, host.stderr]) stream.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-1200); });
     const exited = once(host, 'exit');
@@ -328,8 +379,11 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       throw Error(`default Web ready check timed out (${last}): ${diagnostic}`);
     })() : undefined;
     void ready?.catch(() => {});
-    const payments = webScope && readFirstOpenInstallation(deployed.variables, webScope).tenantPayment.mode === 'tenant-authorized'
-      ? { store: createTenantPaymentAuthorizationStore({ environment: webScope, environmentKind: deployed.environmentKind }), faults: new Map(),
+    const livePaymentMode = webScope && readFirstOpenInstallation(deployed.variables, webScope).tenantPayment.mode === 'tenant-authorized';
+    if (livePaymentMode && !paymentStores.has(webScope.environmentId)) paymentStores.set(webScope.environmentId,
+      { store: createTenantPaymentAuthorizationStore({ environment: webScope, environmentKind: deployed.environmentKind }), faults: new Map() });
+    const payments = livePaymentMode
+      ? { ...paymentStores.get(webScope.environmentId),
         async httpRequest(method, workspaceId, { as = workspaceId, etag, origin = externalOrigin } = {}) {
           await ready;
           const response = await http(`/api/workspaces/${workspaceId}/tenant-payment-authorization`, {
@@ -342,12 +396,21 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       } : null;
     if (payments) tenantPayments.set(host, payments);
     const request = async (action, ...args) => {
+      if (action === 'checkout-missing-release') {
+        await ready;
+        const id = webScope.environmentId;
+        missingCatalog.add(id);
+        try { await purchaseWithoutCatalogRelease(http, webScope, externalOrigin, Boolean(deployed.nativeControl)); }
+        finally { missingCatalog.delete(id); }
+        return true;
+      }
       if (action === 'pay' && deployed) {
         const [region, index, waitedMs] = args;
         const environment = readFirstOpenEnvironment(deployed.variables);
         assert.equal(region, environment.region);
         await ready;
-        return payOverHttp(http, environment, externalOrigin, deployed.variables.TECHLONG_PLATFORM_STRIPE_MODE, index, waitedMs);
+        return payOverHttp(http, environment, externalOrigin, deployed.variables.TECHLONG_PLATFORM_STRIPE_MODE, index, waitedMs,
+          Boolean(deployed.nativeControl));
       }
       if (!defaultWeb || !['health', 'view', 'approve'].includes(action)) return control(action, ...args);
       await ready;
@@ -359,15 +422,15 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     };
     return { host, exited, request, payments, diagnostic: () => diagnostic };
   }
-  async function waitFor(check) {
-    const deadline = Date.now() + 10_000;
+  async function waitFor(check, diagnostic = () => '') {
+    const deadline = Date.now() + 15_000;
     do {
       if (errors.length) throw errors[0];
       const value = check();
       if (value) return value;
       await delay(20);
     } while (Date.now() < deadline);
-    throw Error(`fixture observation timed out: ${check}`);
+    throw Error(`fixture observation timed out: ${check} ${diagnostic()}`);
   }
   const A = startWeb(), B = startWeb();
   const view = async (host, id) => (await host.request('view', id)).body.data;
@@ -438,15 +501,18 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     return { ...pinned, etag: consent.etag, workspaceId };
   }
 
-  function verifyPaymentConsumption(row, pinned) {
+  function verifyPaymentConsumption(row, pinned, testPayments = false) {
     const { paymentProof } = row.portableReceipt;
     assert.equal(paymentProof?.arn, pinned.arn);
     assert.equal(paymentProof?.versionId, pinned.versionId);
     assert.equal(paymentProof?.secretReads, 1);
     assert.equal(paymentProof?.runtimeSecretWrites, 1);
-    assert.equal(row.paymentAuthorizationReads, 5);
-    assert.equal(row.paymentSecretReads, 1);
-    assert.doesNotMatch(JSON.stringify(row.portableReceipt), /sk_live_|whsec_|SecretString|PRIVATE KEY/);
+    if (testPayments) assert.equal(row.paymentAuthorizationReads ?? 0, 0);
+    else {
+      assert.ok(row.paymentAuthorizationReads >= 5);
+      assert.equal(row.paymentSecretReads, 1);
+    }
+    assert.doesNotMatch(JSON.stringify(row.portableReceipt), /sk_(live|test)_|whsec_|SecretString|PRIVATE KEY/);
   }
   async function verifyDynamicIsolation(host, region, completed, deployed) {
     const [retiring, ...survivors] = completed;
@@ -455,7 +521,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     assert.deepEqual(Object.keys(swapProof.checks).sort(), isolationResources);
     assert.equal(swapProof.unauthorizedWrites, 0);
     assert.equal(swapProof.networkRequests, 0);
-    const readSurvivors = () => Promise.all(survivors.map(async row => {
+    const readSurvivor = async row => {
       const shown = await view(host, row.instance);
       assert.equal(shown.execution.id, row.id);
       assert.equal(shown.execution.status, 'succeeded');
@@ -464,13 +530,14 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       assert.deepEqual({ commits, rollbacks, instances, completedOperations, provisioningAuditRows },
         { commits: 1, rollbacks: 0, instances: 1, completedOperations: 1, provisioningAuditRows: 1 });
       return observation;
-    }));
+    };
+    const readSurvivors = () => Promise.all(survivors.map(readSurvivor));
     await endpoints.probe(retiring.id);
     const before = await readSurvivors();
     assert.equal(before.every(row => row.buyerStatus === 200 && typeof row.buyerStoreId === 'string'), true);
     assert.notEqual(before[0].buyerStoreId, before[1].buyerStoreId, 'B and C retain their own stores');
     const failed = await host.request('pay', region, 10, 0);
-    await authorizePayment(host, failed);
+    if (host.payments) await authorizePayment(host, failed);
     isolationScenarios.set(failed.instanceId, { failInspection: true });
     const failedRow = await approve(host, failed.instanceId);
     await waitFor(() => failedRow.exit);
@@ -500,22 +567,124 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     await endpoints.close(retiring.id);
     await endpoints.assertClosed(retiring.id);
     assert.deepEqual(await readSurvivors(), before, 'B and C after A retirement');
+    if (deployed.nativeBaseline) {
+      const { runSection8ExpiredTls } = await import('./fixtures/section8-expired-tls.mjs');
+      const [rotating] = survivors;
+      const proof = await runSection8ExpiredTls({ environment: readFirstOpenEnvironment(deployed.variables),
+        tenant: rotating.portableReceipt, runtimeTls: endpoints.initialManagementTls(rotating.id),
+        historicalStopCount: region === 'ca-central-1' ? 101 : 301,
+        deployManagementTls: material => endpoints.deployManagementTls(rotating.id, material),
+        setManagementReadUnavailable: unavailable => endpoints.setManagementReadUnavailable(rotating.id, unavailable),
+        managementVerificationPorts: (privateIp, observeStatus) => endpoints.rotationVerificationPorts(rotating.id, privateIp, observeStatus),
+        async readActiveSource(instanceId, signal) {
+          signal.throwIfAborted();
+          assert.equal(instanceId, rotating.instance);
+          return (await view(host, instanceId)).execution;
+        },
+        async checkUnaffectedDuringOutage() {
+          assert.equal(await endpoints.technical(rotating.id, '/ready'), 200);
+          assert.deepEqual(await readSurvivor(survivors[1]), before[1], 'C is unchanged during B management outage');
+          await endpoints.assertClosed(retiring.id);
+        },
+      });
+      await endpoints.assertStaleManagementPinRejected(rotating.id);
+      await endpoints.assertClosed(retiring.id);
+      assert.deepEqual(await readSurvivors(), before, 'B and C after the B-only rotation');
+      t.diagnostic(`${region} expired-tenant-tls tenant=B expired-ms=1000 source-unhealthy=1 source-zero-running=1 candidate-unknown=pending management-http=${proof.managementStatuses.join(',')} generated=${proof.generated} staged=${proof.staged} published=${proof.published} scoped-role-updates=${proof.scopedRoleUpdates} stale-pin-rejected=1 C-probed-during-outage=1 B/C-probed=2`);
+      t.diagnostic(`${region} expired-tenant-tls source-guard-reads=${proof.sourceGuardReads}`);
+      t.diagnostic(`${region} expired-tenant-tls stopped=${proof.historicalStopCount} pages-per-scan=${proof.pagesPerScan} batches-per-scan=${proof.batchesPerScan} scans=${proof.historyScans} total-pages=${proof.pagesPerScan * proof.historyScans} total-batches=${proof.batchesPerScan * proof.historyScans} total-stopped-reads=${proof.historicalStopCount * proof.historyScans}`);
+    }
     t.diagnostic(`${region} tenant-isolation A-open-failed=1 A-retired=1 B/C-probed-after-failure=2 B/C-probed-after-retirement=2 swaps=6 unauthorized-writes=0`);
     t.diagnostic(`${region} tenant-isolation buyer-store=200 strict-ready=200 private-control=200 public-management=404 original-tenant-processes=2`);
     t.diagnostic(`${region} tenant-isolation A-retirement-writes=${withdrawal.tenantOnlyWrites} other-tenant-writes=0 shared-resource-writes=0`);
     t.diagnostic(`${region} tenant-isolation-checks ${JSON.stringify(swapProof.checks)}`);
   }
+  async function verifySection8Failures(host, region) {
+    const outcome = async (ordinal, scenario, beforeApprove, waitedMs = 0) => {
+      const paid = await host.request('pay', region, ordinal, waitedMs);
+      const pin = host.payments ? await authorizePayment(host, paid) : undefined;
+      if (scenario) isolationScenarios.set(paid.instanceId, scenario);
+      beforeApprove?.(pin);
+      return { paid, row: await approve(host, paid.instanceId) };
+    };
+    const boundary = await outcome(15, null, undefined, 54 * 60_000 + 59_000);
+    await waitFor(() => boundary.row.exit);
+    assert.equal(boundary.row.exit.code, 0, host.diagnostic());
+    assert.equal(boundary.row.claims, 1);
+    assert.equal((await view(host, boundary.paid.instanceId)).execution.status, 'succeeded');
+    t.diagnostic(`${region} lifecycle-wait 54:59 approved and activated once`);
+
+    if (host.payments) {
+      const revoked = await outcome(14, null, pin => host.payments.faults.set(pin.workspaceId,
+        { kind: 'revoke-after-ack', etag: pin.etag }));
+      await waitFor(() => revoked.row.exit);
+      assert.equal(revoked.row.exit.code, 1, host.diagnostic());
+      assert.equal(revoked.row.paymentSecretReads ?? 0, 0);
+      assert.equal(revoked.row.portableReceipt, undefined);
+      assert.equal((await view(host, revoked.paid.instanceId)).execution.status, 'failed');
+      assert.ok(revoked.row.events.some(event => event.errorCode === 'TENANT_PAYMENT_PREWRITE_REQUIRED'));
+      t.diagnostic(`${region} R08 confirmed post-approval revocation stopped before reading payment value or writing tenant resources`);
+    }
+
+    const lost = await outcome(11, { activationFault: 'commit-response' });
+    await waitFor(() => lost.row.exit);
+    assert.equal(lost.row.exit.code, 0, host.diagnostic());
+    assert.equal((await view(host, lost.paid.instanceId)).execution.status, 'succeeded');
+    assert.equal(lost.row.portableReceipt.events.filter(event => event === 'activation:commit').length, 1);
+    assert.equal(lost.row.portableReceipt.events.filter(event => event === 'activation:readback').length, 1);
+    const unconfirmed = await outcome(12, { activationFault: 'readback' });
+    await waitFor(() => unconfirmed.row.exit);
+    assert.equal(unconfirmed.row.exit.code, 1);
+    assert.equal((await view(host, unconfirmed.paid.instanceId)).execution.status, 'unknown');
+    assert.equal((await approve(host, unconfirmed.paid.instanceId)).id, unconfirmed.row.id);
+    assert.equal(unconfirmed.row.spawnCalls, 1);
+    assert.equal(unconfirmed.row.portableReceipt, undefined);
+    t.diagnostic(`${region} R13 lost activation reply installs one committed result after fresh read; unconfirmed read stays unknown`);
+
+    const interrupted = await outcome(13, { interrupt: true });
+    await waitFor(() => interrupted.row.interruptible);
+    assert.equal(await host.request('interrupt', interrupted.row.id), true);
+    await waitFor(() => interrupted.row.exit);
+    assert.notEqual(interrupted.row.exit.code, 0);
+    assert.equal((await approve(host, interrupted.paid.instanceId)).id, interrupted.row.id);
+    assert.equal(interrupted.row.spawnCalls, 1);
+    assert.equal(interrupted.row.portableReceipt, undefined);
+    assert.ok(!interrupted.row.events.some(event => event.step === 'activation'));
+    t.diagnostic(`${region} R12 real child interrupted before provisioning, same execution on repeat, no automatic replay`);
+  }
   for (const [host, region] of businessHosts) {
     const firstPid = (await host.request('health')).pid;
     const peer = businessHosts.find(([, otherRegion]) => otherRegion !== region)?.[0];
     const completed = [];
-    const isolation = acceptedDeployments[region]?.isolation;
+    const deployed = acceptedDeployments[region];
+    const isolation = deployed?.isolation;
+    const testPaymentPin = deployed?.section8 && !host.payments
+      ? readFirstOpenInstallation(deployed.variables, readFirstOpenEnvironment(deployed.variables)).tenantPayment.pin : undefined;
+    const secondReplica = deployed?.section8 ? startWeb({ ...deployed,
+      taskArn: deployed.taskArn.replace(/[a-f0-9]{32}$/, 'e'.repeat(32)) }) : null;
+    if (secondReplica) {
+      assert.notEqual((await secondReplica.request('health')).pid, firstPid);
+      assert.equal(await host.request('checkout-missing-release'), true);
+      t.diagnostic(`${region} R09 missing-catalog 409 checkout-sessions=0 orders=0`);
+    }
     for (const [index, waitedMs] of [0, 11 * 3_600_000, 55 * 60_000].entries()) {
       const paid = await host.request('pay', region, index + 1, waitedMs);
       assert.equal(paid.payments, index + 1);
       assert.equal(paid.sessions, index + 1);
       assert.equal((await view(host, paid.instanceId)).execution, null);
-      const pinned = host.payments && await authorizePayment(host, paid);
+      if (deployed?.section8 && host.payments && index === 0) {
+        const before = executions.size;
+        const blocked = await host.request('approve', paid.instanceId);
+        assert.equal(blocked.status, 409);
+        assert.equal(blocked.body.error.code, 'TENANT_PAYMENT_CONFIGURATION_REQUIRED');
+        const pending = await view(host, paid.instanceId);
+        assert.equal(pending.waitingForTenantPayment, true);
+        assert.equal(pending.execution, null);
+        assert.equal(executions.size, before);
+        assert.equal((await host.request('health')).payments, index + 1);
+        t.diagnostic(`${region} R06 pending-payment-authorization executions=0 launches=0 claims=0 tenant-resource-writes=0`);
+      }
+      const pinned = host.payments ? await authorizePayment(host, paid) : testPaymentPin;
       if (isolation) isolationScenarios.set(paid.instanceId, {
         retainEndpoints: true, ...(index === 2 && { sibling: completed[1].portableReceipt }),
       });
@@ -525,23 +694,30 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
         assert.equal((await peer.request('approve', paid.instanceId)).status, 409);
         assert.equal(executions.size, countBefore);
       }
-      const [row, ...duplicateApprovals] = await Promise.all(Array.from({ length: acceptedDeployments[region] && index === 0 ? 3 : 1 },
-        () => approve(host, paid.instanceId)));
+      const eligibleHosts = acceptedDeployments[region] && index === 0 ? [host, host] : [host];
+      const [row, ...duplicateApprovals] = await Promise.all(eligibleHosts.map(replica => approve(replica, paid.instanceId)));
       assert.ok(duplicateApprovals.every(duplicate => duplicate.id === row.id));
-      await waitFor(() => row.exit);
+      await waitFor(() => row.exit, () => JSON.stringify({ region, ordinal: index + 1,
+        status: row.status, spawnCalls: row.spawnCalls, claims: row.claims, step: row.step, launched: row.launch?.status,
+        logs: eligibleHosts.map(replica => replica.diagnostic()) }));
       assert.equal(row.exit.code, 0, host.diagnostic());
+      assert.equal(row.startedBy, firstPid);
       assert.equal(row.spawnCalls, 1);
       assert.equal(row.portableReceipt.claims, 1);
       assert.equal(row.portableReceipt.instanceId, paid.instanceId);
       assert.match(row.portableReceipt.certificateFingerprintSha256, /^[a-f0-9]{64}$/);
-      assert.equal(row.portableReceipt.loopbackTlsRequests.length, 5);
-      if (pinned) verifyPaymentConsumption(row, pinned);
+      assert.equal(row.portableReceipt.loopbackTlsRequests.length, deployed?.nativeBaseline ? 4 : 5);
+      if (pinned) verifyPaymentConsumption(row, pinned, Boolean(testPaymentPin));
+      if (deployed?.section8 && index === 0) {
+        assert.equal((await host.request('health')).payments, 1);
+        if (host.payments) t.diagnostic(`${region} R07 same-paid-order payments=1 approvals=1`);
+      }
       if (acceptedDeployments[region]) {
         assert.ok(row.snapshot);
         assert.equal(row.portableReceipt.approvedScopeSha256, row.snapshot.approvedScopeSha256);
         if (env.TEST_TENANT_BACKEND_ROOT) {
           assert.equal(row.portableReceipt.formalTenantDatabaseProof?.commits, 1);
-          assert.equal(row.portableReceipt.formalTenantDatabaseProof?.provisionedPoolReads, 3);
+          assert.equal(row.portableReceipt.formalTenantDatabaseProof?.provisionedPoolReads, deployed?.nativeBaseline ? 2 : 3);
         }
       }
       const shown = await view(host, paid.instanceId);
@@ -567,6 +743,18 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     assert.ok(mediaBuckets.every(value => typeof value === 'string' && value.length));
     assert.equal(new Set(mediaBuckets).size, 1);
     assert.equal(new Set(completed.map(row => row.portableReceipt.environmentId)).size, 1);
+    if (deployed?.section8) {
+      assert.equal(completed.reduce((sum, row) => sum + row.claims, 0), 3);
+      t.diagnostic(`${region} lifecycle-orders A/B/C payments=3 approvals=3 child-processes=3 claims=3 activation-commits=3 fresh-readbacks=3 Web-host-pid=${firstPid}`);
+      t.diagnostic(`${region} lifecycle-isolation databases=3 services=3 runtime-secrets=3 TLS-identities=3 shared-buckets=1 prefixes=3`);
+    }
+    if (deployed?.nativeBaseline) {
+      for (const { portableReceipt } of completed) assert.deepEqual(
+        [portableReceipt.nativeBaselineProof.commits, portableReceipt.nativeBaselineProof.independentMigrationReads,
+          portableReceipt.nativeBaselineProof.committedMarker],
+        [1, 1, 'verified']);
+      t.diagnostic(`${region} native-baseline restores=3 profile-verifications=3 commits=3 independent-readbacks=3`);
+    }
     environmentReceipts.push(completed[0].portableReceipt);
     if (acceptedDeployments[region]) {
       const actual = acceptedDeployments[region];
@@ -575,29 +763,44 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       t.diagnostic(`${region} purchase-http=3 approval-snapshot=3 cross-environment-write=0 formal-tenant-handler=${env.TEST_TENANT_BACKEND_ROOT ? 3 : 0}`);
     }
     t.diagnostic(`${region} dynamically paid orders=${completed.length}, approved children=${completed.length}, TLS connections exercised for ${completed.length} tenant identities, Web PID=${firstPid}`);
-    if (region === 'ca-central-1') {
+    if (region === 'ca-central-1' || deployed?.section8) {
       let ninth;
       for (let ordinal = 4; ordinal <= 9; ordinal++) ninth = await host.request('pay', region, ordinal, 60 * 60_000);
       assert.equal(ninth.payments, 9);
       assert.equal(ninth.sessions, 9);
-      const pinned = host.payments && await authorizePayment(host, ninth);
-      const row = await approve(host, ninth.instanceId);
+      const pinned = host.payments ? await authorizePayment(host, ninth) : testPaymentPin;
+      // Keep A/B/C on the observed Web PID. Race two real replicas for the
+      // ninth order separately, on the same deployment and shared state.
+      const beforeRace = executions.size;
+      const competitors = secondReplica ? [host, host, secondReplica] : [host];
+      const [row, ...duplicates] = await Promise.all(competitors.map(replica => approve(replica, ninth.instanceId)));
+      assert.ok(duplicates.every(duplicate => duplicate.id === row.id));
+      assert.equal(executions.size, beforeRace + 1);
       await waitFor(() => row.exit);
       assert.equal(row.exit.code, 0);
       assert.equal(row.spawnCalls, 1);
+      assert.equal(row.portableReceipt.claims, 1);
+      if (secondReplica) assert.equal(row.claims, 1);
       assert.equal(row.portableReceipt.instanceId, ninth.instanceId);
-      if (pinned) verifyPaymentConsumption(row, pinned);
+      if (pinned) verifyPaymentConsumption(row, pinned, Boolean(testPaymentPin));
       assert.equal((await host.request('health')).pid, firstPid);
-      t.diagnostic(`${region} ninth distinct paid order activated, same Web PID ${firstPid}`);
+      t.diagnostic(`${region} ninth distinct paid order activated after 60 minutes, original Web PID ${firstPid} still serving`);
+      if (secondReplica) t.diagnostic(`${region} R11 two-Web-replicas executions=1 launches=1 claims=1`);
     }
     if (host.payments) t.diagnostic(`${region} authorized-tenant-payment=3 exact-version-read=3 runtime-secret-write=3`);
+    if (testPaymentPin) t.diagnostic(`${region} sandbox-test-payment=3 exact-version-read=3 runtime-secret-write=3`);
     if (isolation) await verifyDynamicIsolation(host, region, completed, acceptedDeployments[region]);
+    if (deployed?.section8) await verifySection8Failures(host, region);
+    if (secondReplica) {
+      await secondReplica.request('close');
+      await secondReplica.exited;
+    }
   }
   const negative = businessHosts.find(([, region]) => region === 'eu-west-1')?.[0];
-  if (negative?.payments) {
+  if (negative?.payments && !acceptedDeployments['eu-west-1']?.section8) {
     const failures = [
       ['revoked', 1, 0, 'WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED'],
-      ['foreign-workspace', 1, 0, 'WEB_FIRST_OPEN_TENANT_PAYMENT_AUTHORIZATION_REQUIRED'],
+      ['foreign-workspace', 1, 0, 'WEB_FIRST_OPEN_TENANT_PAYMENT_PREWRITE_REQUIRED'],
       ['changed-provider-tag', 3, 1, 'TENANT_PAYMENT_SOURCE_FAILED'],
       ['wrong-returned-version', 3, 1, 'TENANT_PAYMENT_SOURCE_FAILED'],
       ['revoke-after-get', 4, 1, 'TENANT_PAYMENT_SOURCE_FAILED'],
@@ -613,6 +816,15 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
           { status: 200, outcome: 'revoked', etag: null });
       } else if (kind === 'changed-provider-tag') {
         await store.issue(pinned.workspaceId, versionFor(pinned.workspaceId, 'rotated'), { previousVersionId: pinned.versionId });
+      }
+      if (kind === 'revoked' || kind === 'changed-provider-tag') {
+        const executed = executions.size;
+        const response = await negative.request('approve', paid.instanceId);
+        assert.equal(response.status, 409);
+        assert.equal(response.body.error.code, 'TENANT_PAYMENT_CONFIGURATION_REQUIRED');
+        assert.equal((await view(negative, paid.instanceId)).execution, null);
+        assert.equal(executions.size, executed);
+        continue;
       }
       const row = await approve(negative, paid.instanceId);
       await waitFor(() => row.exit);

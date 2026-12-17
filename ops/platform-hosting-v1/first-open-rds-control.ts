@@ -172,6 +172,23 @@ async function checkCredentials(value: Record<string, unknown>, pin: FirstOpenRd
   return keys;
 }
 
+/** Reuse the opened application's pinned issuer and audience for a read-only management check. */
+export async function readFirstOpenDirectControlTokenProvider({ identity, environment, pin, executionId, signal, now = Date.now,
+  readSecret = createFirstOpenPrivateSecretReader(identity, "official", environment.region) }: {
+  identity: Task; environment: FirstOpenEnvironmentScope; pin: FirstOpenRdsControlCredentialPin;
+  executionId: string; signal: AbortSignal; now?: () => number; readSecret?: ReadSecret;
+}) {
+  signal.throwIfAborted();
+  const reply = await readSecret(new GetSecretValueCommand({ SecretId: pin.arn, VersionId: pin.versionId }), signal);
+  signal.throwIfAborted();
+  if (identity.roleArn !== environment.webRoleArn || reply.ARN !== pin.arn || reply.VersionId !== pin.versionId ||
+      reply.SecretBinary !== undefined) fail("SECRET_BINDING");
+  const keys = await checkCredentials(decodeObject(reply.SecretString, 65_536, "SECRET_MATERIAL"), pin, now(), now() + 60_000, true);
+  return new Rs256SaaSControlTokenProvider({ issuer: `https://${environment.platformHost}`, subject: pin.subject,
+    keyId: `first-open-${pin.signingPublicKeySha256.slice(0, 24)}`, lifetimeSeconds: 60,
+    privateKeyPem: keys.signingPrivateKeyPem, now, firstOpenExecutionId: executionId });
+}
+
 export function createFirstOpenRdsControl(input: {
   identity: Task;
   environment?: FirstOpenEnvironmentScope;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -15,8 +15,17 @@ import { OWNER_TAG, platformStripePins, readPermanentTarget, TARGET_SCHEMA } fro
 import { renderPermanentFirstOpenIamCandidate } from '../ops/aws-sandbox/first-open-web-iam-candidate.mjs'
 import { planFirstOpenRds0014 } from '../scripts/apply-reviewed-first-open-rds-0014.ts'
 import { readFirstOpenEnvironment } from '../ops/platform-hosting-v1/first-open-environment.ts'
-import { gatewayPolicy, modelControlBaselineTables } from './fixtures/platform-portable-aws.mjs'
+import { sha256Hex } from '../lib/deployments/execution/hash.ts'
+import { validateConfigurationSchema } from '../lib/templates/validation.ts'
+import { createOfflineTransport, gatewayPolicy, modelControlBaselineTables } from './fixtures/platform-portable-aws.mjs'
 import { newMockState } from './fixtures/platform-foundation-prepare-aws.mjs'
+import { pg16ReleaseConstraints } from './fixtures/pg16-release-directory.mjs'
+import { withPortableTenantRelease } from './fixtures/platform-portable-tenant-release.mjs'
+import { nativeControlTemplate } from './fixtures/separated-first-open-http.mjs'
+import { verifyPermanentTenantRelease } from '../ops/platform-hosting-deploy-v1/permanent-release-catalog.mjs'
+import { firstOpenRdsControlGrantPlan, writerLifecycleClaimRead } from '../ops/aws-sandbox/first-open-rds-control-grants.mjs'
+import { createEcsFirstOpenControlPorts } from '../lib/deployments/execution/ecs-first-open-runtime.ts'
+import { CLAIM_FIRST_ONBOARDING } from '../lib/deployments/first-onboarding.ts'
 import { cycleFixture } from './instance-release-cycle-fixture.ts'
 
 const exec = promisify(execFile)
@@ -126,29 +135,52 @@ async function scene(t) {
     }
   }
   let count = 0
-  const prepareMaterials = async raw => {
+  const npm = process.env.npm_execpath ?? (process.platform === 'win32' ?
+    join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js') : null)
+  const runNpm = async (folder, script, ...args) => JSON.parse((await exec(npm ? process.execPath : 'npm',
+    [...(npm ? [npm] : []), 'run', '--silent', script, '--', folder, ...args], { cwd: root, windowsHide: true })).stdout)
+  const prepareMaterials = async (raw, { newNetwork = false } = {}) => {
     const folder = join(dir, 'prepared-materials ' + ++count)
     await mkdir(folder)
     const target = structuredClone(raw)
     Object.assign(target.edge, { hostedZoneId: null, certificateArn: null })
     target.rds.ca.sha256 = null
     Object.assign(target.rds.ca.pin, { arn: null, versionId: null })
+    if (newNetwork) delete target.network
     await writeFile(join(folder, 'target.json'), JSON.stringify(target))
     await writeFile(join(folder, 'provider-state.json'), JSON.stringify(newMockState()))
-    const npm = process.env.npm_execpath ?? (process.platform === 'win32' ?
-      join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js') : null)
-    const runNpm = async (script, ...args) => JSON.parse((await exec(npm ? process.execPath : 'npm',
-      [...(npm ? [npm] : []), 'run', '--silent', script, '--', folder, ...args], { cwd: root, windowsHide: true })).stdout)
-    const plan = await runNpm('foundation:prepare', '--offline-adapter', prepareAdapter)
+    const plan = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter)
     assert.deepEqual(plan.issues, [])
-    assert.deepEqual(Object.keys(plan.resources), ['hostedZone', 'certificate', 'rdsCa'])
-    const prepared = await runNpm('foundation:prepare', '--offline-adapter', prepareAdapter, '--apply', '--approve', plan.approval)
+    assert.deepEqual(Object.keys(plan.resources).sort(), ['certificate', 'hostedZone', 'internetGateway', 'rdsCa', 'vpc'])
+    const prepared = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--apply', '--approve', plan.approval)
     assert.equal(prepared.outcome, 'FOUNDATION_PREPARE_READY')
-    const built = await runNpm('foundation:config')
+    const built = await runNpm(folder, 'foundation:config')
     assert.equal(built.outcome, 'FOUNDATION_CONFIG_READY')
     const config = JSON.parse(await readFile(built.output, 'utf8'))
     assert.deepEqual(config.foundationPreparation.resources, prepared.resources)
-    return { file: built.output, target: config.target }
+    if (newNetwork) {
+      const provider = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
+      const deployment = await read()
+      deployment.environments[readPermanentTarget(config.target).names.platform].foundationNetwork = {
+        vpc: provider.vpcs.find(row => row.VpcId === config.target.network.vpcId),
+        gateway: provider.internetGateways.find(row => row.InternetGatewayId === config.target.network.internetGatewayId),
+        dns: provider.vpcDns[config.target.network.vpcId],
+      }
+      await save(deployment)
+    }
+    return { file: built.output, target: config.target, receipt: config.foundationPreparation }
+  }
+  const continueMaterials = async (file, raw, receipt) => {
+    const folder = dirname(file)
+    const output = join(folder, receipt ? 'web-stage.json' : 'control-stage.json')
+    await writeFile(join(folder, 'target.json'), JSON.stringify(raw))
+    if (receipt) await writeFile(join(folder, 'control-readiness.json'), JSON.stringify(receipt))
+    const built = await runNpm(folder, 'foundation:config', '--out', output)
+    assert.equal(built.outcome, 'FOUNDATION_CONFIG_READY')
+    assert.equal(built.output, output)
+    const configuration = JSON.parse(await readFile(output, 'utf8'))
+    assert.ok(configuration.foundationPreparation, 'reuse the original prepared material receipt')
+    return output
   }
   const materials = async (raw, receipt, expected = 0, foundationPreparation) => {
     const folder = join(dir, 'materials ' + ++count)
@@ -177,7 +209,7 @@ async function scene(t) {
     state.environments[byName(key)].fault = fault
     await save(state)
   }
-  return { names, targets, byName, initial, read, save, materials, prepareMaterials, plan, apply, fault }
+  return { names, targets, byName, initial, read, save, materials, prepareMaterials, continueMaterials, plan, apply, fault, statePath }
 }
 
 async function syntheticReceipt(raw, state) {
@@ -192,15 +224,16 @@ async function syntheticReceipt(raw, state) {
 }
 
 const deploy = 'deploy.mjs', retire = 'delete-platform.mjs'
-const writes = state => state.calls.filter(row => !/:(?:describe|get|head|list|simulate)-/.test(row.operation))
+const writes = state => state.calls.filter(row => !/:(?:describe|get|head|list|simulate|batch-get)-/.test(row.operation))
 
 async function installFoundation(io, key, prepare = false) {
-  let raw = io.names[key], foundationConfig
+  let raw = io.names[key], foundationConfig, foundationPreparation
   const stack = io.targets[key]
   if (prepare) {
-    const prepared = await io.prepareMaterials(raw)
+    const prepared = await io.prepareMaterials(raw, { newNetwork: prepare === 'auto' })
     raw = prepared.target
     foundationConfig = prepared.file
+    foundationPreparation = prepared.receipt
   } else foundationConfig = await io.materials(raw)
   const foundation = await io.plan(deploy, foundationConfig)
   assert.deepEqual(foundation.manifest.details.foundation.stacks.map(row => row.action), ['create', 'create'])
@@ -210,13 +243,13 @@ async function installFoundation(io, key, prepare = false) {
   assert.equal(parked.environment.stackId, stack.stackIds.platform)
   assert.equal(parked.environment.cellStackId, stack.stackIds.cell)
   assert.equal(parked.environment.rds.host, stack.host)
-  const normal = { ...raw, mode: 'update', stackIds: stack.stackIds }
-  return { normal, foundation }
+  const normal = { ...raw, mode: 'update', stackIds: { platform: parked.environment.stackId, cell: parked.environment.cellStackId } }
+  return { normal, foundation, foundationConfig, foundationPreparation }
 }
 
 async function install(io, key, prepare = false) {
   const raw = io.names[key]
-  const { normal, foundation } = await installFoundation(io, key, prepare)
+  const { normal, foundation, foundationPreparation } = await installFoundation(io, key, prepare)
   const receipt = await syntheticReceipt(normal, io.targets[key])
   const webConfig = await io.materials(normal, receipt)
   const web = await io.plan(deploy, webConfig)
@@ -228,7 +261,7 @@ async function install(io, key, prepare = false) {
   assert.equal(published.url, 'https://' + raw.edge.domain)
   assert.equal(published.imageDigest, imageDigest)
   assert.ok(published.runtime.targetHealthy && published.website.controlRecord)
-  return { normal, receipt, config: webConfig, foundation, web, published }
+  return { normal, receipt, config: webConfig, foundation, foundationPreparation, web, published }
 }
 
 function openingTarget(raw, enabled = false) {
@@ -288,6 +321,39 @@ test('1 Sandbox settings regress through the same CLI and retain expected names'
   assert.deepEqual([task.Cpu, task.Memory], ['512', '1024'])
   assert.equal(output.web.manifest.details.web.image, io.names.sandbox.release.image)
   assert.deepEqual((await io.read()).unexpected, [])
+})
+
+test('automatically planned network passes the deploy plan with an unchanged main route table', async t => {
+  const io = await scene(t)
+  const { file, target } = await io.prepareMaterials(io.names.second, { newNetwork: true })
+  const provider = await io.read()
+  const prepared = provider.environments[io.byName('second')].foundationNetwork
+  const secondary = '172.30.0.0/16'
+  assert.notEqual(target.network.vpcCidr, secondary)
+  prepared.vpc.CidrBlockAssociationSet.push({ CidrBlock: secondary, CidrBlockState: { State: 'associated' } })
+  prepared.externalSubnet = { SubnetId: 'subnet-99889988', VpcId: target.network.vpcId, OwnerId: target.account,
+    AvailabilityZone: target.network.zones[0], CidrBlock: '172.30.0.0/24' }
+  await io.save(provider)
+  const { manifest } = await io.plan(deploy, file)
+  const [platform, cell] = manifest.details.foundation.stacks
+  const cloud = await io.read()
+  assert.deepEqual([platform.action, cell.action], ['create', 'create'])
+  const resources = platform.target.Resources
+  assert.equal(resources.FirstOpenSharedApplicationRouteTable.Properties.VpcId, target.network.vpcId)
+  assert.equal(resources.FirstOpenSharedApplicationInternetRoute.Properties.GatewayId, target.network.internetGatewayId)
+  for (const [name, subnets] of [['Application', target.network.publicSubnets], ['Rds', target.network.databaseSubnets]]) {
+    for (const [index, zone] of target.network.zones.entries()) {
+      const subnet = resources[`FirstOpenShared${name}Subnet${index === 0 ? 'A' : 'B'}`]
+      assert.equal(subnet.Properties.AvailabilityZone, zone)
+      assert.equal(subnet.Properties.CidrBlock, subnets.find(entry => entry.availabilityZone === zone).cidrBlock)
+    }
+  }
+  const endpoints = Object.values(resources).filter(resource => resource.Type === 'AWS::EC2::VPCEndpoint')
+  assert.equal(endpoints.length, 2)
+  for (const endpoint of endpoints) assert.deepEqual(endpoint.Properties.RouteTableIds, [{ Ref: 'FirstOpenSharedApplicationRouteTable' }])
+  assert.deepEqual(writes(cloud), [])
+  assert.deepEqual(cloud.environments[io.byName('second')].foundationNetwork.externalSubnet, prepared.externalSubnet)
+  assert.deepEqual(cloud.unexpected, [])
 })
 
 test('2 second account prepares missing pins, creates both stacks and publishes the same image digest at its origin', async t => {
@@ -646,6 +712,75 @@ test('prepared foundation delete preview binds exclusive edge resources and reta
   assert.deepEqual(after.unexpected, [])
 })
 
+test('prepared VPC deletion retains shared networking and stops before writes on foreign dependencies', async t => {
+  const io = await scene(t)
+  const installed = await install(io, 'second', 'auto')
+  const { normal, receipt, foundationPreparation } = installed
+  const { network } = normal
+  const installedState = await io.read()
+  const current = () => io.byName('second')
+  assert.equal(installedState.environments[current()].foundationNetwork.vpc.VpcId, network.vpcId)
+  const foundation = { ...foundationPreparation,
+    resources: {
+      hostedZone: { id: normal.edge.hostedZoneId, ownership: 'shared' },
+      certificate: { id: normal.edge.certificateArn, ownership: 'shared' },
+      rdsCa: { id: normal.rds.ca.pin.arn, versionId: normal.rds.ca.pin.versionId, sha256: normal.rds.ca.sha256, ownership: 'shared' },
+      vpc: foundationPreparation.resources.vpc,
+      internetGateway: foundationPreparation.resources.internetGateway,
+    } }
+  const target = { ...normal, deletion: deletionConfig(io, 'second', installed) }
+  const actions = plan => Object.fromEntries(plan.manifest.details.coverage.preparedFoundation
+    .filter(row => ['vpc', 'internet-gateway'].includes(row.kind)).map(row => [row.kind, row.action]))
+  const shared = structuredClone(foundation)
+  shared.resources.vpc = { id: network.vpcId, cidr: network.vpcCidr, ownership: 'shared', origin: 'reused' }
+  const sharedConfig = await io.materials(target, receipt, 0, shared)
+  assert.deepEqual(actions(await io.plan(retire, sharedConfig)), { 'internet-gateway': 'retain', vpc: 'retain' })
+
+  const config = await io.materials(target, receipt, 0, foundation)
+  const approved = await io.plan(retire, config)
+  assert.equal(approved.manifest.details.blocked, false, JSON.stringify(approved.manifest.details.blockers))
+  assert.deepEqual(actions(approved), { 'internet-gateway': 'delete', vpc: 'delete' })
+  const drifted = await io.read()
+  const outside = { SubnetId: 'subnet-ffeeddcc', VpcId: network.vpcId,
+    CidrBlock: `${network.vpcCidr.split('.').slice(0, 2).join('.')}.80.0/24`, AvailabilityZone: network.zones[0] }
+  const outsideGroup = { DBSubnetGroupName: 'outside-db-group', VpcId: network.vpcId,
+    Subnets: [{ SubnetIdentifier: io.targets.second.physical.FirstOpenSharedRdsSubnetA }] }
+  const privateZone = { HostedZoneId: 'ZPRIVATE13', Name: 'outside.example.test.' }
+  Object.assign(drifted.environments[current()].foundationNetwork, {
+    externalSubnet: outside, databaseGroups: [outsideGroup], privateZones: [privateZone],
+  })
+  await io.save(drifted)
+  const driftPlan = await io.plan(retire, config, 2)
+  assert.deepEqual(actions(driftPlan), { 'internet-gateway': 'retain', vpc: 'retain' })
+  assert.deepEqual(driftPlan.manifest.details.coverage.preparedNetworkExternalConsumers, [
+    { kind: 'private-hosted-zone', physicalId: privateZone.HostedZoneId },
+    { kind: 'rds-subnet-group', physicalId: outsideGroup.DBSubnetGroupName },
+    { kind: 'subnet', physicalId: outside.SubnetId },
+  ])
+  const rejected = await io.apply(retire, config, approved, 2)
+  assert.equal(rejected.writes, 0)
+  assert.ok(rejected.blockers.some(row => row.code === 'APPROVED_RESOURCE_OR_OWNERSHIP_CHANGED'))
+  assert.ok(rejected.blockers.some(row => row.code === 'FOUNDATION_PREPARED_SUBNET_EXTERNAL_CONSUMER'))
+  const restored = await io.read()
+  assert.deepEqual(restored.environments[current()].foundationNetwork.externalSubnet, outside)
+  assert.deepEqual(restored.environments[current()].foundationNetwork.databaseGroups, [outsideGroup])
+  delete restored.environments[current()].foundationNetwork.externalSubnet
+  delete restored.environments[current()].foundationNetwork.databaseGroups
+  delete restored.environments[current()].foundationNetwork.privateZones
+  await io.save(restored)
+
+  const result = await io.apply(retire, config, approved)
+  const after = await io.read()
+  assert.equal(result.outcome, 'DELETION_VERIFIED')
+  assert.equal(result.resources.find(row => row.kind === 'vpc').status, 'absent')
+  assert.equal(result.resources.find(row => row.kind === 'internet-gateway').status, 'absent')
+  assert.deepEqual(writes(after).slice(writes(restored).length).filter(row => row.operation.startsWith('ec2:')).map(row => row.operation),
+    ['ec2:detach-internet-gateway', 'ec2:delete-internet-gateway', 'ec2:delete-vpc'])
+  assert.deepEqual(after.environments[io.byName('neighbor')], installedState.environments[io.byName('neighbor')])
+  assert.deepEqual(after.shared, installedState.shared)
+  assert.deepEqual(after.unexpected, [])
+})
+
 test('review 1 blocks shared routes on stack-owned Gateway endpoints before deletion writes', async t => {
   const io = await scene(t)
   const { network } = io.names.second
@@ -802,10 +937,118 @@ test('expired acceptance cookie is rejected, rotating it reuses the same order a
   assert.deepEqual(after.unexpected, [])
 })
 
+test('first-open release rejects compatibility that cannot complete a new tenant opening', async t => {
+  for (const [label, compatibility, error] of [
+    ['multiple client APIs', { clientApiVersions: ['v1', 'v2'] }, /CONTROL_TENANT_RELEASE_TARGET/],
+    ['startup writes', { startupWrites: true }, /RELEASE_BUILD_COMPATIBILITY_REQUIRED/],
+    ['extra migration', { requiresMigration: true }, /RELEASE_BUILD_COMPATIBILITY_REQUIRED/],
+  ]) await t.test(label, async () => {
+    await assert.rejects(async () => {
+      const target = await withPortableTenantRelease(openingTarget(material(), true), compatibility)
+      await verifyPermanentTenantRelease(() => assert.fail('registry contacted before compatibility checks'),
+        target.firstOpen, () => Date.parse('2026-12-08T12:00:00Z'))
+    }, error)
+  })
+})
+
+const writerHashColumns = ['dispatch_child_token_sha256', 'environment_binding_sha256', 'review_sha256']
+const writerClaimCode = 'CONTROL_FIRST_OPEN_WRITER_CLAIM_ACL'
+const lifecycleWriterColumnsAddedAfter0018 = ['approved_scope', 'binding_version', 'environment_binding_sha256', 'environment_id', 'superseded_at']
+
+test('R01–R03 control prerequisites reject the historical failures before any commit', { concurrency: 2 }, async t => {
+  const faults = [
+    ['R01', 'p0-control-release-missing', 'OFFLINE_CONTROL_GRANT_SCHEMA_MISSING'],
+    ['R02', 'p0-control-role-order', 'OFFLINE_CONTROL_GRANT_ROLE_MISSING'],
+    ...['approved_scope', 'binding_version', 'environment_id', ...writerHashColumns].map(column =>
+      [`R03 missing Writer SELECT ${column}`, `p0-control-writer-column:${column}`, writerClaimCode, column]),
+  ]
+  await Promise.all(faults.map(([id, fault, code, column]) => t.test(id, async t => {
+    const io = await scene(t)
+    const { normal: installed } = await installFoundation(io, 'second')
+    const control = 'prepare-platform-control.mjs'
+    const config = await io.materials(await withPortableTenantRelease(openingTarget(installed, true)))
+    const plan = await io.plan(control, config)
+    assert.equal(plan.manifest.details.catalog.mode, 'initialize')
+    await io.fault('second', fault)
+    const rejection = await io.apply(control, config, plan, 2)
+    assert.equal(rejection.code, code)
+    assert.equal(rejection.controlReceipt, undefined)
+    const state = await io.read()
+    assert.equal(state.environments[io.byName('second')].controlSim, undefined)
+    if (column) {
+      assert.equal(state.controlWriterClaimAclReads.length, 1)
+      assert.equal(state.controlWriterClaimAclReads[0].readOnly, false)
+      assert.deepEqual(state.controlWriterClaimAclReads[0].missing, [`public.first_open_executions.${column}`])
+    }
+    t.diagnostic(`${id} ${code} committed SQL transactions=0 readiness receipts=0`)
+  })))
+})
+
+async function writerClaimFields() {
+  let statement
+  const database = { prepare(sql) { statement = sql; return { bind: () => ({ first: async () => null }) } } }
+  const ports = createEcsFirstOpenControlPorts({ db: database, readDb: { ...database }, taskArn: 'fixture', taskDefinitionArn: 'fixture',
+    webChild: { pid: 1, tokenSha256: 'b'.repeat(64) }, approvalLifecycle: true, environment: {} })
+  await ports.claimApproved({ approvedBy: 'fixture', approvedAt: 1, reviewSha256: 'a'.repeat(64), releaseId: 'fixture' },
+    CLAIM_FIRST_ONBOARDING, [])
+  const ctes = new Set([...statement.matchAll(/\b([a-z_][a-z0-9_]*) AS MATERIALIZED \(/g)].map(([, name]) => name))
+  const relations = new Map()
+  const derived = new Set([...statement.matchAll(/\bCROSS JOIN LATERAL \([^\n]*\) ([a-z_][a-z0-9_]*)/g)].map(([, alias]) => alias))
+  const aliases = /\b(?:FROM|JOIN|UPDATE)\s+((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\s+(?:AS\s+)?([a-z_][a-z0-9_]*)(?=\s+(?:ON|JOIN|CROSS|FOR|WHERE|SET)\b)/gi
+  for (const [, relation, alias] of statement.matchAll(aliases)) {
+    if (ctes.has(relation)) derived.add(alias)
+    else relations.set(alias, relation.includes('.') ? relation : `public.${relation}`)
+  }
+  const qualified = [...statement.matchAll(/\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b/g)]
+  for (const [, alias] of qualified) assert.ok(relations.has(alias) || derived.has(alias), `unresolved claim SQL alias ${alias}`)
+  const fields = matches => new Set([...matches].filter(([, alias]) => relations.has(alias))
+    .map(([, alias, name]) => `${relations.get(alias)}.${name}`))
+  return { actual: fields(qualified), historical: fields(statement.matchAll(/\b([a-z]+)\.([a-z_]+)\b/g)) }
+}
+
+function claimPermissions(projection) {
+  return new Set(Object.entries(projection).flatMap(([relation, columns]) => columns.map(column => `${relation}.${column}`)))
+}
+
+function checkWriterClaimReadbacks(db, readbacks, claimFields) {
+  const installed = claimPermissions(db.writerSelect)
+  assert.deepEqual([...claimFields].filter(field => !installed.has(field)), [])
+  assert.deepEqual(new Set(readbacks.map(read => read.readOnly)), new Set([true, false]))
+  for (const readback of readbacks) {
+    const checked = new Set(readback.checked)
+    assert.deepEqual([...claimFields].filter(field => !checked.has(field)), [])
+    assert.deepEqual(readback.missing, [])
+  }
+  return new Set(readbacks.at(-1).checked).size
+}
+
+test('Writer catalog projection covers every scoped table column of the actual lifecycle claim SQL', async t => {
+  const { historical, actual } = await writerClaimFields()
+  assert.deepEqual([...actual].filter(field => !historical.has(field)).sort(),
+    writerHashColumns.map(column => `public.first_open_executions.${column}`))
+  const catalogPermissions = claimPermissions(writerLifecycleClaimRead)
+  assert.deepEqual([...actual].filter(field => !catalogPermissions.has(field)), [])
+
+  const initial = firstOpenRdsControlGrantPlan({ portable: true }).sql
+  const migrations = await Promise.all(['0022_first_open_payment_reapproval', '0023_first_open_writer_lifecycle_claim',
+    '0024_first_open_tenant_namespace'].map(name => readFile(new URL(`../db/postgres-migrations/${name}.sql`, import.meta.url), 'utf8')))
+  const readGrants = sql => new Set([...sql.matchAll(/\bGRANT SELECT \(([^)]+)\)\s+ON\s+(?:TABLE\s+)?([\w.]+)\s+TO\s+"?techlong_saas_first_open_writer"?\s*;/g)]
+    .flatMap(([, columns, relation]) => columns.split(',').map(column => `${relation}.${column.trim()}`)))
+  const initialGrants = readGrants(initial)
+  const effective = new Set([...initialGrants, ...migrations.flatMap(sql => [...readGrants(sql)])])
+  assert.deepEqual([...actual].filter(field => !effective.has(field)), [])
+  const firstOpenDelta = [...actual].filter(field => !initialGrants.has(field)).sort()
+  assert.deepEqual(firstOpenDelta, lifecycleWriterColumnsAddedAfter0018
+    .map(column => `public.first_open_executions.${column}`))
+  const tables = new Set([...actual].map(field => field.slice(0, field.lastIndexOf('.'))))
+  assert.deepEqual([tables.size, actual.size, historical.size], [11, 113, 110])
+  t.diagnostic(`formal claim tables=${tables.size} distinct column references=${actual.size} old regex=${historical.size} missing SELECT=0`)
+})
+
 test('portable opening trusts only the target and observed bindings from the formal control and Web commands', async t => {
   const io = await scene(t)
   const { normal: installed } = await installFoundation(io, 'second')
-  const normal = openingTarget(installed)
+  const normal = await withPortableTenantRelease(openingTarget(installed))
   const { account, region } = normal
   const tool = 'prepare-platform-control.mjs'
   const config = await io.materials(normal)
@@ -827,6 +1070,12 @@ test('portable opening trusts only the target and observed bindings from the for
   const verify = await io.apply(tool, config, await io.plan(tool, config))
   assert.equal(verify.writes, 0)
   assert.deepEqual(verify.controlReceipt.deploymentEnvironment.firstOpenEnvironment, binding)
+  assert.deepEqual(verify.controlReceipt.tenantRelease, initialized.controlReceipt.tenantRelease)
+  const releaseDb = (await io.read()).environments[io.byName('second')].controlSim
+  assert.equal(releaseDb.releaseWrites, 1)
+  assert.equal(releaseDb.releases.length, 1)
+  assert.equal(releaseDb.releases[0].id, verify.controlReceipt.tenantRelease.id)
+  assert.equal(releaseDb.releases[0].image.manifestDigest, normal.firstOpen.tenantImage.split('@')[1])
   const webConfig = await io.materials(normal, verify.controlReceipt)
   const missingProof = structuredClone(verify.controlReceipt)
   delete missingProof.evidence.portablePurchaseSha256
@@ -845,7 +1094,7 @@ test('portable opening trusts only the target and observed bindings from the for
   assert.equal(pins.STRIPE_WEBHOOK_SECRET, `${webhookSecret.arn}:${webhookSecret.jsonKey}::${webhookSecret.versionId}`)
   assert.equal(definition.TaskRoleArn, undefined)
   assert.ok(!definition.ContainerDefinitions[0].Secrets.some(row => row.Name.startsWith('TECHLONG_FIRST_OPEN_')))
-  const installTarget = openingTarget(installed, true)
+  const installTarget = await withPortableTenantRelease(openingTarget(installed, true))
   const legacyTarget = structuredClone(installTarget)
   legacyTarget.firstOpen.installation.orders = []
   assert.throws(() => readPermanentTarget(legacyTarget), /PLATFORM_TARGET_FIRST_OPEN/)
@@ -881,19 +1130,30 @@ test('portable opening trusts only the target and observed bindings from the for
   assert.ok(db.resourceMigration)
   assert.ok(db.resourceBindingRoutine)
   assert.equal(Object.keys(db.purchase.routines).length, 6)
-  assert.deepEqual(db.ledger.slice(-7).map(row => row.filename),
+  assert.deepEqual(db.ledger.slice(-10).map(row => row.filename),
     ['0015_first_open_resource_bindings.sql', '0016_first_open_write_resource_binding.sql',
       '0017_first_open_approval_snapshots.sql', '0018_tenant_payment_authorizations.sql',
-      '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql'])
+      '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql',
+      '0022_first_open_payment_reapproval.sql', '0023_first_open_writer_lifecycle_claim.sql',
+      '0024_first_open_tenant_namespace.sql'])
   assert.ok(db.tenantPaymentAuthorization && db.tenantRetirements && db.failedTenantRetirementGuard)
+  assert.ok(db.paymentRecovery && db.tenantNamespaceGuard && db.writerSelect['public.first_open_executions'].includes('approved_scope'))
+  const { actual: claimFields } = await writerClaimFields()
+  const checkedColumns = checkWriterClaimReadbacks(db, facts.controlWriterClaimAclReads, claimFields)
   assert.deepEqual(facts.unexpected, [])
   // Resume the previously installed 0017–0018 lifecycle and preserve its exact ledger prefix.
   const completeLedger = db.ledger;
-  db.ledger = completeLedger.slice(0, -3);
+  db.ledger = completeLedger.slice(0, -6);
   delete db.purchase
+  db.roles = db.roles.filter(role => role.name !== 'techlong_platform_first_purchase_definer')
+  db.modelTables = db.modelTables.filter(name => name !== 'platform_first_purchase.order_scope')
   delete db.tenantPaymentAuthorization;
   delete db.tenantRetirements;
   delete db.failedTenantRetirementGuard;
+  delete db.paymentRecovery;
+  delete db.tenantNamespaceGuard;
+  db.writerSelect['public.first_open_executions'] = db.writerSelect['public.first_open_executions']
+    .filter(column => !lifecycleWriterColumnsAddedAfter0018.includes(column))
   await io.save(facts)
   const upgradePlan = await io.plan(tool, controlConfig)
   assert.equal(upgradePlan.manifest.details.catalog.purchase.state, 'absent')
@@ -902,17 +1162,38 @@ test('portable opening trusts only the target and observed bindings from the for
   const upgraded = await io.apply(tool, controlConfig, upgradePlan)
   assert.equal(upgraded.writes, 1)
   assert.equal(upgraded.controlReceipt.evidence.portablePurchaseSha256, initialized.controlReceipt.evidence.portablePurchaseSha256)
-  const upgradedDb = (await io.read()).environments[io.byName('second')].controlSim
+  const upgradedState = await io.read()
+  const upgradedDb = upgradedState.environments[io.byName('second')].controlSim
+  assert.equal(checkWriterClaimReadbacks(upgradedDb,
+    upgradedState.controlWriterClaimAclReads.slice(facts.controlWriterClaimAclReads.length), claimFields), checkedColumns)
+  t.diagnostic(`lifecycle apply and upgrade each verified ${checkedColumns} Writer SELECT grants in the write transaction and a fresh read-only connection, covering all ${claimFields.size} actual claim fields`)
   assert.deepEqual(upgradedDb.ledger, completeLedger);
   assert.ok(upgradedDb.tenantPaymentAuthorization && upgradedDb.tenantRetirements && upgradedDb.failedTenantRetirementGuard);
   assert.equal(upgradedDb.orderWrites, db.orderWrites)
+  assert.equal(upgradedDb.releaseWrites, 1)
+  const expiredEvidence = await io.read()
+  const expiredEnv = expiredEvidence.environments[io.byName('second')]
+  expiredEnv.clock = installTarget.firstOpen.tenantReleaseCandidate.build.validUntil + 60_000
+  await io.save(expiredEvidence)
+  const expiredReplay = await io.apply(tool, controlConfig, await io.plan(tool, controlConfig))
+  assert.equal(expiredReplay.writes, 0)
+  assert.deepEqual(expiredReplay.controlReceipt.tenantRelease, lifecycle.controlReceipt.tenantRelease)
+  const expiredReplayDb = (await io.read()).environments[io.byName('second')].controlSim
+  assert.equal(expiredReplayDb.releaseWrites, 1)
+  expiredEnv.controlSim.releases = []
+  await io.save(expiredEvidence)
+  assert.equal((await io.plan(tool, controlConfig, 2)).code, 'CONTROL_TENANT_RELEASE_REVIEW_EXPIRED')
+  expiredEnv.controlSim.releases = expiredReplayDb.releases
+  expiredEnv.controlSim.releases[0].version = 'conflicting-version'
+  await io.save(expiredEvidence)
+  assert.equal((await io.plan(tool, controlConfig, 2)).code, 'CONTROL_RELEASE_CATALOG_CONFLICT')
   t.diagnostic(`scope=${binding.environmentKey} digest=${env.TECHLONG_FIRST_OPEN_ENVIRONMENT_SHA256} customerOrders=0 lifecycleWrites=${lifecycle.writes} purchaseUpgradeWrites=${upgraded.writes}`)
 })
 
 test('the formal control checkout upgrade preserves the v1 scope and blocks mixed or changed catalogs before writes', async t => {
   const io = await scene(t)
   const { normal: installed } = await installFoundation(io, 'second')
-  const normal = openingTarget(installed)
+  const normal = await withPortableTenantRelease(openingTarget(installed))
   const tool = 'prepare-platform-control.mjs'
   const config = await io.materials(normal)
   const initialized = await io.apply(tool, config, await io.plan(tool, config))
@@ -970,35 +1251,161 @@ test('the formal control checkout upgrade preserves the v1 scope and blocks mixe
   assert.equal(repeated.controlReceipt.evidence.portablePurchaseSha256, fullDigest)
 })
 
-test('both zero-order CLI installations carry their bound Web and tenant images through three dynamic openings', { timeout: 235_000 }, async t => {
+test('R01 release directory rejects seven wrong CHECKs in the CREATE TABLE sent by the formal CLI', { concurrency: 2 }, async t => {
+  const faults = [
+    ['wrong column', "document->>'version' IS NOT DISTINCT FROM version", "document->>'version' IS NOT DISTINCT FROM product_id"],
+    ['missing required term', "    document->>'component' IS NOT DISTINCT FROM component AND\n", ''],
+    ['AND changed to OR', "document->>'id' IS NOT DISTINCT FROM id AND", "document->>'id' IS NOT DISTINCT FROM id OR"],
+    ['wrong comparison operator', 'revision >= 0', 'revision > 0'],
+    ['NOT reversed', "binding->>'instanceId' IS NOT DISTINCT FROM instance_id", "binding->>'instanceId' IS DISTINCT FROM instance_id"],
+    ['wrong JSON key', "document->>'productId'", "document->>'product_id'"],
+    ['weakened SHA-256 pattern', "plan_sha256 ~ '^[a-f0-9]{64}$'", "plan_sha256 ~ '^[a-f0-9]{32,64}$'"],
+  ]
+  await Promise.all(faults.map(([label, original, replacement]) => t.test(label, async t => {
+    const io = await scene(t)
+    const { normal: installed } = await installFoundation(io, 'second')
+    const config = await io.materials(await withPortableTenantRelease(openingTarget(installed, true)))
+    const control = 'prepare-platform-control.mjs'
+    const plan = await io.plan(control, config)
+    assert.equal(plan.manifest.details.catalog.mode, 'initialize')
+    const before = await io.read()
+    before.environments[io.byName('second')].releaseDdlMutation = [original, replacement]
+    await io.save(before)
+    let result
+    try {
+      result = await io.apply(control, config, plan, 2)
+    } finally {
+      const after = await io.read()
+      const database = after.environments[io.byName('second')].controlSim
+      t.diagnostic(`R01 ${label}: sent changed DDL, transaction=${after.controlReleaseDdlMutationOutcome}, commits=${database?.writes ?? 0}`)
+      assert.equal(after.controlReleaseDdlMutationOutcome, 'rolled-back')
+      assert.equal(database, undefined)
+    }
+    assert.equal(result.code, 'OFFLINE_CONTROL_RELEASE_CHECK_EXPRESSION')
+    assert.equal(result.controlReceipt, undefined)
+  })))
+})
+
+test('R01 PG16 release constraints survive formal initialization, compatible upgrade and repeat', async t => {
+  const io = await scene(t)
+  const { normal: installed } = await installFoundation(io, 'second')
+  const initial = await withPortableTenantRelease(openingTarget(installed))
+  const control = 'prepare-platform-control.mjs'
+  const initialConfig = await io.materials(initial)
+  const initPlan = await io.plan(control, initialConfig)
+  assert.equal(initPlan.manifest.details.catalog.mode, 'initialize')
+  const initialized = await io.apply(control, initialConfig, initPlan)
+  assert.equal(initialized.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(initialized.writes, 1)
+  const state = await io.read()
+  const database = state.environments[io.byName('second')].controlSim
+  const tables = Object.values(database.releaseDirectory.tables)
+  assert.deepEqual(tables.flatMap(table => table.constraints), pg16ReleaseConstraints())
+  assert.equal(database.releaseWrites, 1)
+  assert.equal(database.releases.length, 1)
+  assert.equal(database.releases[0].status, 'ecr_verified')
+  assert.ok(state.controlIndependentReleaseReads >= 1)
+
+  const historical = pg16ReleaseConstraints({ names: 'automatic' })
+  for (const table of tables) table.constraints = historical.filter(row => row.relation === table.columns[0].relation)
+  await io.save(state)
+  const upgradeTarget = await withPortableTenantRelease(openingTarget(installed, true))
+  const config = await io.materials(upgradeTarget)
+  const upgradePlan = await io.plan(control, config)
+  assert.equal(upgradePlan.manifest.details.catalog.mode, 'verify')
+  assert.equal(upgradePlan.manifest.details.catalog.lifecycle, 'pending')
+  assert.deepEqual(upgradePlan.manifest.details.catalog.releaseDirectory, { schema: 'verified', record: 'verified' })
+
+  const check = database.releaseDirectory.tables.releases.constraints.find(row => row.name === 'releases_check')
+  check.valid = false
+  await io.save(state)
+  const rejected = await io.apply(control, config, upgradePlan, 2)
+  assert.equal(rejected.code, 'CONTROL_RELEASE_CATALOG_CONSTRAINTS')
+  assert.equal(rejected.controlReceipt, undefined)
+  assert.deepEqual((await io.read()).environments[io.byName('second')].controlSim, database)
+  check.valid = true
+  await io.save(state)
+
+  const upgraded = await io.apply(control, config, upgradePlan)
+  assert.equal(upgraded.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(upgraded.writes, 1)
+  assert.deepEqual(upgraded.controlReceipt.tenantRelease, initialized.controlReceipt.tenantRelease)
+  const repeated = await io.apply(control, config, await io.plan(control, config))
+  assert.equal(repeated.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(repeated.writes, 0)
+  assert.deepEqual(repeated.controlReceipt.tenantRelease, upgraded.controlReceipt.tenantRelease)
+  const final = await io.read()
+  const upgradedDatabase = final.environments[io.byName('second')].controlSim
+  assert.deepEqual(upgradedDatabase.ledger.slice(0, database.ledger.length), database.ledger)
+  assert.deepEqual(Object.values(upgradedDatabase.releaseDirectory.tables).flatMap(table => table.constraints), historical)
+  assert.deepEqual(upgradedDatabase.releases, database.releases)
+  assert.equal(upgradedDatabase.releaseWrites, 1)
+  assert.ok(final.controlIndependentReleaseReads >= 3)
+  assert.deepEqual(final.unexpected, [])
+  t.diagnostic('R01 PG16 named init commits=1 registrations=1, automatic-name upgrade commits=1 registrations=0, repeat commits=0, invalid constraint commits=0 readiness receipts=0')
+})
+
+test('both zero-order CLI installations carry their bound Web and tenant images through three dynamic openings', { timeout: 350_000 }, async t => {
   const keys = ['sandbox', 'second']
-  const verifyTenantIsolation = process.env.TEST_FIRST_OPEN_TENANT_ISOLATION === '1'
+  const section8 = process.env.TEST_FIRST_OPEN_SECTION8 === '1'
+  const nativeControlEnabled = process.env.TEST_FIRST_OPEN_NATIVE_CONTROL === '1'
+  const nativeBaseline = process.env.TEST_FIRST_OPEN_NATIVE_BASELINE === '1' ? {
+    archivePath: process.env.TEST_SECTION8_BASELINE_ARCHIVE, manifestPath: process.env.TEST_SECTION8_BASELINE_MANIFEST,
+    pgRestorePath: process.env.TEST_SECTION8_PG_RESTORE, catalogPath: process.env.TEST_SECTION8_BASELINE_CATALOG,
+  } : null
+  if (nativeControlEnabled) assert.ok(section8)
+  if (nativeBaseline) assert.ok(nativeControlEnabled && Object.values(nativeBaseline).every(Boolean))
+  const verifyTenantIsolation = section8 || process.env.TEST_FIRST_OPEN_TENANT_ISOLATION === '1'
   if (verifyTenantIsolation) assert.ok(process.env.TEST_TENANT_BACKEND_ROOT, 'isolation acceptance requires the actual tenant backend')
   const targetDigest = async file => createHash('sha256').update(await readFile(file)).digest('hex')
   const results = await Promise.all(keys.map(async key => {
     const io = await scene(t)
-    io.names[key] = openingTarget(io.names[key], true)
-    io.names[key].firstOpen.installation.tenantPayment = { mode: 'tenant-authorized' }
+    io.names[key] = await withPortableTenantRelease(openingTarget(io.names[key], true))
+    const sandboxTestPayments = section8 && key === 'sandbox'
+    if (sandboxTestPayments) {
+      io.names[key].environment = 'aws-sandbox-ca-central-1'
+      io.names[key].edge.tenantDomain = io.names[key].edge.zoneName
+    } else {
+      io.names[key].firstOpen.installation.tenantPayment = { mode: 'tenant-authorized' }
+    }
+    const keys = nativeControlEnabled && generateKeyPairSync('rsa', { modulusLength: 3072 })
+    const nativeControl = keys ? {
+      signingPublicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      signingPrivateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    } : undefined
+    if (nativeControl) io.names[key].firstOpen.installation.control.credentials.signingPublicKeySha256 = await sha256Hex(nativeControl.signingPublicKeyPem)
+    io.names[key].firstOpen.installation.control.configurationSchemaSha256 = await sha256Hex(validateConfigurationSchema(
+      nativeControl ? nativeControlTemplate.configurationSchema : { fields: [] }).data)
     const state = await io.read()
     const empty = state.environments[io.byName(key)]
     empty.datasets = []
     empty.databases = []
     await io.save(state)
-    const { normal } = await installFoundation(io, key)
+    const { normal, foundationConfig } = await installFoundation(io, key, true)
     const control = 'prepare-platform-control.mjs'
-    const controlConfig = await io.materials(normal)
+    const controlConfig = await io.continueMaterials(foundationConfig, normal)
     const initialized = await io.apply(control, controlConfig, await io.plan(control, controlConfig))
     const receipt = initialized.controlReceipt
     assert.match(receipt.evidence.firstOpenLifecycleSha256, /^[a-f0-9]{64}$/)
-    assert.equal(receipt.deploymentEnvironment.kind, 'aws_production')
+    assert.equal(receipt.deploymentEnvironment.kind, sandboxTestPayments ? 'aws_sandbox' : 'aws_production')
     const bound = receipt.deploymentEnvironment.firstOpenEnvironment
     await installSimulatedOpeningIam(io, key, normal, bound)
-    const config = await io.materials(normal, receipt)
+    const config = await io.continueMaterials(controlConfig, normal, receipt)
     const web = await io.plan(deploy, config)
     assert.equal(web.manifest.details.foundation.action, 'noop')
     assert.equal(web.manifest.details.web.openingIam.webTask.arn, bound.webRoleArn)
     const published = await io.apply(deploy, config, web)
     assert.equal(published.outcome, 'DEPLOYED')
+    let nativeFoundation
+    if (nativeBaseline) {
+      const configDoc = JSON.parse(await readFile(config, 'utf8'))
+      const { scope } = readPermanentTarget(configDoc.target)
+      const { request } = await createOfflineTransport({ config: configDoc, scope, operation: 'deploy', stateFile: io.statePath })
+      const platform = await request('cloudformation', 'describe-stacks', { StackName: bound.platformStackId })
+      const cell = await request('cloudformation', 'describe-stacks', { StackName: bound.cellStackId })
+      const cellOriginal = await request('cloudformation', 'get-template', { StackName: bound.cellStackId, TemplateStage: 'Original' })
+      nativeFoundation = { platform, cell, cellOriginal }
+    }
     const before = await io.read()
     assert.equal(before.calls.filter(row => row.operation === 'cloudformation:execute-change-set').length, 3,
       'one platform/Cell infrastructure installation and one Web publication')
@@ -1010,11 +1417,21 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
     assert.deepEqual(readFirstOpenEnvironment(variables), bound)
     assert.equal(variables.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED, 'true')
     assert.equal(before.environments[io.byName(key)].datasets.length, 0)
+    const controlSim = before.environments[io.byName(key)].controlSim
+    const tenantRelease = controlSim.releases?.find(record => record.id === receipt.tenantRelease?.id)
+    if (section8) {
+      assert.equal(controlSim.releases?.length, 1)
+      assert.equal(await sha256Hex(tenantRelease), receipt.tenantRelease.sha256)
+      assert.ok(controlSim.cellBinding?.parameters)
+    }
     const targetFile = join(dirname(config), 'target.json')
     return { io, key, config, before, bound, targetFile, targetSha256: await targetDigest(targetFile),
       hosting: { variables, environmentKind: receipt.deploymentEnvironment.kind, secretNames: task.ContainerDefinitions[0].Secrets.map(row => row.Name),
         taskArn: published.runtime.taskArn, taskDefinitionArn: published.runtime.taskDefinitionArn,
-        imageDigest: published.runtime.imageDigest, ...(verifyTenantIsolation && { isolation: { config } }) } }
+        imageDigest: published.runtime.imageDigest, tenantRelease, section8, tenantStackParameters: controlSim.cellBinding.parameters,
+        secretBindings: task.ContainerDefinitions[0].Secrets, ...(nativeControl && { nativeControl }),
+        ...(nativeBaseline && { nativeBaseline, nativeFoundation }),
+        ...(verifyTenantIsolation && { isolation: { config } }) } }
   }))
   assert.equal(results[0].hosting.imageDigest, results[1].hosting.imageDigest)
   assert.equal(results[0].bound.tenantImage.split('@')[1], results[1].bound.tenantImage.split('@')[1])
@@ -1022,17 +1439,34 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
   const webProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(SystemRoot|WINDIR|PATH|TEMP|TMP|TEST_OPENSSL_EXECUTABLE|TEST_TENANT_BACKEND_ROOT)$/i.test(key)))
   const { stdout } = await exec(process.execPath, ['--experimental-strip-types', '--test', 'tests/first-open-web-child-process.test.mjs'],
-    { cwd: root, windowsHide: true, env: { ...webProcessEnv, FIRST_OPEN_TEST_DEPLOYMENTS: JSON.stringify(deployments),
+    { cwd: root, windowsHide: true, env: { ...webProcessEnv,
+      ...(nativeControlEnabled && { FIRST_OPEN_TEST_CLOCK_MS: String(Date.now()) }), FIRST_OPEN_TEST_DEPLOYMENTS: JSON.stringify(deployments),
       FIRST_OPEN_TEST_DEFAULT_START: join(root, 'ops/platform-hosting-v1/start.mjs') } }).catch(error => {
     throw Error(`Web subprocess exited ${error.code}\n${error.stdout ?? ''}\n${error.stderr ?? ''}`, { cause: error });
   })
   assert.match(stdout, /# fail 0/)
-  assert.ok(stdout.includes('eu-west-1 tenant-payment-denied=6 runtime-secret-write=0 workload-stack-write=0 activation=0'))
+  if (!section8) assert.ok(stdout.includes('eu-west-1 tenant-payment-denied=6 runtime-secret-write=0 workload-stack-write=0 activation=0'))
   for (const { io, key, config, before, bound, targetFile, targetSha256, hosting } of results) {
     assert.ok(stdout.includes(`${bound.region} reused formal deployment ${hosting.taskDefinitionArn}`))
     const formalTenantHandlers = webProcessEnv.TEST_TENANT_BACKEND_ROOT ? 3 : 0
     assert.ok(stdout.includes(`${bound.region} purchase-http=3 approval-snapshot=3 cross-environment-write=0 formal-tenant-handler=${formalTenantHandlers}`))
-    assert.ok(stdout.includes(`${bound.region} authorized-tenant-payment=3 exact-version-read=3 runtime-secret-write=3`))
+    const testPayments = section8 && key === 'sandbox'
+    assert.ok(stdout.includes(testPayments ? `${bound.region} sandbox-test-payment=3 exact-version-read=3 runtime-secret-write=3`
+      : `${bound.region} authorized-tenant-payment=3 exact-version-read=3 runtime-secret-write=3`))
+    const regressions = testPayments ? ['R09', 'R11', 'R12', 'R13'] : ['R06', 'R07', 'R08', 'R09', 'R11', 'R12', 'R13']
+    if (section8) for (const regression of regressions) {
+      assert.ok(stdout.includes(`${bound.region} ${regression} `), `missing ${bound.region} ${regression} evidence`)
+    }
+    if (nativeBaseline) {
+      assert.ok(stdout.includes(`${bound.region} native-baseline restores=3 profile-verifications=3 commits=3 independent-readbacks=3`))
+      assert.ok(stdout.includes(`${bound.region} expired-tenant-tls tenant=B expired-ms=1000 source-unhealthy=1 source-zero-running=1 candidate-unknown=pending management-http=503,200,200 generated=1 staged=1 published=1 scoped-role-updates=2 stale-pin-rejected=1 C-probed-during-outage=1 B/C-probed=2`))
+      const [stopped, pages] = bound.region === 'ca-central-1' ? [101, 2] : [301, 4]
+      assert.ok(stdout.includes(`${bound.region} expired-tenant-tls stopped=${stopped} pages-per-scan=${pages} batches-per-scan=${pages} scans=`))
+    }
+    if (section8) {
+      assert.ok(stdout.includes(`${bound.region} ninth distinct paid order activated after 60 minutes`))
+      assert.ok(stdout.includes(`${bound.region} lifecycle-wait 54:59 approved and activated once`))
+    }
     if (verifyTenantIsolation) {
       assert.ok(stdout.includes(`${bound.region} tenant-isolation A-open-failed=1 A-retired=1 B/C-probed-after-failure=2 B/C-probed-after-retirement=2 swaps=6 unauthorized-writes=0`))
     }
@@ -1049,5 +1483,7 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
   for (const row of stdout.split(/\r?\n/).filter(row => row.startsWith('# ca-central-1:') || row.startsWith('# eu-west-1:') ||
     row.includes('dynamically paid orders') || row.includes('reused formal deployment') || row.includes('ninth distinct paid order') ||
     row.includes('formal-tenant-handler=') || row.includes('authorized-tenant-payment=') ||
-    row.includes('tenant-payment-denied=') || row.includes('tenant-isolation'))) t.diagnostic(row.slice(2))
+    row.includes('tenant-payment-denied=') || row.includes('sandbox-test-payment=') || row.includes('tenant-isolation') || row.includes('lifecycle-orders') ||
+    row.includes('lifecycle-isolation') || row.includes('lifecycle-wait') || row.includes('native-baseline') || row.includes('expired-tenant-tls') ||
+    /# [a-z]+-[a-z]+-\d R\d\d\b/.test(row))) t.diagnostic(row.slice(2))
 })

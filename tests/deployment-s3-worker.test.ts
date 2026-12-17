@@ -3,6 +3,9 @@ import { firstOpenIngressFixture } from "./first-open-ingress-fixture.ts";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { zipSync } from "fflate";
 import { firstOpenBuyerSignerSecretName } from "../lib/buyer-forward/signer-binding.ts";
 import { createFirstOpenAdminHandlers } from "../lib/deployments/first-open-admin-http.ts";
@@ -87,19 +90,36 @@ import { firstOpenLoopbackControl, type FirstOpenSurvivingTenantFork } from "./f
 import { firstOpenCleanupPermissionsFixture } from "./fixtures/first-open-cleanup-permissions.mjs";
 import { permanentFirstOpenTenantParameters } from "../ops/platform-hosting-deploy-v1/permanent-first-open-environment.mjs";
 import { sharedTenantObjectPrefix } from "../lib/deployments/execution/first-open-shared-media.mjs";
-import { sharedTenantMediaTaskPolicy, sharedTenantMediaTaskRoleArn } from "../lib/deployments/execution/first-open-shared-media-access.ts";
+import { bindSharedTenantMediaAccess, sharedTenantMediaTaskPolicy, sharedTenantMediaTaskRoleArn } from "../lib/deployments/execution/first-open-shared-media-access.ts";
 import { sharedRdsTenantNames } from "../lib/deployments/execution/first-open-shared-rds.mjs";
 import { createFirstOpenClaimedResourceAdmission } from "../ops/platform-hosting-v1/first-open-claimed-resources.ts";
 import { createFirstOpenTenantMaterializer, firstOpenPaymentAuthorizationGuard } from "../ops/platform-hosting-v1/first-open-tenant-materializer.ts";
+import { readFirstOpenWebChildBinding } from "../ops/platform-hosting-v1/first-open-task-identity.ts";
+import { createFirstOpenRdsBootstrap } from "../ops/platform-hosting-v1/first-open-rds-bootstrap.ts";
+import { createFirstOpenTaskRds } from "../ops/platform-hosting-v1/first-open-task-rds.mjs";
+import { createFirstOpenRdsControl, verifyFirstOpenDirectApplicationSecret } from "../ops/platform-hosting-v1/first-open-rds-control.ts";
+import { createTenantPostgresAdapter, tenantRdsApplicationConfiguration } from "../ops/platform-hosting-v1/first-open-tenant-postgres.mjs";
+import { firstOpenBootstrapSqlDouble } from "./fixtures/first-open-rds-bootstrap-db.mjs";
+import { portableTenantDigest, portableTenantManifest } from "./fixtures/platform-portable-tenant-release.mjs";
+import { nativeControlTemplate } from "./fixtures/separated-first-open-http.mjs";
+import type { runFirstOpenWebChildCommand } from "../ops/platform-hosting-v1/first-open-child.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { AssumeRoleCommand } from "@aws-sdk/client-sts";
 import { createFirstOpenReviewedCredentialSources } from "../ops/platform-hosting-v1/first-open-reviewed-credentials.ts";
 import { createFirstOpenInitialCredentials } from "../ops/platform-hosting-v1/first-open-initial-credentials.ts";
-import { firstOpenPaymentCredentialsFixture, type PaymentPin, type PaymentValue } from "./fixtures/first-open-payment-credentials.ts";
+import { firstOpenPaymentCredentialsFixture, type PaymentMetadata, type PaymentPin, type PaymentValue } from "./fixtures/first-open-payment-credentials.ts";
 import { assertInstalledFirstOpenApproval, createInstalledFirstOpenProvisioning, firstOpenInstallationVariables,
   readFirstOpenInstallation } from "../ops/platform-hosting-v1/first-open-installation.ts";
 import { validateConfigurationSchema } from "../lib/templates/validation.ts";
-import type { FirstOpenRdsResourceBinding } from "../ops/platform-hosting-v1/first-open-resources-binding.ts";
-import { prepareFirstOpenTenantExecutionRole, verifyFirstOpenTenantExecutionRole } from "../ops/platform-hosting-v1/first-open-tenant-media.ts";
-import { readBoundFirstOpenTenantExecutionRole } from "../ops/platform-hosting-v1/first-open-rds-resources.ts";
+import { readFirstOpenRdsResourceBinding, type FirstOpenRdsResourceBinding } from "../ops/platform-hosting-v1/first-open-resources-binding.ts";
+import { prepareFirstOpenTenantExecutionRole, prepareFirstOpenTenantMedia, verifyFirstOpenTenantExecutionRole } from "../ops/platform-hosting-v1/first-open-tenant-media.ts";
+import { createFirstOpenRdsResourceFactory, readBoundFirstOpenTenantExecutionRole } from "../ops/platform-hosting-v1/first-open-rds-resources.ts";
+import { createFirstOpenRdsManagement } from "../ops/platform-hosting-v1/first-open-rds-management.ts";
+import { createFirstOpenRdsInspector } from "../ops/platform-hosting-v1/first-open-rds-inspector.ts";
+import { createSection8BaselineSql, prepareSection8NativeBaseline } from "./fixtures/section8-native-baseline.mjs";
+import { createSection8NativeCloud, createSection8NativeDynamo, createSection8NativeRepositorySql,
+  type Section8NativeFoundation } from "./fixtures/section8-native-resources.ts";
+import type { CreateStackCommandInput } from "@aws-sdk/client-cloudformation";
 import { firstOpenRolePorts } from "./fixtures/first-open-role-ports.mjs";
 import { PORTABLE_FIXTURE_NOW } from "./fixtures/first-open-approval-db.mjs";
 import { firstOpenSwapNetwork, runFirstOpenTenantSwapChecks, type FirstOpenSwapSibling } from "./fixtures/first-open-tenant-swaps.ts";
@@ -222,7 +242,7 @@ test("the exact first-open renderer and cleanup proof share the new expiry witho
     runtimeSecretRef: tenantRuntimeSecretRef, runtimeSecretName: tenantRuntimeSecretName, plan: context.deployment.desiredPlan,
     environment: context.environment, imageUri: scope.artifactRef, tenantHostname: "tenant-one.sandbox.techlong.cloud", listenerPriority: 100,
     activeCellCount: 1, activeTenantCount: 0, requestedAt: originalCreatedAt };
-  assert.equal(await strategy.ensureCleanup({ context, now, signal: signal() }), `supervised-review:${readiness.reviewSha256}`);
+  assert.equal(await strategy.ensureCleanup({ context, now: () => now, signal: signal() }), `supervised-review:${readiness.reviewSha256}`);
   const result = await strategy.render({ context, stackInput: input });
   const legacy = renderAwsSandboxTenantStack(input);
   assert.equal(result.tags.ExpiresAt, new Date(window.workloadExpiresAt).toISOString());
@@ -234,7 +254,7 @@ test("the exact first-open renderer and cleanup proof share the new expiry witho
   assert.doesNotMatch(result.templateBody, new RegExp(legacy.tags.ExpiresAt.replaceAll(".", "\\.")));
   assert.match(result.templateBody, /ExpiresAt/);
   readiness.expiresAt = originalCreatedAt + 7200_000;
-  await assert.rejects(strategy.ensureCleanup({ context, now, signal: signal() }), /CLEANUP_READINESS_UNPROVED/);
+  await assert.rejects(strategy.ensureCleanup({ context, now: () => now, signal: signal() }), /CLEANUP_READINESS_UNPROVED/);
   context.job.id = "job_other";
   await assert.rejects(strategy.render({ context, stackInput: input }), /WINDOW_SCOPE_CHANGED/);
 });
@@ -291,10 +311,22 @@ type PortableApprovalSnapshot = Pick<EcsFirstOpenApproval,
   environmentBindingSha256: string;
 };
 
+type FixtureDispatchAck = { approvedBy: string; startedAt: number; ackAt: number | null; outcome: string | null;
+  pid: number | null; tokenSha256: string | null; taskArn: string; taskDefinitionArn: string };
+
+type DeployedFirstOpenFixture = {
+  env: Readonly<Record<string, string>>;
+  tenantStackParameters: NonNullable<DeploymentExecutionContext["binding"]>["tenantStackParameters"];
+  release: Awaited<ReturnType<typeof cycleFixture>>["planningInput"]["release"];
+  nativeControl?: { signingPublicKeyPem: string; signingPrivateKeyPem: string };
+  nativeBaseline?: { archivePath: string; manifestPath: string; pgRestorePath: string; catalogPath: string };
+  nativeFoundation?: Section8NativeFoundation;
+};
+
 async function firstOpenFixture(expressPlan = false, fixedTask = false, postgresClock?: () => number,
   environmentScope?: FirstOpenEnvironmentScope,
   paidOrder?: PaidFixtureOrder,
-  publicSubnets = ["subnet-12345678", "subnet-87654321"]) {
+  publicSubnets = ["subnet-12345678", "subnet-87654321"], deployed?: DeployedFirstOpenFixture) {
   const { context, readiness } = await supervisedFixture(), cycle = await cycleFixture();
   const clock = postgresClock ?? (() => now);
   if (postgresClock) {
@@ -303,10 +335,12 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
     Object.assign(readiness, { verifiedAt: startedAt, expiresAt: startedAt + 7200_000 });
   }
   const calls: string[] = [], transitions: string[] = [];
-  const release = structuredClone(cycle.planningInput.release);
-  release.id = "release_" + "a".repeat(32);
-  release.productId = context.appInstance.productId;
-  release.image.repository = "402010193138.dkr.ecr.ca-central-1.amazonaws.com/techlong-sandbox-speedfeast";
+  const release = structuredClone(deployed?.release ?? cycle.planningInput.release);
+  if (!deployed) {
+    release.id = "release_" + "a".repeat(32);
+    release.productId = context.appInstance.productId;
+    release.image.repository = "402010193138.dkr.ecr.ca-central-1.amazonaws.com/techlong-sandbox-speedfeast";
+  }
   context.environment.applyEnabled = false;
   const portable = environmentScope;
   if (portable) {
@@ -331,7 +365,8 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
         context.appInstance.templateVersionId = paidOrder.templateVersionId;
         context.appInstance.configurationSnapshot = paidOrder.configuration;
         context.deployment.configurationHash = await sha256Hex(paidOrder.configuration);
-        release.id = paidOrder.releaseId;
+        if (deployed) assert.equal(release.id, paidOrder.releaseId);
+        else release.id = paidOrder.releaseId;
       }
     }
     context.deployment.appInstanceId = context.appInstance.id;
@@ -346,11 +381,17 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
     }
     context.binding = { environmentId: portable.environmentId, status: "active", workerRoleArn: portable.provisionerRoleArn,
       cloudFormationRoleArn: portable.cloudFormationRoleArn,
-      tenantStackParameters: permanentFirstOpenTenantParameters({ firstOpen: { stripePublishableKey: "pk_test_" + "a".repeat(24) } },
+      tenantStackParameters: deployed?.tenantStackParameters ?? permanentFirstOpenTenantParameters({ firstOpen: { stripePublishableKey: "pk_test_" + "a".repeat(24) } },
         { publicSubnets: publicSubnets.map(id => ({ id })) }, portable) };
-    release.image.repository = portable.tenantRepository;
-    release.image.manifestDigest = portable.tenantImage.split("@")[1];
-    release.compatibility.databaseProfiles = ["full_password"];
+    if (deployed) {
+      assert.equal(release.productId, context.appInstance.productId);
+      assert.equal(`${release.image.repository}@${release.image.manifestDigest}`, portable.tenantImage);
+    } else {
+      release.image.repository = portable.tenantRepository;
+      release.image.manifestDigest = portable.tenantImage.split("@")[1];
+      if (release.image.manifestDigest === portableTenantDigest) release.image.platformDigest = portableTenantDigest;
+      release.compatibility.databaseProfiles = ["full_password"];
+    }
   }
   if (fixedTask) {
     const workspaceId = "wsp_beb2aa5868a9d1c10c257348";
@@ -398,7 +439,8 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
     dnsTarget: "shared.elb.amazonaws.com", writeBefore: now + 120000 };
   if (portable) Object.assign(approval, { hostname: `${context.appInstance.slug}.${portable.tenantDomain}`,
     dnsTarget: "dualstack." + portable.ingress.dnsName, baselineDigest: FIRST_OPEN_BASELINE_OBJECTS.archive.sha256,
-    writeBefore: clock() - 1 + 3_600_000 });
+    writeBefore: clock() - 1 + 3_600_000,
+    ...(deployed && { databaseSchemaVersion: release.compatibility.schemaVersions[0] }) });
   if (fixedTask) Object.assign(approval, { hostname: fixedJob.hostname, databaseSchemaVersion: fixedJob.schemaVersion,
     dnsTarget: "synthetic-elb.ca-central-1.elb.amazonaws.com", writeBefore: now + 900_000,
     controlledWindow: { startAt: now, claimBefore: now + 300_000, workloadExpiresAt: readiness.expiresAt, factsExpireAt: now + 900_000,
@@ -428,7 +470,12 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
       const observedAt = clock();
       Object.assign(facts, { observedAt, checks: facts.checks.map(c => ({ ...c, checkedAt: observedAt })), stackId, stackStatus: "CREATE_COMPLETE",
         template: stack.template, tags: stack.tags, parameters: stack.parameters, roleArn: stack.cloudFormationRoleArn,
-        persistentUploadsReady: false, artifact: { ...facts.artifact, repository: release.image.repository } });
+        persistentUploadsReady: false, artifact: { ...facts.artifact, repository: release.image.repository,
+          ...(release.image.manifestDigest === portableTenantDigest && { manifest: portableTenantManifest }) } });
+      if (deployed) {
+        assert.ok(calls.includes("migrate"));
+        facts.databaseSchemaVersion = release.compatibility.schemaVersions[0];
+      }
       facts.resources = Object.fromEntries(stack.resourceInventory.map(({ logicalId, type }) => [logicalId,
         facts.resources[logicalId] ?? { type, physicalId: `synthetic-${logicalId}` }])) as typeof facts.resources;
       if (facts.resources.TenantPrivateTargetGroup) {
@@ -479,7 +526,22 @@ async function firstOpenFixture(expressPlan = false, fixedTask = false, postgres
       now: clock,
     },
   };
-  return { options, context, calls, transitions, row, release, readiness, portable, publicSubnets, stack: () => ({ applied: applied!, stackId }) };
+  function recordProviderCreate(request: CreateStackCommandInput, physicalId: string) {
+    assert.ok(!applied && request.TemplateBody && request.RoleARN && request.StackName);
+    const template = JSON.parse(request.TemplateBody);
+    const parameters = Object.fromEntries((request.Parameters ?? []).map(x => [x.ParameterKey!, x.ParameterValue!]));
+    const tags = Object.fromEntries((request.Tags ?? []).map(x => [x.Key!, x.Value!]));
+    applied = {
+      template, parameters, tags, stackName: request.StackName, templateBody: request.TemplateBody,
+      templateSha256: createHash("sha256").update(request.TemplateBody).digest("hex"),
+      cloudFormationRoleArn: request.RoleARN,
+      resourceInventory: Object.entries(template.Resources as Record<string, { Type: string }>).map(([logicalId, item]) => ({ logicalId, type: item.Type })),
+    } as SupervisedTenantStack;
+    calls.push("create");
+    stackId = physicalId;
+  }
+  return { options, context, calls, transitions, row, release, readiness, portable, publicSubnets,
+    stack: () => ({ applied: applied!, stackId }), recordProviderCreate };
 }
 
 test("reviewed first-open runs one held job to independent technical proof, not active/ready", async () => {
@@ -496,8 +558,8 @@ test("reviewed first-open runs one held job to independent technical proof, not 
 });
 
 export async function ecsFirstOpenFixture(executionId = `exec_${"9".repeat(32)}`, environmentScope?: FirstOpenEnvironmentScope,
-  paidOrder?: PaidFixtureOrder, publicSubnets?: string[]) {
-  const fixture = await firstOpenFixture(false, false, undefined, environmentScope, paidOrder, publicSubnets);
+  paidOrder?: PaidFixtureOrder, publicSubnets?: string[], deployed?: DeployedFirstOpenFixture) {
+  const fixture = await firstOpenFixture(false, false, undefined, environmentScope, paidOrder, publicSubnets, deployed);
   const { options, context, row, release, calls } = fixture;
   const { jobId, reviewSha256, baselineDigest, databaseSchemaVersion, dnsTarget, hostname, writeBefore } = options.approval;
   const approval: EcsFirstOpenApproval = { executionId, approvedBy: "admin_fixture", approvedAt: options.dependencies.now!() - 1,
@@ -835,11 +897,13 @@ export async function portableFixtureEnvironment(region: "ca-central-1" | "eu-we
 type PortableRetirementEvidence = {
   binding: FirstOpenRdsResourceBinding; bindingSha256: string; workloadTemplate: unknown; workloadTags: Record<string, string>;
   approval: EcsFirstOpenApproval; approvedScope: PortableApprovalSnapshot["approvedScope"];
+  workloadRotation?: Pick<ReleaseRuntimeFacts, "parameters" | "service" | "taskDefinition" | "tasks">;
 };
 
 export async function runPortableFirstOpenFixture(input: {
   region: "ca-central-1" | "eu-west-1";
   environment?: FirstOpenEnvironmentScope;
+  deployment?: DeployedFirstOpenFixture;
   platformDigest?: string;
   publicSubnets?: string[];
   taskArn?: string;
@@ -848,15 +912,22 @@ export async function runPortableFirstOpenFixture(input: {
   mediaRoleBoundaryArn?: string;
   executionId?: string;
   child?: { pid: number; tokenSha256: string; announceReady(): Promise<void> };
+  invokeChild?: (options: Parameters<typeof runFirstOpenWebChildCommand>[1]) => ReturnType<typeof runFirstOpenWebChildCommand>;
+  readDispatchAck?: () => Promise<FixtureDispatchAck>;
   signal?: AbortSignal;
   paidOrder?: PaidFixtureOrder;
   approvalSnapshot?: PortableApprovalSnapshot;
   dispatchAck?: { approvedBy: string; startedAt: number; ackAt: number; outcome: string; pid: number;
     tokenSha256: string; taskArn: string; taskDefinitionArn: string };
   onExecutionEvent?(event: Omit<FirstOpenLogEvent, "reason">): Promise<void>;
+  onInterruptible?(signal: AbortSignal): Promise<never>;
+  claimLease?(scope: { jobId: string; environmentId: string; reviewSha256: string;
+    environmentBindingSha256: string }): Promise<boolean>;
   payment?: {
+    mode?: "test" | "live";
     readAuthorization(scope: { environmentId: string; workspaceId: string; approvedAt: number }): Promise<PaymentPin | null>;
     readSecret(pin: PaymentPin): Promise<PaymentValue>;
+    readMetadata(pin: PaymentPin): Promise<PaymentMetadata>;
     onDenied(proof: { reason: string; authorizationReads: number; secretReads: number; runtimeSecretWrites: number; stackWrites: number }): Promise<void>;
   };
   surviving?: FirstOpenSurvivingTenantFork;
@@ -876,20 +947,22 @@ export async function runPortableFirstOpenFixture(input: {
     reviewSha256?: string;
     paymentProof?: PaymentPin & { authorizationReads: number; secretReads: number; runtimeSecretWrites: number };
     loopbackTlsRequests?: string[];
-    formalTenantDatabaseProof?: Awaited<ReturnType<typeof firstOpenLoopbackControl>>["formalTenantDatabaseProof"] }): void | Promise<void>;
+    formalTenantDatabaseProof?: Awaited<ReturnType<typeof firstOpenLoopbackControl>>["formalTenantDatabaseProof"];
+    nativeBaselineProof?: ReturnType<ReturnType<typeof createSection8BaselineSql>["receipt"]> }): void | Promise<void>;
 }) {
   const target = input.environment ?? await portableFixtureEnvironment(input.region);
   assert.equal(target.region, input.region);
-  const fixture = await ecsFirstOpenFixture(input.executionId ?? `exec_${"9".repeat(32)}`, target, input.paidOrder, input.publicSubnets);
-  const { portable: scope, ports, context, approval, stack, calls, publicSubnets, release, row } = fixture;
-  assert.ok(scope);
+  const fixture = await ecsFirstOpenFixture(input.executionId ?? `exec_${"9".repeat(32)}`, target, input.paidOrder, input.publicSubnets, input.deployment);
+  const { portable, ports, context, approval, stack, calls, publicSubnets, release, row, recordProviderCreate } = fixture;
+  assert.ok(portable);
+  const scope = portable;
   const approved = input.approvalSnapshot;
   if (approved) {
     for (const field of ["executionId", "jobId", "workspaceId", "instanceId", "releaseId", "reviewSha256", "hostname", "approvedAt"] as const) {
       assert.equal(approved[field], approval[field], `child ${field} matches the committed Web approval`);
     }
   }
-  const child = { pid: input.child?.pid ?? 12, tokenSha256: input.child?.tokenSha256 ?? "b".repeat(64),
+  const child = { pid: input.child?.pid ?? 12, get tokenSha256() { return input.child?.tokenSha256 ?? "b".repeat(64); },
     taskArn: input.taskArn ?? (scope.webClusterArn.replace(":cluster/", ":task/") + "/" + "a".repeat(32)),
     taskDefinitionArn: input.taskDefinitionArn ?? `arn:aws:ecs:${scope.region}:${scope.account}:task-definition/${scope.webTaskFamily}:1` };
   const revision = child.taskDefinitionArn.split(":").at(-1)!;
@@ -942,6 +1015,7 @@ export async function runPortableFirstOpenFixture(input: {
   };
   let tenantServiceArn: string | undefined;
   let executionRolePorts: ReturnType<typeof firstOpenRolePorts> | undefined;
+  let mediaRolePorts: ReturnType<typeof firstOpenRolePorts> | undefined;
   let executionRoleInput: Parameters<typeof prepareFirstOpenTenantExecutionRole>[0] | undefined;
   let executionRoleReads = 0;
   let observedFacts: ReleaseRuntimeFacts | undefined;
@@ -1019,6 +1093,8 @@ export async function runPortableFirstOpenFixture(input: {
   let claimed = false;
   let stored: { resourceBinding: FirstOpenRdsResourceBinding; resourceBindingSha256: string } | null = null;
   let committed: string | null = null, independentlyRead = false;
+  let activationWrites = 0, activationReads = 0;
+  let materialReadbacks = 0;
   const gateEvents: string[] = [];
   const repository = management.dependencies.repository;
   if (input.failedAfterAdmission === "provision") management.dependencies.controlClient = {
@@ -1073,7 +1149,11 @@ export async function runPortableFirstOpenFixture(input: {
       calls.push("approval");
       if (!approved) return approval;
       const { executionId, jobId, instanceId, workspaceId, releaseId, reviewSha256, hostname, approvedAt } = approved;
-      return { executionId, approvedBy: input.dispatchAck?.approvedBy, jobId, instanceId, workspaceId, releaseId,
+      if (input.invokeChild) assert.deepEqual(args, [executionId, child.taskArn, child.taskDefinitionArn,
+        child.pid, child.tokenSha256, canonicalJson(scope)]);
+      const ack = await (input.readDispatchAck?.() ?? input.dispatchAck);
+      assert.ok(ack && ack.outcome === "acknowledged");
+      return { executionId, approvedBy: ack.approvedBy, jobId, instanceId, workspaceId, releaseId,
         reviewSha256, hostname, approvedAt };
     }
     if (sql === SELECT_FIRST_ONBOARDING) return row;
@@ -1082,6 +1162,18 @@ export async function runPortableFirstOpenFixture(input: {
       assert.match(sql, /opened\.binding_version = 'lifecycle\/v1'/);
       assert.match(sql, /FOR SHARE OF opened, actor, ordered, purchase, payment/);
       assert.equal(args.at(-1), snapshot.environmentBindingSha256);
+      if (input.claimLease) {
+        assert.deepEqual(args.slice(0, 2), [approval.jobId, approval.executionId]);
+        assert.match(String(args[2]), /^lease_[a-f0-9]{32}$/);
+        assert.deepEqual(args.slice(3, 9), [approval.writeBefore, row.deployment.id, canonicalJson(row.configuration),
+          canonicalJson(row.desiredPlan), canonicalJson(row.deployment), canonicalJson(row.job)]);
+        assert.deepEqual(args.slice(9, 18), [row.appInstanceId, row.workspaceId, row.subscriptionId, row.tenantKey,
+          row.environmentId, row.accountId, row.planId, row.templateVersionId, row.slug]);
+        assert.deepEqual(args.slice(18, 26), [child.taskArn, approval.approvedBy, approval.approvedAt,
+          approval.reviewSha256, release.id, child.taskDefinitionArn, child.pid, child.tokenSha256]);
+        if (!await input.claimLease({ jobId: approval.jobId, environmentId: scope!.environmentId,
+          reviewSha256: approval.reviewSha256, environmentBindingSha256: snapshot.environmentBindingSha256 })) return null;
+      }
       return ports.claimApproved(approval, CLAIM_FIRST_ONBOARDING,
         args.slice(0, 18) as Parameters<EcsFirstOpenPorts["claimApproved"]>[2]).then(result => {
         if (result) claimed = true;
@@ -1109,6 +1201,8 @@ export async function runPortableFirstOpenFixture(input: {
       assert.equal(request.binding.accountId, scope.account);
       assert.equal(request.binding.environmentId, scope.environmentId);
       assert.equal(events.at(-1), "activation:started");
+      activationWrites++;
+      assert.equal(activationWrites, 1);
       committed = String(args[0]);
       events.push("activation:commit");
       if (input.failedAfterAdmission === "commit-response") throw Error("fixture activation commit response missing");
@@ -1121,10 +1215,14 @@ export async function runPortableFirstOpenFixture(input: {
     return { executionId: approval.executionId };
   });
   let authorizationReads = 0;
-  const readDb = simulatedFirstOpenDatabase((sql, args) => {
+  const readDb = simulatedFirstOpenDatabase(async (sql, args) => {
+    if (nativeInputs && sql.includes('SELECT environment_id AS "environmentId"') && sql.includes("FROM deployment_environment_bindings")) {
+      assert.deepEqual(args, [scope.environmentId]);
+      return context.binding;
+    }
     if (sql.includes(" AS outcome")) {
       assert.deepEqual(args, [approval.executionId, canonicalJson(target)]);
-      return approved ? { ...approved, ...input.dispatchAck } : { ...approval, ...child, startedAt: approval.approvedAt,
+      return approved ? { ...approved, ...await (input.readDispatchAck?.() ?? input.dispatchAck) } : { ...approval, ...child, startedAt: approval.approvedAt,
         ackAt: approval.approvedAt, outcome: "acknowledged" };
     }
     if (sql === SELECT_FIRST_ONBOARDING) return row;
@@ -1138,9 +1236,20 @@ export async function runPortableFirstOpenFixture(input: {
     }
     if (sql.startsWith("SELECT id, status, configuration_schema")) {
       assert.deepEqual(args, [context.appInstance.templateVersionId]);
-      return { id: context.appInstance.templateVersionId, status: "published", configuration_schema: templateSchema };
+      if (input.invokeChild && !calls.includes("materialize")) calls.push("materialize");
+      if (input.onInterruptible) return input.onInterruptible(input.signal ?? signal());
+      return { id: context.appInstance.templateVersionId, status: "published",
+        configuration_schema: input.deployment?.nativeControl ? JSON.stringify(templateSchema) : templateSchema };
     }
-    if (sql.includes("FROM deployment_release.releases")) return { document: release };
+    if (input.deployment?.nativeControl && sql.startsWith("SELECT id, template_version_id, configuration_snapshot FROM public.app_instances")) {
+      assert.deepEqual(args, [context.appInstance.id, context.appInstance.workspaceId, context.appInstance.productId, context.appInstance.templateVersionId]);
+      return { id: context.appInstance.id, template_version_id: context.appInstance.templateVersionId,
+        configuration_snapshot: canonicalJson(context.appInstance.configurationSnapshot) };
+    }
+    if (sql.includes("FROM deployment_release.releases")) {
+      assert.deepEqual(args, [release.id]);
+      return release.status === "ecr_verified" ? { document: release } : null;
+    }
     if (sql.includes("AS claimed")) {
       const request = JSON.parse(String(args[0]));
       assert.deepEqual(request.child, child);
@@ -1149,12 +1258,13 @@ export async function runPortableFirstOpenFixture(input: {
     }
     if (sql.includes("deployment_first_open_resource_bindings")) {
       assert.deepEqual(args, [approval.executionId, scope.environmentId]);
-      if (stored) writes.push("material:readback");
+      if (stored && ++materialReadbacks === 1) writes.push("material:readback");
       return stored;
     }
     assert.match(sql, /SELECT a.id AS "instanceId", s.revision/);
     assert.ok(committed);
     assert.equal(args[0], committed);
+    activationReads++;
     if (input.failedAfterAdmission === "readback") throw Error("fixture independent readback unavailable");
     independentlyRead = true;
     events.push("activation:readback");
@@ -1162,7 +1272,8 @@ export async function runPortableFirstOpenFixture(input: {
   });
   const scopeJson = JSON.stringify(scope);
   const platformDigest = input.platformDigest ?? "sha256:" + "f".repeat(64);
-  const host = { version: "techlong/web-child-host/v1", clusterArn: scope.webClusterArn, family: scope.webTaskFamily,
+  const host = input.deployment ? readFirstOpenWebChildBinding(input.deployment.env) : {
+    version: "techlong/web-child-host/v1", clusterArn: scope.webClusterArn, family: scope.webTaskFamily,
     containerName: "web", taskRoleArn: scope.webRoleArn, image: `${scope.platformRepository}@${platformDigest}`,
     controlHost: scope.rds.host, controlDatabase: "techlong_control", writeDbRole: "writer", readDbRole: "reader" };
   const hostJson = JSON.stringify(host);
@@ -1172,7 +1283,7 @@ export async function runPortableFirstOpenFixture(input: {
   const { writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget } = approval;
   const settings = { writeBefore, baselineDigest, databaseSchemaVersion, dnsTarget };
   const digest = "c".repeat(64);
-  const templateSchema = { fields: [] };
+  const templateSchema = input.deployment?.nativeControl ? nativeControlTemplate.configurationSchema : { fields: [] };
   const secretPin = (name: string, digit: string) => ({
     arn: `arn:aws:secretsmanager:${scope.region}:${scope.account}:secret:${name}-ABC123`, versionId: digit.repeat(32),
   });
@@ -1181,17 +1292,20 @@ export async function runPortableFirstOpenFixture(input: {
     configurationHash: row.deployment.configurationHash, artifactRef: scope.tenantImage };
   const snapshot = approved ?? { ...approval, ...heldScope, approvedScope: heldScope, approvedScopeSha256: await sha256Hex(heldScope),
     environmentBindingSha256: await sha256Hex(scope) };
+  const deployedInstallation = input.deployment && readFirstOpenInstallation(input.deployment.env, scope);
   const testPayment = secretPin("fixture-payment", "1");
-  const bootstrap = secretPin("fixture-bootstrap", "3");
+  const bootstrap = deployedInstallation?.bootstrapLogin ?? secretPin("fixture-bootstrap", "3");
+  const paymentMode = input.payment?.mode ?? "live";
   let certificatePem: string | undefined;
   const payment = input.payment && firstOpenPaymentCredentialsFixture({ environment: scope, bootstrap, runtimeArn: app.arn,
-    readPayment: input.payment.readSecret, async onTls(runtimeTls) {
+    bootstrapSeed: deployedInstallation?.bootstrapSeed, bootstrapRole: deployedInstallation?.bootstrapLogin.databaseRole,
+    paymentMode, readPayment: input.payment.readSecret, readPaymentMetadata: input.payment.readMetadata, async onTls(runtimeTls) {
       certificatePem = runtimeTls.management_tls_certificate;
-      if (input.paidOrder) loopback = await firstOpenLoopbackControl({ ...loopbackInput, runtimeTls });
+      if (input.paidOrder) loopback = await firstOpenLoopbackControl({ ...loopbackInput, runtimeTls, signingKeys: input.deployment?.nativeControl });
     } });
   let productionCredentials: ReturnType<typeof createFirstOpenReviewedCredentialSources> | undefined;
   let productionPasswords: Awaited<ReturnType<ReturnType<typeof createFirstOpenInitialCredentials>>>["passwords"] | undefined;
-  const installationVariables = firstOpenInstallationVariables({
+  const installationVariables = input.deployment?.env ?? firstOpenInstallationVariables({
     baselineVersions: { archive: "fixture-archive", manifest: "fixture-manifest" },
     control: { credentials: { ...secretPin("fixture-signing", "2"), signingPublicKeySha256: digest, subject: "fixture" },
       configurationSchemaSha256: await sha256Hex(validateConfigurationSchema(templateSchema).data) },
@@ -1204,8 +1318,42 @@ export async function runPortableFirstOpenFixture(input: {
   }, scope, { publicSubnetIds: publicSubnets, templateSha256: digest,
     parametersSha256: await sha256Hex(context.binding!.tenantStackParameters), mediaPublicBaseUrl: "https://fixture.cloudfront.net",
     cleanupPermissionsEvidenceSha256: digest });
-  const installation = readFirstOpenInstallation(installationVariables, scope);
-  const installed = createInstalledFirstOpenProvisioning(installation, () => now, undefined, {
+  const installation = deployedInstallation ?? readFirstOpenInstallation(installationVariables, scope);
+  const nativeInputs = input.deployment?.nativeBaseline;
+  const nativeTemp = nativeInputs && await realpath(tmpdir());
+  const nativeWorkspace = nativeTemp && await mkdtemp(join(nativeTemp, "section8-native-chain-"));
+  if (nativeWorkspace) assert.equal(dirname(nativeWorkspace), nativeTemp);
+  const nativeBaseline = nativeInputs && await prepareSection8NativeBaseline({ ...nativeInputs, workspace: join(nativeWorkspace!, "compile") })
+    .catch(async error => { await rm(nativeWorkspace!, { recursive: true, force: true }); throw error; });
+  if (nativeBaseline) assert.ok(nativeBaseline.catalogIdentity && input.deployment?.nativeFoundation && input.deployment.nativeControl && payment);
+  const runtimeClock = nativeBaseline ? Date.now : () => now;
+  let baselineSql: ReturnType<typeof createSection8BaselineSql> | undefined;
+  let nativeRepository: ReturnType<typeof createSection8NativeRepositorySql> | undefined;
+  const nativeTechnicalPaths = new Set<string>();
+  const signingKeys = input.deployment?.nativeControl;
+  const readNativeSecret = (arn: string, versionId: string) => {
+    if (arn === installation.control.credentials.arn) {
+      assert.equal(versionId, installation.control.credentials.versionId);
+      return JSON.stringify(signingKeys);
+    }
+    if (arn === scope.controlPublicKey.arn) {
+      assert.equal(versionId, scope.controlPublicKey.versionId);
+      assert.ok(signingKeys);
+      return scope.controlPublicKey.jsonKey ? JSON.stringify({ [scope.controlPublicKey.jsonKey]: signingKeys.signingPublicKeyPem }) : signingKeys.signingPublicKeyPem;
+    }
+    assert.ok(payment);
+    return payment.runtimeValue({ arn, versionId });
+  };
+  const native = nativeBaseline && createSection8NativeCloud({
+    environment: scope, foundation: input.deployment!.nativeFoundation!, publicSubnets, instanceId: approval.instanceId,
+    executionId: approval.executionId, baseline: { ...nativeBaseline, versions: installation.baselineVersions },
+    readSecret: readNativeSecret,
+    readTenantStack: name => [executionRolePorts, mediaRolePorts].find(ports => ports?.plan.stackName === name)?.readStack(),
+    workloadImage: { release, manifest: portableTenantManifest, baselineCommitted: () => baselineSql?.receipt().commits === 1 },
+    onCreate: recordProviderCreate,
+  });
+  const nativeDynamo = native && createSection8NativeDynamo(scope.ownershipTableArn);
+  const execution: NonNullable<Parameters<typeof createInstalledFirstOpenProvisioning>[3]> = {
     async prepare(input) {
       await input.assertClaim(input.signal);
       assert.deepEqual(writes, ["secret:prepare"]);
@@ -1219,7 +1367,9 @@ export async function runPortableFirstOpenFixture(input: {
       return role;
     },
     async verify() { return assert.fail("unexpected prior execution role in fresh test order"); },
-  }, firstOpenCleanupPermissionsFixture());
+  };
+  const permissions = firstOpenCleanupPermissionsFixture();
+  const installed = createInstalledFirstOpenProvisioning(installation, () => now, undefined, execution, permissions);
   const materialize = createFirstOpenTenantMaterializer({
     prepareExecution: installed.prepareExecution,
     async readReviewedInputs(input) {
@@ -1248,7 +1398,7 @@ export async function runPortableFirstOpenFixture(input: {
         const { environment, identity } = input;
         productionCredentials = createFirstOpenReviewedCredentialSources({ environment, identity, fence, pins, assertClaim,
           assertPaymentAuthorization, async readCa() { return ca; } }, payment);
-        assert.equal(productionCredentials.paymentMode, "live");
+        assert.equal(productionCredentials.paymentMode, paymentMode);
         const materialClock = Date.now;
         const prepare = createFirstOpenInitialCredentials({ environment, identity, assertClaim,
           assertPaymentAuthorization: productionCredentials.assertPaymentAuthorization, paymentMode: productionCredentials.paymentMode,
@@ -1272,7 +1422,7 @@ export async function runPortableFirstOpenFixture(input: {
         assert.ok(productionCredentials && passwords.management === productionPasswords?.management);
         const login = await productionCredentials.readBootstrapLogin(databaseSignal);
         assert.equal(login.host, scope.rds.host);
-        assert.equal(login.role, "first_open_bootstrap");
+        assert.equal(login.role, deployedInstallation?.bootstrapLogin.databaseRole ?? "first_open_bootstrap");
       } else assert.equal(passwords.management, "fixture-management");
       writes.push("tenant:bootstrap");
       const { database, managementRole: owner, applicationRole, inspectorRole, ownershipMarker } =
@@ -1281,9 +1431,113 @@ export async function runPortableFirstOpenFixture(input: {
       return { database, databaseOid, owner, applicationRole, inspectorRole, ownershipMarker };
     },
   }, () => now);
+  const bindResources = Object.assign(
+  async (resources: Parameters<NonNullable<FirstOpenPrepareOptions["createResources"]>>[0]) => {
+    assert.deepEqual(resources.claimed?.approval, approval);
+    const inspector = new URL(await resources.databaseCredentials!.readInspector(resources.signal));
+    assert.equal(inspector.hostname, scope.rds.host);
+    if (payment) assert.ok(inspector.password === productionPasswords?.inspector);
+    else assert.equal(inspector.password, "fixture-inspector");
+    assert.deepEqual(writes, ["secret:prepare", "execution:prepare", "tenant:bootstrap", "material:persist", "material:readback"]);
+    assert.ok(stored?.resourceBinding.tenantExecution);
+    if (input.invokeChild) {
+      const observed = await resources.readDb.prepare(`SELECT resource_binding AS "resourceBinding",
+        resource_binding_sha256 AS "resourceBindingSha256" FROM public.deployment_first_open_resource_bindings
+        WHERE execution_id = $1 AND environment_id = $2`).bind(approval.executionId, scope.environmentId)
+        .first<typeof stored>();
+      assert.ok(observed && payment);
+      assert.equal(await sha256Hex(observed.resourceBinding), observed.resourceBindingSha256);
+      const pin = readFirstOpenRdsResourceBinding({ TECHLONG_FIRST_OPEN_RESOURCES_JSON: canonicalJson(observed.resourceBinding),
+        TECHLONG_FIRST_OPEN_RESOURCES_SHA256: observed.resourceBindingSha256 }, scope);
+      assert.ok(pin && pin.tenantExecution);
+      assert.deepEqual(pin, stored.resourceBinding);
+      const { persistence } = pin.inspector.sampling;
+      assert.ok(persistence.mediaAccess);
+      assert.equal((await bindSharedTenantMediaAccess(persistence, approval.instanceId, scope))?.access.roleArn, mediaRole);
+      const { arn, versionId } = pin.applicationSecret;
+      const clock = Date.now();
+      const { databaseUrl } = verifyFirstOpenDirectApplicationSecret(payment.runtimeValue({ arn, versionId }), pin.applicationSecret,
+        approval.hostname, { now: clock, through: clock + (writeBefore - now) });
+      tenantRdsApplicationConfiguration({ target: { ...pin.management.target, username: pin.inspector.tenant.applicationRole },
+        environment: scope, runtimeSecretArn: arn, versionId }).validateDatabaseUrl(databaseUrl);
+      assert.equal(persistence.providerVariable, "IMAGE_STORAGE_PROVIDER");
+      assert.equal(persistence.bucketVariable, "IMAGE_S3_BUCKET");
+      management.rdsPersistence = { ...persistence, providerVariable: "IMAGE_STORAGE_PROVIDER", bucketVariable: "IMAGE_S3_BUCKET",
+        mediaPublicBaseUrl: pin.inspector.mediaPublicBaseUrl,
+        verificationSha256: persistence.mediaAccess.effectiveScopeReadbackSha256 };
+      const signingKeys = input.deployment?.nativeControl;
+      if (signingKeys) {
+        const { fence } = pin.management;
+        const control = createFirstOpenRdsControl({
+          identity: resources.identity, environment: scope, fence, hostname: approval.hostname, albDnsName: scope.ingress.dnsName,
+          sharedAlb: true, firstOpenExecutionId: approval.executionId,
+          privateTarget: async () => assert.fail("loopback transport provides the scoped local peer"),
+          templateVersionId: row.templateVersionId, artifactRef: scope.tenantImage, configurationHash: pin.scope.configurationHash,
+          configurationSchemaSha256: pin.control.configurationSchemaSha256, writeBefore,
+          readDb: resources.readDb, applicationSecret: pin.applicationSecret, credentials: pin.control.credentials, now: Date.now,
+          async assertActive(candidate, audit) { await resources.provisionPorts!.ownership.assertActive(candidate, audit); },
+        }, {
+          async readSecret({ input: { SecretId, VersionId } }, audit) {
+            audit.throwIfAborted();
+            if (SecretId === pin.control.credentials.arn) {
+              assert.equal(VersionId, pin.control.credentials.versionId);
+              return { $metadata: {}, ARN: SecretId, VersionId, SecretString: JSON.stringify(signingKeys) };
+            }
+            assert.deepEqual([SecretId, VersionId], [arn, versionId]);
+            return { $metadata: {}, ARN: arn, VersionId: versionId, SecretString: payment.runtimeValue({ arn, versionId }) };
+          },
+          directTransport(target) {
+            assert.equal(target.hostname, approval.hostname);
+            assert.equal(target.certificateFingerprintSha256, loopback?.certificateFingerprintSha256);
+            assert.ok(loopback);
+            return loopback.transport;
+          },
+        });
+        management.dependencies.controlPayloadCompiler = control.controlPayloadCompiler;
+        management.dependencies.controlClient = {
+          ...control.controlClient,
+          provision(request) {
+            calls.push("configure");
+            return control.controlClient.provision(request);
+          },
+        };
+      }
+      return { settings: pin.settings, management: { ...management, rdsExecutionRoleArn: pin.tenantExecution.roleArn }, reader };
+    }
+    return { settings, management: { ...management, rdsExecutionRoleArn: stored.resourceBinding.tenantExecution.roleArn }, reader };
+  }, {
+    async bindAdmission({ fence }: { fence: TenantExternalOperationFence }) {
+      const coordinator: NonNullable<DeploymentWorkerDependencies["tenantExternalOperationCoordinator"]> = {
+        async prepareAndActivate(request) {
+          gateEvents.push("ownership");
+          if (input.blockedAdmission === "ownership") throw Error("synthetic ownership denied");
+          assert.equal(stored, null);
+          assert.deepEqual(request.resourceFence, fence.resourceFence);
+          request.context.tenantExternalOperation = fence;
+          return fence;
+        },
+      };
+      const assertActive = async (observed: TenantExternalOperationFence, audit: AbortSignal) => {
+        audit.throwIfAborted();
+        assert.deepEqual(observed, context.tenantExternalOperation);
+      };
+      management.dependencies.tenantExternalOperationCoordinator = coordinator;
+      const currentSecurity = management.dependencies.sharedCellSecurityPreflight;
+      return { ownership: { coordinator, assertActive },
+        dependencies: { ...management.dependencies, aws: await management.dependencies.awsFactory({
+          region: scope.region, workerRoleArn: scope.webRoleArn,
+        }), sharedCellSecurityPreflight: {
+          async verify(request: Parameters<typeof currentSecurity.verify>[0]) {
+            gateEvents.push("cell");
+            if (input.blockedAdmission === "cell") throw Error("synthetic Cell proof denied");
+            return currentSecurity.verify(request);
+          },
+        } } };
+    },
+  });
   const options: FirstOpenPrepareOptions = {
     approvalLifecycle: true,
-    env: { AWS_REGION: scope.region, AWS_EXECUTION_ENV: "AWS_ECS_FARGATE",
+    env: input.deployment?.env ?? { AWS_REGION: scope.region, AWS_EXECUTION_ENV: "AWS_ECS_FARGATE",
       ECS_CONTAINER_METADATA_URI_V4: "http://169.254.170.2/v4/web-host",
       AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/web-role",
       TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON: scopeJson, TECHLONG_FIRST_OPEN_ENVIRONMENT_SHA256: sha(scopeJson),
@@ -1294,7 +1548,7 @@ export async function runPortableFirstOpenFixture(input: {
       return url.pathname.endsWith("/task") ? { Cluster: host.clusterArn, Family: host.family, Revision: revision, LaunchType: "FARGATE",
         TaskARN: child.taskArn, Containers: [{ Name: "web", Image: host.image, ImageID: platformDigest }] } :
         { RoleArn: scope.webRoleArn, AccessKeyId: "ASIA" + "A".repeat(16), SecretAccessKey: "b".repeat(40),
-          Token: "c".repeat(32), Expiration: new Date(now + 60_000).toISOString() };
+          Token: "c".repeat(32), Expiration: new Date(runtimeClock() + 60_000).toISOString() };
     },
     openRds: () => ({ db, readDb, repositorySql: { async query(sql, [request, document, bindingDigest]) {
       if (sql.startsWith("SELECT d.id,")) {
@@ -1330,52 +1584,222 @@ export async function runPortableFirstOpenFixture(input: {
     } },
       async verifyWriter() { entry.push("verified writer"); }, async close() { entry.push("closed"); } }),
     createAdmission: async runtimeInput => {
-      await assertInstalledFirstOpenApproval(installation, runtimeInput, now);
+      await assertInstalledFirstOpenApproval(installation, runtimeInput, runtimeClock());
       return createFirstOpenClaimedResourceAdmission({
       materialize,
-      bindResources: Object.assign(
-        async (resources: Parameters<NonNullable<FirstOpenPrepareOptions["createResources"]>>[0]) => {
-          assert.deepEqual(resources.claimed?.approval, approval);
-          const inspector = new URL(await resources.databaseCredentials!.readInspector(resources.signal));
-          assert.equal(inspector.hostname, scope.rds.host);
-          if (payment) assert.ok(inspector.password === productionPasswords?.inspector);
-          else assert.equal(inspector.password, "fixture-inspector");
-          assert.deepEqual(writes, ["secret:prepare", "execution:prepare", "tenant:bootstrap", "material:persist", "material:readback"]);
-          assert.ok(stored?.resourceBinding.tenantExecution);
-          return { settings, management: { ...management, rdsExecutionRoleArn: stored.resourceBinding.tenantExecution.roleArn }, reader };
-        }, {
-          async bindAdmission({ fence }: { fence: TenantExternalOperationFence }) {
-            const coordinator: NonNullable<DeploymentWorkerDependencies["tenantExternalOperationCoordinator"]> = {
-              async prepareAndActivate(request) {
-                gateEvents.push("ownership");
-                if (input.blockedAdmission === "ownership") throw Error("synthetic ownership denied");
-                assert.equal(stored, null);
-                assert.deepEqual(request.resourceFence, fence.resourceFence);
-                request.context.tenantExternalOperation = fence;
-                return fence;
-              },
-            };
-            const assertActive = async (observed: TenantExternalOperationFence, audit: AbortSignal) => {
-              audit.throwIfAborted();
-              assert.deepEqual(observed, context.tenantExternalOperation);
-            };
-            management.dependencies.tenantExternalOperationCoordinator = coordinator;
-            const currentSecurity = management.dependencies.sharedCellSecurityPreflight;
-            return { ownership: { coordinator, assertActive },
-              dependencies: { ...management.dependencies, aws: await management.dependencies.awsFactory({
-                region: scope.region, workerRoleArn: scope.webRoleArn,
-              }), sharedCellSecurityPreflight: {
-                async verify(request: Parameters<typeof currentSecurity.verify>[0]) {
-                  gateEvents.push("cell");
-                  if (input.blockedAdmission === "cell") throw Error("synthetic Cell proof denied");
-                  return currentSecurity.verify(request);
-                },
-              } } };
-          },
-        }),
+      bindResources,
       })(runtimeInput);
     },
   };
+  async function runInstalledChild() {
+    assert.ok(input.invokeChild && input.deployment && payment);
+    const { env, readLocal } = options;
+    assert.equal(await sha256Hex(context.binding!.tenantStackParameters), installation.cell.parametersSha256);
+    let assumedSessions = 0;
+    const nativeResources = native && createFirstOpenRdsResourceFactory(env, {
+      now: Date.now, tenantExecutionRoleBoundaryArn: installation.tenantExecutionRoleBoundaryArn,
+      openInspectorCloud: native.openInspectorCloud, admissionClients: native.clients, dynamo: nativeDynamo!.deps,
+      readSecret: ({ arn, versionId }) => Promise.resolve(readNativeSecret(arn, versionId)),
+      async readExecutionRole(request) {
+        assert.ok(executionRolePorts);
+        executionRoleReads++;
+        return verifyFirstOpenTenantExecutionRole(request, executionRolePorts.deps as unknown as Parameters<typeof verifyFirstOpenTenantExecutionRole>[1]);
+      },
+      controlIo: {
+        async readSecret({ input: { SecretId, VersionId } }, audit) {
+          audit.throwIfAborted();
+          assert.ok(SecretId && VersionId);
+          return { $metadata: {}, ARN: SecretId, VersionId, SecretString: readNativeSecret(SecretId, VersionId) };
+        },
+        directTransport(target) {
+          return { async send(outbound, audit) {
+            assert.ok(loopback);
+            assert.equal(loopback.certificateFingerprintSha256, target.certificateFingerprintSha256);
+            const observed = await target.resolve(audit.signal);
+            assert.equal(observed.address, native.getWorkload()?.address);
+            if (outbound.method === "POST") calls.push("configure");
+            return loopback.transport.send(outbound, audit);
+          } };
+        },
+      },
+      management(input) {
+        return createFirstOpenRdsManagement({ ...input, clients: native.clients, openTarget(options) {
+          assert.ok(!baselineSql);
+          baselineSql = createSection8BaselineSql({ target: options.target, baseline: nativeBaseline!,
+            stableIdentityHash: identity.stableIdentityHash });
+          const db = createTenantPostgresAdapter({ ...options, createClient: baselineSql.createClient });
+          return {
+            ...db,
+            inspectEmpty(settings) {
+              calls.push("prepare");
+              return db.inspectEmpty({ ...settings, backendDirectory: nativeBaseline!.backendDirectory });
+            },
+            async initialize(settings) {
+              const outcome = await db.initialize({ ...settings, backendDirectory: nativeBaseline!.backendDirectory,
+                pgRestorePath: nativeBaseline!.pgRestorePath });
+              calls.push("migrate");
+              return outcome;
+            },
+          };
+        } });
+      },
+      inspector(input) {
+        const real = createFirstOpenRdsInspector(input, {
+          openCloud: native.openInspectorCloud,
+          async database(request) {
+            assert.ok(baselineSql && request.readCa);
+            const db = createTenantPostgresAdapter({ target: { ...request.tenant, kind: "rds", engine: "postgres", port: 5432 },
+              ca: await request.readCa(), environment: scope, databaseUrl: request.tenant.databaseUrl, createClient: baselineSql.createClient,
+              localPassword: undefined, localSsl: undefined });
+            return db.inspectFirstOpen({ applicationRole: request.tenant.applicationRole, baselineDigest: request.baselineDigest,
+              backendDirectory: nativeBaseline!.backendDirectory, signal: request.signal });
+          },
+          async technical({ path, hostname, albDnsName, signal, now: observedAt }) {
+            assert.ok(loopback);
+            assert.equal(hostname, approval.hostname);
+            assert.equal(albDnsName, scope.ingress.dnsName);
+            nativeTechnicalPaths.add(path);
+            return { status: await loopback.technical(path, signal), tlsVerified: true, checkedAt: observedAt() };
+          },
+        });
+        return { async capture(request) {
+          const observed = await real.capture(request);
+          calls.push("inspect");
+          observedFacts = observed.facts;
+          tenantServiceArn = observed.facts.service.serviceArn;
+          return observed;
+        } };
+      },
+    }, "web_child");
+    const result = await input.invokeChild({
+      env, now: runtimeClock, readLocal, signal: options.signal,
+      openRds(currentEnv, binding) {
+        const simulated = options.openRds!(currentEnv, binding);
+        nativeRepository = native ? createSection8NativeRepositorySql({ context, environment: scope, executionId: approval.executionId,
+          jobId: approval.jobId, now: runtimeClock, writeBefore, base: simulated.repositorySql }) : undefined;
+        let verifiedWriter = false, closedPools = 0;
+        const statement = async (database: ApplicationDatabase, sql: string, args: DatabaseValue[]) => {
+          const row = await database.prepare(sql).bind(...args).first();
+          const command = sql.trim().split(/\s+/, 1)[0].toUpperCase();
+          return { rows: row ? [row] : [], fields: [], command, rowCount: row ? 1 : 0 };
+        };
+        return createFirstOpenTaskRds(currentEnv, binding, { readCa: () => ca, openPool(connection) {
+          const readOnly = connection.user === binding.readDbRole;
+          assert.equal(connection.user, readOnly ? binding.readDbRole : binding.writeDbRole);
+          assert.equal(connection.host, binding.controlHost);
+          assert.equal(connection.ssl.servername, binding.controlHost);
+          assert.equal(connection.ssl.rejectUnauthorized, true);
+          return {
+            async query(sql: string, args: DatabaseValue[] = []) {
+              assert.equal(readOnly, false);
+              return statement(simulated.db, sql, args);
+            },
+            async connect() {
+              let transaction = false, verified = false;
+              return {
+                async query(sql: string, args: DatabaseValue[] = []) {
+                  if (sql === (readOnly ? "BEGIN READ ONLY" : "BEGIN")) {
+                    assert.equal(transaction, false);
+                    transaction = true;
+                  } else {
+                    assert.equal(transaction, true);
+                    if (sql.includes("current_database() AS database")) {
+                      verified = true;
+                      if (!readOnly && !verifiedWriter) {
+                        verifiedWriter = true;
+                        await simulated.verifyWriter();
+                      }
+                      return { rows: [{ database: binding.controlDatabase, username: connection.user, login: connection.user,
+                        port: 5432, serverVersionNum: 160014, inRecovery: false, readOnly: readOnly ? "on" : "off", tls: true }] };
+                    }
+                    if (sql === "COMMIT" || sql === "ROLLBACK") transaction = false;
+                    else if (sql !== "SET LOCAL search_path = pg_catalog, public") {
+                      assert.equal(verified, true);
+                      if (readOnly) return statement(simulated.readDb, sql, args);
+                      if (!nativeRepository) return simulated.repositorySql.query(sql, args);
+                      const nativeArgs = args.map(value => {
+                        if (value === null || ["string", "number", "boolean"].includes(typeof value)) return value as string | number | boolean | null;
+                        assert.ok(Array.isArray(value) && value.every(item => typeof item === "string"));
+                        return value as string[];
+                      });
+                      return nativeRepository.sql.query(sql, nativeArgs);
+                    }
+                  }
+                  return { rows: [], fields: [], rowCount: 0, command: sql };
+                },
+                release(discard: boolean) { assert.equal(discard, true); },
+              };
+            },
+            async end() { if (++closedPools === 2) await simulated.close(); },
+          };
+        } });
+      },
+      pause: (ms, signal) => delay(Math.min(ms, 30), undefined, { signal }),
+      verifyImage: async () => { entry.push("ready"); },
+      createResources: nativeResources ?? bindResources,
+      installationIo: {
+        execution,
+        observeCleanupPermissions: permissions,
+        async media(request) {
+          const io = firstOpenRolePorts({ ...request, applicationSecret: undefined }, { injection: false, fault: undefined, now: runtimeClock });
+          mediaRolePorts = io;
+          const observed = await prepareFirstOpenTenantMedia(request, io.deps as unknown as Parameters<typeof prepareFirstOpenTenantMedia>[1]);
+          assert.equal(io.writes(), 1);
+          assert.equal(observed.roleArn, mediaRole);
+          return observed;
+        },
+        orderSessionClient: { async send(command) {
+          assumedSessions++;
+          assert.ok(command instanceof AssumeRoleCommand);
+          const { RoleArn, RoleSessionName, DurationSeconds, Tags } = command.input;
+          assert.equal(RoleArn, scope!.webRoleArn);
+          assert.equal(RoleSessionName, approval.executionId);
+          const issuedAt = runtimeClock();
+          const expectedDuration = Math.min(3600, Math.floor((writeBefore - issuedAt) / 1000));
+          assert.ok(DurationSeconds === expectedDuration || (native && DurationSeconds === expectedDuration + 1));
+          assert.ok(Tags?.some(tag => tag.Key === "FirstOpenWorkspaceId" && tag.Value === approval.workspaceId));
+          return { AssumedRoleUser: { Arn: `arn:aws:sts::${scope!.account}:assumed-role/${scope!.webRoleArn.split("/").at(-1)}/${approval.executionId}` },
+            Credentials: { AccessKeyId: "ASIA" + "D".repeat(16), SecretAccessKey: "e".repeat(40),
+              SessionToken: "f".repeat(32), Expiration: new Date(issuedAt + DurationSeconds * 1000) } };
+        } } as NonNullable<NonNullable<Parameters<typeof runFirstOpenWebChildCommand>[1]>["installationIo"]>["orderSessionClient"],
+        credentials: {
+          now: runtimeClock,
+          credentialSources: request => createFirstOpenReviewedCredentialSources(request, payment),
+          credentials: request => async operation => {
+            const materialClock = Date.now;
+            const prepare = createFirstOpenInitialCredentials(request, { sdk: payment.sdk, now: materialClock });
+            const prepared = await prepare({ ...operation, writeBefore: materialClock() + (operation.writeBefore - now) });
+            Object.assign(app, prepared.applicationSecret);
+            productionPasswords = prepared.passwords;
+            writes.push("secret:prepare");
+            return prepared;
+          },
+          postgres: ({ environment, login, verifyLease }) => ({ async prepare(operation) {
+            const { fence, passwords } = operation;
+            assert.ok(productionPasswords && canonicalJson(passwords) === canonicalJson(productionPasswords),
+              "bootstrap uses the role-bound passwords already prepared for this execution");
+            assert.equal(login.host, environment.rds.host);
+            assert.equal(login.role, installation.bootstrapLogin.databaseRole);
+            const tenant = sharedRdsTenantNames(fence.resourceFence.identity.stableIdentityHash);
+            const databaseOid = String(17_000 + Number.parseInt(fence.resourceFence.identity.stableIdentityHash.slice(0, 7), 16));
+            const sql = firstOpenBootstrapSqlDouble({ environment, tenant, bootstrapRole: login.role, passwords, databaseOid });
+            const bootstrap = createFirstOpenRdsBootstrap({ environment, login, verifyLease,
+              openClient: sql.openClient as NonNullable<Parameters<typeof createFirstOpenRdsBootstrap>[0]["openClient"]> });
+            const observed = await bootstrap.prepare(operation).catch(error => {
+              if (sql.faults.length) throw Error(`OFFLINE_BOOTSTRAP_SQL_DOUBLE: ${sql.faults.join(" ").trim()}`, { cause: error });
+              throw error;
+            });
+            assert.deepEqual(sql.reads.map(([, mode]) => mode), ["off", "on", "on", "on", "on"]);
+            writes.push("tenant:bootstrap");
+            return observed;
+          } }),
+        },
+      },
+    });
+    assert.equal(assumedSessions, 1);
+    return result;
+  }
+
   function isolationResourceProof(): FirstOpenSwapSibling {
     assert.ok(tenantServiceArn);
     return { instanceId: approval.instanceId, tenantStackId: stack().stackId, tenantDatabase: identity.databaseName,
@@ -1385,12 +1809,14 @@ export async function runPortableFirstOpenFixture(input: {
   }
   function retirementEvidence(): PortableRetirementEvidence {
     assert.ok(approved && stored);
+    const workloadRotation = native && observedFacts && { parameters: observedFacts.parameters,
+      service: observedFacts.service, taskDefinition: observedFacts.taskDefinition, tasks: observedFacts.tasks };
     return { binding: stored.resourceBinding, bindingSha256: stored.resourceBindingSha256, approval, approvedScope: approved.approvedScope,
-      workloadTemplate: stack().applied.template, workloadTags: stack().applied.tags };
+      workloadTemplate: stack().applied.template, workloadTags: stack().applied.tags, ...(workloadRotation && { workloadRotation }) };
   }
   const run = async () => {
     try {
-      const result = await runPreparedFirstOpenWebChild(approval.executionId, options, {
+      const result = input.invokeChild ? await runInstalledChild() : await runPreparedFirstOpenWebChild(approval.executionId, options, {
         ...child, async announceReady() { entry.push("ready"); await input.child?.announceReady(); },
       });
       if (input.isolation) {
@@ -1426,7 +1852,10 @@ export async function runPortableFirstOpenFixture(input: {
         }
       }
       throw error;
-    } finally { await loopback?.close(); }
+    } finally {
+      await loopback?.close();
+      if (nativeWorkspace) await rm(nativeWorkspace, { recursive: true, force: true });
+    }
   };
   if (input.blockedAdmission) {
     const reason = { capacity: /atomically reserved tenant capacity/, cell: /synthetic Cell proof denied/,
@@ -1438,8 +1867,24 @@ export async function runPortableFirstOpenFixture(input: {
     return null;
   }
   if (input.onIsolationFailure) return run();
-  if (input.failedAfterAdmission) {
-    if (["commit-response", "readback"].includes(input.failedAfterAdmission)) {
+  if (input.invokeChild && input.failedAfterAdmission === "readback") {
+    const result = await run();
+    assert.deepEqual(result.completion, { outcome: "unknown" });
+    assert.deepEqual([activationWrites, activationReads], [1, 1]);
+    assert.deepEqual(events.slice(-3), ["activation:started", "activation:commit", "activation:unknown"]);
+    throw Error("OFFLINE_ACTIVATION_RESULT_UNCONFIRMED");
+  }
+  if (input.failedAfterAdmission && !(input.invokeChild && input.failedAfterAdmission === "commit-response")) {
+    if (input.failedAfterAdmission === "commit-response") {
+      const result = await run();
+      assert.deepEqual(result.completion, { outcome: "activated", revision: 0 });
+      assert.equal(independentlyRead, true);
+      assert.deepEqual(events.slice(-4), ["activation:started", "activation:commit", "activation:readback", "activation:completed"]);
+      await assert.rejects(run(), /ECS_FIRST_OPEN_CLAIM_UNCONFIRMED/);
+      assert.equal(calls.filter(call => call === "create").length, 1);
+      return null;
+    }
+    if (input.failedAfterAdmission === "readback") {
       const result = await run();
       assert.deepEqual(result.completion, { outcome: "unknown" });
       assert.ok(committed);
@@ -1460,18 +1905,33 @@ export async function runPortableFirstOpenFixture(input: {
   const result = await run();
   assert.equal(result.runtime.imageUri, scope.tenantImage);
   assert.deepEqual(result.completion, { outcome: "activated", revision: 0 });
+  assert.deepEqual([activationWrites, activationReads], [1, 1]);
+  assert.equal(materialReadbacks, input.invokeChild ? 2 : 1);
   assert.equal(executionRolePorts?.writes(), 1);
-  assert.equal(executionRoleReads, 1);
+  if (native) assert.equal(executionRoleReads, 2);
+  else assert.equal(executionRoleReads, 1);
   assert.deepEqual(events, ["database_initialization:started", "database_initialization:completed",
     "api_deployment:started", "api_deployment:completed", "self_check:started", "self_check:completed",
     "activation:started", "activation:commit", "activation:readback", "activation:completed"]);
-  assert.deepEqual(calls, ["approval", "claim", "materialize", "capacity", "prepare", "migrate", "capacity", "create", "capacity", "configure", "inspect"]);
+  if (native) {
+    assert.deepEqual(calls, ["approval", "claim", "materialize", "prepare", "migrate", "create", "configure", "inspect"]);
+    assert.deepEqual(baselineSql?.receipt(), { connections: 4, readOnlyTransactions: 3, writeTransactions: 1,
+      restoreStatements: 1, verificationStatements: 1, catalogQueries: 1, catalogRows: 1, commits: 1, writeRollbacks: 0,
+      independentMigrationReads: 1, committedRestore: true, committedMigrations: 2, committedMarker: "verified" });
+    assert.deepEqual([...nativeTechnicalPaths].sort(), ["/health", "/ready"]);
+    assert.deepEqual(nativeRepository?.effects, { reservations: 1, resourceGenerations: 1, pendingEpochs: 1, activeEpochs: 1,
+      lifecycle: ["database_empty", "verified"] });
+    assert.equal(nativeDynamo?.counts().writes, 1);
+  } else {
+    assert.deepEqual(calls, ["approval", "claim", "materialize", "capacity", "prepare", "migrate", "capacity", "create", "capacity", "configure", "inspect"]);
+  }
   assert.deepEqual(writes, ["secret:prepare", "execution:prepare", "tenant:bootstrap", "material:persist", "material:readback"]);
   if (loopback) assert.deepEqual(loopback.requests, ["GET /api/saas/control", "POST /api/saas/provision",
-    "GET /api/saas/control", "GET /api/saas/control", "GET /api/saas/control"]);
+    "GET /api/saas/control", "GET /api/saas/control", ...(!native ? ["GET /api/saas/control"] : [])],
+  `Management requests: ${loopback.requests.join(", ")}`);
   if (loopback && process.env.TEST_TENANT_BACKEND_ROOT) {
     assert.deepEqual(loopback.formalTenantDatabaseProof, { commits: 1, rollbacks: 0, preflightPoolReads: 1,
-      provisionedPoolReads: 3, instances: 1, completedOperations: 1, provisioningAuditRows: 1 });
+      provisionedPoolReads: native ? 2 : 3, instances: 1, completedOperations: 1, provisioningAuditRows: 1 });
   }
   assert.deepEqual(entry, ["ready", "verified writer", "closed"]);
   const claims = calls.filter(call => call === "claim").length;
@@ -1482,13 +1942,14 @@ export async function runPortableFirstOpenFixture(input: {
   assert.equal(calls.filter(call => call === "create").length, 1);
   assert.ok(tenantServiceArn);
   if (input.surviving) {
-    assert.ok(context.tenantExternalOperation);
-    assert.equal(await input.surviving.bind(context.tenantExternalOperation), true);
+    const operation = native ? retirementEvidence().binding.management.fence : context.tenantExternalOperation;
+    assert.ok(operation);
+    assert.equal(await input.surviving.bind(operation), true);
   }
   const paymentProof = payment?.proof();
   if (payment) {
     assert.ok(paymentProof);
-    assert.equal(authorizationReads, 5);
+    assert.equal(authorizationReads, paymentMode === "live" ? 5 : 0);
     assert.deepEqual(payment.counts(), { secretReads: 1, runtimeSecretWrites: 1 });
   }
   await input.onActivation?.({ executionId: approval.executionId,
@@ -1496,7 +1957,8 @@ export async function runPortableFirstOpenFixture(input: {
     imageDigest: release.image.manifestDigest, events,
     ...(approved && { approvedScopeSha256: approved.approvedScopeSha256, reviewSha256: approved.reviewSha256 }),
     ...(paymentProof && { paymentProof: { ...paymentProof, authorizationReads } }),
-    ...isolationResourceProof(), mediaBucket: scope.mediaBucket, ...(approved && { retirement: retirementEvidence() }), ...(loopback && {
+    ...isolationResourceProof(), mediaBucket: scope.mediaBucket, ...(approved && { retirement: retirementEvidence() }),
+    ...(baselineSql && { nativeBaselineProof: baselineSql.receipt() }), ...(loopback && {
       certificateFingerprintSha256: loopback.certificateFingerprintSha256, loopbackTlsRequests: loopback.requests,
       ...(loopback.formalTenantDatabaseProof && { formalTenantDatabaseProof: loopback.formalTenantDatabaseProof }) }) });
   return result;

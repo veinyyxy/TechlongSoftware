@@ -102,6 +102,7 @@ test("order sessions and generated IAM scope tenant resources without granting W
     Null: { "aws:PrincipalTag/FirstOpenAppInstanceId": "false" } });
   assert.match(statements.find(row => row.Sid === "ReadOnlyOrderRuntimeSecret").Resource, /\$\{aws:PrincipalTag\/FirstOpenRuntimeSecretName\}/);
   assert.match(statements.find(row => row.Sid === "ReadAuthorizedWorkspacePayment").Resource, /\$\{aws:PrincipalTag\/FirstOpenWorkspaceId\}/);
+  assert.equal(statements.find(row => row.Sid === "ReadAuthorizedWorkspacePayment").Condition.StringEquals["secretsmanager:VersionStage"], "AWSCURRENT");
   assert.equal(candidate.tenantCloudFormation.policySupplement.Statement[0].Condition.StringEquals["iam:PermissionsBoundary"], boundaryArn);
   assert.equal(candidate.tenantExecution.requiresTenantScopedRuntimeInjection, true);
   assert.equal(candidate.tenantExecution.policyDocument.Statement.filter(row => row.Action === "secretsmanager:GetSecretValue").length, 1);

@@ -26,7 +26,8 @@ SELECT EXISTS (
     AND opened.dispatch_host_task_definition_arn = request#>>'{child,taskDefinitionArn}'
     AND opened.dispatch_child_pid::text = request#>>'{child,pid}'
     AND opened.dispatch_child_token_sha256 = request#>>'{child,tokenSha256}'
-    AND job.job_type = 'apply' AND job.status = 'running' AND job.attempts = 1 AND job.max_attempts = 1
+    AND opened.superseded_at IS NULL AND job.job_type = 'apply' AND job.status = 'running'
+    AND job.attempts::text = request->>'attempt' AND job.max_attempts = job.attempts
     AND job.lease_owner = opened.id AND job.lease_token = request->>'leaseToken' AND job.completed_at IS NULL
     AND job.lease_expires_at::text = request#>>'{approval,writeBefore}'
     AND job.lease_expires_at > floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
@@ -54,7 +55,7 @@ type PersistInput = ClaimInput & { binding: FirstOpenRdsResourceBinding };
 function validateClaimInput({ job, approval, child, signal }: ClaimInput) {
   signal.throwIfAborted();
   if (!isFirstOpenExecutionId(approval.executionId) || job.id !== approval.jobId ||
-      job.jobType !== "apply" || job.attempt !== 1 || job.maxAttempts !== 1 ||
+      job.jobType !== "apply" || !Number.isSafeInteger(job.attempt) || job.attempt < 1 || job.attempt > 20 || job.attempt !== job.maxAttempts ||
       !/^lease_[a-f0-9]{32}$/.test(job.leaseToken) || job.leaseExpiresAt !== approval.writeBefore ||
       !Number.isSafeInteger(child.pid) || child.pid <= 0 || !digestPattern.test(child.tokenSha256)) {
     throw Error("WEB_FIRST_OPEN_RESOURCE_BINDING_SCOPE");
@@ -102,7 +103,7 @@ export function createFirstOpenResourceBindingStore({ repositorySql, readDb }: {
     const { executionId, jobId, instanceId, workspaceId, releaseId, reviewSha256, hostname, writeBefore } = approval;
     const proof = await readDb.prepare(claimSql).bind(canonicalJson({
       environment, approval: { executionId, jobId, instanceId, workspaceId, releaseId, reviewSha256, hostname, writeBefore },
-      deploymentId: job.deploymentId, leaseToken: job.leaseToken, child,
+      deploymentId: job.deploymentId, attempt: job.attempt, leaseToken: job.leaseToken, child,
     })).first<{ claimed: boolean }>();
     signal.throwIfAborted();
     if (proof?.claimed !== true) throw Error("WEB_FIRST_OPEN_RESOURCE_BINDING_CLAIM_SCOPE");

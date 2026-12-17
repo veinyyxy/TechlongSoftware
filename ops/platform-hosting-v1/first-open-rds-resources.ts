@@ -1,6 +1,6 @@
 import { GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 import { awsSandboxTenantStackName } from "../../lib/deployments/cloudformation/tenant-stack.ts";
-import { SELECT_FIRST_ONBOARDING, loadFirstOnboardingReview, type FirstOnboardingReviewRow } from "../../lib/deployments/first-onboarding.ts";
+import { SELECT_FIRST_ONBOARDING, isPendingFirstOnboardingAttempt, loadFirstOnboardingReview, type FirstOnboardingReviewRow } from "../../lib/deployments/first-onboarding.ts";
 import type { AwsEcsCellDeploymentPlan } from "../../lib/deployments/types.ts";
 import type { DeploymentExecutionBinding } from "../../lib/deployments/execution/contracts.ts";
 import type { FirstOpenDispatchSelection } from "../../lib/deployments/execution/ecs-first-open-dispatch.ts";
@@ -79,6 +79,9 @@ type ResourceAdapters = {
   readSecret?: typeof readPinnedSecret;
   management?: typeof createFirstOpenRdsManagement;
   inspector?: typeof createFirstOpenRdsInspector;
+  controlIo?: Parameters<typeof createFirstOpenRdsControl>[1];
+  admissionClients?: Parameters<typeof createFirstOpenRdsAdmissionObservation>[0]["clients"];
+  dynamo?: Parameters<typeof createFirstOpenRdsOwnership>[0]["dynamo"];
   readExecutionRole?: typeof verifyFirstOpenTenantExecutionRole;
   tenantExecutionRoleBoundaryArn?: string;
 };
@@ -99,7 +102,7 @@ export async function readBoundFirstOpenTenantExecutionRole(receipt: FirstOpenTe
 export function createFirstOpenRdsResourceFactory(env: Env, {
   now = Date.now, openInspectorCloud = createFirstOpenInspectorSdk, readSecret = readPinnedSecret,
   management = createFirstOpenRdsManagement,
-  inspector = createFirstOpenRdsInspector,
+  inspector = createFirstOpenRdsInspector, controlIo, admissionClients, dynamo,
   readExecutionRole = verifyFirstOpenTenantExecutionRole, tenantExecutionRoleBoundaryArn,
 }: ResourceAdapters = {}, transport?: "web_child"): FirstOpenTaskResourceFactory | undefined {
   const legacyPin = transport === undefined ? readFirstOpenRdsResourceBinding(env) : undefined;
@@ -116,7 +119,8 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
     if (claimed) {
       const { writeBefore, baselineDigest: _baseline, databaseSchemaVersion: _schema, dnsTarget: _dns, ...claimedApproval } = claimed.approval;
       if (!environment || !same(approval, claimedApproval) || claimed.job.id !== approval.jobId ||
-        claimed.job.attempt !== 1 || claimed.job.maxAttempts !== 1 || claimed.job.leaseExpiresAt !== writeBefore) throw missing();
+        !Number.isSafeInteger(claimed.job.attempt) || claimed.job.attempt < 1 || claimed.job.attempt > 20 ||
+        claimed.job.attempt !== claimed.job.maxAttempts || claimed.job.leaseExpiresAt !== writeBefore) throw missing();
     }
     const expectedSelection: FirstOpenDispatchSelection = { jobId: approval.jobId, instanceId: approval.instanceId,
       workspaceId: approval.workspaceId, releaseId: approval.releaseId, reviewSha256: approval.reviewSha256, hostname: approval.hostname };
@@ -186,7 +190,8 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
       !sha.test(pin.control.configurationSchemaSha256)) throw missing();
 
     const row = claimed?.row ?? await readDb.prepare(SELECT_FIRST_ONBOARDING).bind(selection.jobId).first<FirstOnboardingReviewRow>();
-    if (!row || row.job.id !== selection.jobId || row.job.status !== "pending" || row.job.attempts !== 0) {
+    if (!row || row.job.id !== selection.jobId || !isPendingFirstOnboardingAttempt(row.job, Boolean(claimed)) ||
+      claimed && (claimed.job.attempt !== row.job.attempts + 1 || claimed.job.maxAttempts !== row.job.maxAttempts)) {
       throw Error("ECS_FIRST_OPEN_RESOURCE_REVIEW_CHANGED");
     }
     const release = claimed?.release ?? await readEcsFirstOpenRelease(readDb, selection.releaseId);
@@ -237,7 +242,7 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
       ...(databaseCredentials && { readDatabaseUrl: signal => databaseCredentials.readManagement(signal) }),
       ...(shared && { firstOpenExecutionId: approval.executionId }) });
     const epoch = provisionPorts?.ownership ?? createFirstOpenRdsOwnership({ identity, scope, approval, fence, repository, tableArn: pin.ownershipTableArn,
-      describeTenantStack: (name, options) => managed.aws.describeTenantStack(name, options), writeBefore: settings.writeBefore, now, environment });
+      describeTenantStack: (name, options) => managed.aws.describeTenantStack(name, options), writeBefore: settings.writeBefore, now, environment, dynamo });
     const applicationDatabase = tenantRdsApplicationConfiguration({ target: { ...target, username: tenant.applicationRole }, environment,
       runtimeSecretArn: applicationSecret.arn, versionId: applicationSecret.versionId });
     const cloud = openInspectorCloud(identity.credentials, inspected.route53Endpoint, shared ? "official" : "private", region);
@@ -252,7 +257,7 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
       ...(shared && { firstOpenExecutionId: approval.executionId }), privateTarget,
       templateVersionId: row.templateVersionId, configurationHash: scope.configurationHash, configurationSchemaSha256: pin.control.configurationSchemaSha256,
       artifactRef: scope.artifactRef, writeBefore: settings.writeBefore, readDb, assertActive: epoch.assertActive,
-      credentials: pin.control.credentials, applicationSecret, now, environment });
+      credentials: pin.control.credentials, applicationSecret, now, environment }, controlIo);
 
     const cell = await bindFirstOpenRdsCell({ pin: pin.cell, cellStackId: sampling.cellStackId, platformStackId: sampling.platformStackId,
       cellOutputParameters: sampling.cellOutputParameters, ingress, tenant, scope,
@@ -323,7 +328,7 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
       writeBefore > maxWriteBefore || writeBefore <= now()) throw missing();
     const params = { scope: { deploymentId: scope.deploymentId, appInstanceId: scope.appInstanceId, environmentId: scope.environmentId,
       planHash: scope.planHash, configurationHash: scope.configurationHash, artifactRef: environment.tenantImage },
-      approval, fence, writeBefore, now, environment };
+      approval, fence, writeBefore, now, environment, attempt: order.job.attempt };
     const cloud = openInspectorCloud(identity.credentials, FIRST_OPEN_PUBLIC_ROUTE53_ENDPOINT, "official", environment.region);
     const cell = await bindFirstOpenRdsCell({ pin: reviewed.cell, scope: params.scope, cellStackId: environment.cellStackId,
       platformStackId: environment.platformStackId, ingress: environment.ingress,
@@ -346,9 +351,9 @@ export function createFirstOpenRdsResourceFactory(env: Env, {
     signal.throwIfAborted();
     const repository = createFirstOpenRdsRepository(repositorySql, params);
     const aws = createFirstOpenRdsAdmissionObservation({ identity, environment,
-      stackName: firstOpenTenantStackName(environment, approval.instanceId), writeBefore, now });
+      stackName: firstOpenTenantStackName(environment, approval.instanceId), writeBefore, now, clients: admissionClients });
     const ownership = createFirstOpenRdsOwnership({ ...params, identity, repository, tableArn: environment.ownershipTableArn,
-      describeTenantStack: aws.describeTenantStack });
+      describeTenantStack: aws.describeTenantStack, dynamo });
     return { ownership, dependencies: { repository, aws, now, sharedCellSecurityPreflight: cell.sharedCellSecurityPreflight,
       tenantExternalOperationCoordinator: ownership.coordinator } };
   };

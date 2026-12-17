@@ -719,7 +719,7 @@ async function ensureExecutionCleanup(input: {
 }): Promise<string> {
   const strategy = input.dependencies.tenantWorkloadStrategy;
   if (strategy) return withLeaseGuard({ ...input, execute: signal => strategy.ensureCleanup({
-    context: input.context, signal, now: (input.dependencies.now ?? Date.now)(),
+    context: input.context, signal, now: input.dependencies.now ?? Date.now,
   }) });
   await ensureApplyCleanupSchedule({ ...input, cleanupScheduler: input.dependencies.cleanupScheduler,
     repository: input.dependencies.repository });
@@ -1327,7 +1327,7 @@ export async function admitFirstOnboardingResources(input: FirstOnboardingAdmiss
 }): Promise<FirstOnboardingResourceAdmission> {
   const { config, workerId, dependencies } = input;
   if (config.firstOpenRdsAuthority?.transport !== "web_child" || config.firstOpenRdsAuthority.executionId !== workerId ||
-    input.context.job.attempt !== 1 || !input.context.job.leaseToken || input.context.deployment.status !== "planned" ||
+    !input.context.job.leaseToken || input.context.deployment.status !== "planned" ||
     input.context.tenantResources || input.context.tenantExternalOperation) throw Error("FIRST_ONBOARDING_NOT_FRESH");
   assertContextIntegrity(input.context, { destructive: false });
   await assertHashes(input.context, { configuration: true });
@@ -1619,7 +1619,7 @@ async function handleApply(input: {
       if ("protocol" in stack) {
         const strategy = input.dependencies.tenantWorkloadStrategy;
         if (!strategy) throw new DeploymentExecutionError("SUPERVISED_STRATEGY_MISSING", "Supervised strategy is missing.", false);
-        await strategy.ensureCleanup({ context: input.context, signal, now: (input.dependencies.now ?? Date.now)() });
+        await strategy.ensureCleanup({ context: input.context, signal, now: input.dependencies.now ?? Date.now });
         return strategy.apply({ aws: input.aws, stack, signal });
       }
       return input.aws.applyTenantStack(stack, { signal });
@@ -1910,7 +1910,9 @@ export async function runFirstOnboardingManagement(input: {
     return current;
   };
   const context = await loadClaimedContext();
-  if (context.job.attempt !== 1 || !context.job.leaseToken) throw Error("FIRST_ONBOARDING_CONTEXT_CHANGED");
+  const allowedAttempt = config.firstOpenRdsAuthority?.lifecycle && input.admitted ? context.job.maxAttempts : 1;
+  if (!Number.isSafeInteger(allowedAttempt) || allowedAttempt < 1 || allowedAttempt > 20 ||
+    context.job.attempt !== allowedAttempt || !context.job.leaseToken) throw Error("FIRST_ONBOARDING_CONTEXT_CHANGED");
   if (context.deployment.status !== "planned") {
     throw Error("FIRST_ONBOARDING_NOT_FRESH");
   }

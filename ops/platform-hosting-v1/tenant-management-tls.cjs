@@ -13,19 +13,23 @@ const fingerprintPattern = /^[a-f0-9]{64}$/;
  * @param {string} pem
  * @param {string} hostname
  * @param {{ now?: number, through?: number, fingerprint?: string }} [options]
+ * @param {boolean} [rotationSource]
  */
-function checkTenantManagementCertificate(pem, hostname, { now = Date.now(), through = now, fingerprint } = {}) {
+function inspectCertificate(pem, hostname, { now = Date.now(), through = now, fingerprint } = {}, rotationSource = false) {
   try {
     if (!hostnamePattern.test(hostname) || typeof pem !== 'string' || pem.length > 16384 ||
         certificatePattern.exec(pem)?.[0] !== pem.trim()) throw Error();
     const certificate = new X509Certificate(pem);
     const sha256 = createHash('sha256').update(certificate.raw).digest('hex');
+    const validFrom = Date.parse(certificate.validFrom);
+    const validTo = Date.parse(certificate.validTo);
     if (certificate.ca || certificate.subjectAltName !== `DNS:${hostname}` ||
         !certificate.checkHost(hostname, { subject: 'never', wildcards: false }) ||
         certificate.subject !== certificate.issuer || !certificate.verify(certificate.publicKey) ||
         certificate.keyUsage?.length !== 1 || certificate.keyUsage[0] !== serverAuth ||
         !Number.isFinite(now) || !Number.isFinite(through) || through < now ||
-        Date.parse(certificate.validFrom) > now || Date.parse(certificate.validTo) <= through ||
+        !Number.isFinite(validFrom) || !Number.isFinite(validTo) || validFrom >= validTo || validFrom > now ||
+        (!rotationSource && validTo <= through) || (rotationSource && !fingerprintPattern.test(fingerprint ?? '')) ||
         (fingerprint !== undefined && (!fingerprintPattern.test(fingerprint) || sha256 !== fingerprint))) throw Error();
     return { certificate, fingerprint: sha256, expiresAt: certificate.validTo };
   } catch {
@@ -34,21 +38,47 @@ function checkTenantManagementCertificate(pem, hostname, { now = Date.now(), thr
 }
 
 /**
+ * @param {string} pem
+ * @param {string} hostname
+ * @param {{ now?: number, through?: number, fingerprint?: string }} [options]
+ */
+function checkTenantManagementCertificate(pem, hostname, options) {
+  return inspectCertificate(pem, hostname, options);
+}
+
+/**
  * @param {Readonly<Record<string, unknown>>} material
  * @param {string} hostname
  * @param {{ now?: number, through?: number, fingerprint?: string }} [options]
  */
 function inspectTenantManagementTls(material, hostname, options) {
-  const pem = material?.management_tls_certificate;
-  const privateKey = material?.management_tls_private_key;
-  const inspected = checkTenantManagementCertificate(pem, hostname, options);
+  const inspected = checkTenantManagementCertificate(material?.management_tls_certificate, hostname, options);
+  checkPrivateKey(inspected.certificate, material?.management_tls_private_key);
+  return { managementTlsFingerprintSha256: inspected.fingerprint, managementTlsExpiresAt: inspected.expiresAt };
+}
+
+/**
+ * Verify the already pinned source of a replacement. Expiration is evidence
+ * for recovery only, never a valid TLS peer or rollback destination.
+ * @param {Readonly<Record<string, unknown>>} material
+ * @param {string} hostname
+ * @param {{ now: number, fingerprint: string }} options
+ */
+function inspectTenantManagementTlsRotationSource(material, hostname, { now, fingerprint }) {
+  const { certificate, expiresAt: validTo } = inspectCertificate(material?.management_tls_certificate, hostname, { now, fingerprint }, true);
+  checkPrivateKey(certificate, material?.management_tls_private_key);
+  const expiresAt = Date.parse(validTo);
+  return { expired: expiresAt <= now, expiresAt };
+}
+
+/** @param {X509Certificate} certificate @param {unknown} privateKey */
+function checkPrivateKey(certificate, privateKey) {
   try {
     if (typeof privateKey !== 'string' || privateKey.length > 16384 || privateKeyPattern.exec(privateKey)?.[0] !== privateKey.trim() ||
-        !inspected.certificate.checkPrivateKey(createPrivateKey(privateKey))) throw Error();
+        !certificate.checkPrivateKey(createPrivateKey(privateKey))) throw Error();
   } catch {
     throw Error('TENANT_MANAGEMENT_TLS_PRIVATE_KEY');
   }
-  return { managementTlsFingerprintSha256: inspected.fingerprint, managementTlsExpiresAt: inspected.expiresAt };
 }
 
 /**
@@ -78,4 +108,4 @@ async function generateTenantManagementTls(hostname, { signal, opensslPath = 'op
   }
 }
 
-module.exports = { checkTenantManagementCertificate, inspectTenantManagementTls, generateTenantManagementTls };
+module.exports = { checkTenantManagementCertificate, inspectTenantManagementTls, inspectTenantManagementTlsRotationSource, generateTenantManagementTls };

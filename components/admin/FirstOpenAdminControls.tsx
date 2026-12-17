@@ -51,9 +51,10 @@ export function FirstOpenAdminControls(props: Props) {
   const instancePath = `/admin/instances/${encodeURIComponent(summary.instanceId)}`;
   const endpoint = `/api${instancePath}/first-open`;
   const { execution } = view;
-  const state = execution ? executionStates[execution.status] : fallbackState;
-  const showApproval = !execution || execution.status === "waiting" || execution.status === "running";
-  const canApprove = (!!execution || view.eligible) && !approvalUncertain;
+  const state = view.waitingForTenantPayment ? { label: "等待租户收款配置", tone: "warning" }
+    : view.eligible ? { label: "等待管理员审批", tone: "warning" } : execution ? executionStates[execution.status] : fallbackState;
+  const showApproval = view.eligible || !execution || execution.status === "waiting" || execution.status === "running";
+  const canApprove = !view.waitingForTenantPayment && (!!execution || view.eligible) && !approvalUncertain;
 
   async function runAction(action: "approval" | "logs") {
     if (busy.current) return;
@@ -67,6 +68,9 @@ export function FirstOpenAdminControls(props: Props) {
       if (method === "POST" && !response.ok && response.status < 500) approvalMayHaveCommitted = false;
       const payload = (await response.json()) as ApiResponse<T>;
       if (!response.ok || !payload.data) {
+        if (method === "POST" && payload.error?.code === "TENANT_PAYMENT_CONFIGURATION_REQUIRED") {
+          setView(current => ({ ...current, eligible: false, waitingForTenantPayment: true }));
+        }
         throw Error(payload.error?.message ?? (method === "POST" ? "审批未完成，请查看当前实例状态。" : "无法读取开通日志，请稍后刷新。"));
       }
       return payload.data;
@@ -76,7 +80,7 @@ export function FirstOpenAdminControls(props: Props) {
       if (action === "approval") {
         const approved = await read<Execution>("POST");
         approvalMayHaveCommitted = false;
-        setView((current) => ({ ...current, execution: approved }));
+        setView((current) => ({ instanceId: current.instanceId, eligible: false, execution: approved }));
       }
       if (action === "logs" || events !== undefined) {
         const result = await read<FirstOpenInstanceView>("GET");
@@ -121,7 +125,7 @@ export function FirstOpenAdminControls(props: Props) {
           {pending === "approval" ? "正在提交…" : "批准并开通"}
         </button>
       ) : null}
-      {showApproval && !execution && !view.eligible ? <span>尚不满足审批条件</span> : null}
+      {showApproval && !execution && !view.eligible && !view.waitingForTenantPayment ? <span>尚不满足审批条件</span> : null}
       {props.mode === "row" ? (
         <Link aria-label={`查看开通过程日志 ${instanceName}`} className="button button-ghost button-small" href={`${instancePath}?firstOpenLogs=1#first-open-logs`} prefetch={false}>
           查看开通过程日志

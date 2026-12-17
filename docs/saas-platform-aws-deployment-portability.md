@@ -1,6 +1,6 @@
 # SaaS 平台 AWS 部署工具通用化修改清单
 
-同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。可移植部署和完整开通的各自验收结果见部署手册与当前继续点。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit)
+同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。可移植部署和完整开通的各自验收结果见部署手册与当前继续点。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#foundation-prepare-network-planning)
 
 ## 1. 操作者需要提供什么
 
@@ -8,11 +8,11 @@
 
 | 来源 | 内容 |
 |---|---|
-| 操作者指定 | 预期账号、区域、环境名、资源名前缀、执行身份、平台域名、租户域名后缀、镜像仓库，以及要复用的 VPC 和 KMS 密钥。已有 DNS 区和证书可以明确指定。AWS Profile 从命令行选择。 |
-| 工具派生或核实 | 从前缀派生默认名称，允许已有环境显式覆盖。按目标环境读取实际身份、可用区、栈物理 ID、资源归属、RDS 端点、网络关联和当前模板摘要。将结果绑定到本轮计划。 |
+| 操作者指定 | AWS Profile 以及目标区域、账号、环境名、资源名前缀、执行身份、平台域名、租户域名后缀、镜像仓库、协调表、部署角色和 KMS 密钥。已有 VPC、互联网网关、DNS 区和证书可显式指定。 |
+| 工具派生或核实 | 从前缀派生默认名称。首次安装自动选两个可用的标准可用区、VPC CIDR 和四段子网，按预览创建或复用 VPC 与网关。可显式覆盖已知网络参数或提供保留 CIDR。读取身份、栈物理 ID、资源归属、RDS 端点、网络关联和当前模板摘要，并将结果绑定到本轮计划。 |
 | 每次发布提供 | 本版镜像摘要、固定版本 Secret 引用和目标控制库就绪回执。环境配置中只保存引用，密码由运行身份按已有机制取得。 |
 
-`foundation:prepare` 预览目标域名、ACM 公共证书和区域 RDS CA。执行同一批计划并完成 DNS 核对后，回填托管区 ID、公网证书 ARN、RDS CA Secret ARN 和版本及 CA 摘要。`foundation:config` 离线生成配置，`deploy.mjs plan` 核对现网，`apply` 按获批计划执行。开通使用独立生成的 TLS 密钥和证书，复用固定版本的租户运行 Secret。现行平台更新先核清旧 8443 使用者，再按 Cell 到平台的次序退役。 [短命令和人工材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+首次安装可省略整个 `network`，或只填写要固定的值。`foundation:prepare` 预览 VPC、网关、两区四子网、目标域名、ACM 公共证书和区域 RDS CA。执行前复核计划中的可用区、网段占用和资源绑定。执行并完成回读后，备份并回填 VPC ID、CIDR、网关 ID、两区四子网、托管区 ID、公网证书 ARN、RDS CA Secret ARN 和版本及 CA 摘要。`foundation:config` 离线生成配置，`deploy.mjs plan` 核对现网，`apply` 按获批计划执行。部署栈继续创建专用子网、路由表、安全组和 Gateway Endpoint。删除预览以准备回执和现场依赖区分平台独占和共享网络。开通使用独立生成的 TLS 密钥和证书，复用固定版本的租户运行 Secret。现行平台更新先核清旧 8443 使用者，再按 Cell 到平台的次序退役。 [最简目标样例](../ops/platform-hosting-deploy-v1/target.auto-network.example.json) · [短命令和人工材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
 
 开通输入在同一份 `target.json` 的 `firstOpen` 下登记。操作者提供拟用角色、租户镜像和既有外部资源的引用。平台与 Cell 的栈 ID、集群、VPC、ALB、RDS 实际端点与资源 ID 来自部署回读。运行时将部署绑定与控制库 `deployment_environments.policy.firstOpenEnvironment` 精确对照，审批、单次领取与原子激活沿用同一绑定。环境配置完整性、已验证发布目录和逐单资源交接属于独立验收条件。 [环境配置校验](../ops/platform-hosting-deploy-v1/permanent-target.mjs) · [开通绑定](../ops/platform-hosting-v1/first-open-environment.ts)
 
@@ -20,13 +20,15 @@
 
 两份 IAM 边界随环境配置。部署计划回读 Web 的实际身份、信任及托管策略版本。每单领取后只为本租户固定 Secret 版本配置专属 ECS 执行角色，Management、Inspector、轮换和单租户退役均核对同一物理角色。正式租户支付授权查找同环境、同工作区的批准版本，轮换和退役的资源归属也来自本环境独立回读。 [操作与审核](saas-platform-aws-deploy-and-delete.md#单租户退役)
 
+证书轮换继续使用该环境已核验的平台域名、Web 角色和租户资源绑定。操作者从本机调用相同入口，由现有 Web 核验本环境租户任务的私网 TLS 9443。过期恢复和最终权限回读无需往 `target.json` 添加任何租户数据。 [轮换操作](saas-platform-aws-deploy-and-delete.md#租户管理-tls-固定版本轮换)
+
 ## 2. 主线程需要修改什么
 
 | 修改点 | 当前具体限制 | 预期改动与代码入口 |
 |---|---|---|
 | 账号、区域、身份与资源命名 | 生成器固定账号、区域、平台栈、Cell 栈和协调表。执行器另有固定栈名和物理 ID 比较。换 Profile 后仍会在下游失败。 | 配置生成、模板渲染、执行、验收及删除都使用同一个目标范围。用实际 STS 身份核对预期账号及角色；将平台和 Cell 各自的实际栈 ID 绑定到本轮计划。协调表名称可配，维持部署与删除互斥。[生成器](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) · [云端执行](../ops/platform-hosting-deploy-v1/permanent-cloud.mjs) · [命令行与协调锁](../ops/platform-hosting-deploy-v1/permanent-cli.mjs) |
 | 首次安装与更新 | 生成配置必需平台和 Cell 两份 Original 模板及旧 Cell 退役交接材料；首次安装的账号没有这些材料。协调表也要先存在。 | 首次安装使用仓库内版本化模板，确认目标栈名空闲。已有环境使用现场 Original 和归属证据，涉及旧资源时才走退役交接。逐项说明协调表、执行角色、证书等前置资源由谁准备，缺项在预览中一次列清。[配置输入](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) · [安装模板](../ops/aws-sandbox/first-open-shared-install-candidate.mjs) |
-| 可用区与 VPC | 模板固定加拿大中部两个可用区。生成器要求主路由表已有默认公网路由，并要求所查 S3、DynamoDB Gateway 端点均不存在。 | 从目标区域选择两个实际可用区，按专用应用路由表验证公网出站，按数据库子网验证私网边界。对已有端点区分可复用、需新增关联和冲突；登记既有资源与本次新增关联的归属。[网络模板](../ops/aws-sandbox/first-open-shared-dedicated-network.mjs) · [网络检查](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) |
+| 可用区与 VPC | 早期模板固定加拿大中部两个可用区。生成器曾要求主路由表已有默认公网路由，并要求所查 S3、DynamoDB Gateway 端点均不存在。 | 首次规划从目标区域选两个标准可用区，优先沿用已核验 VPC。自动创建时优先选择无冲突的 RFC 1918 `/16`，必要时尝试 `/17` 至 `/24`，规划两个 `/26` 应用和两个 `/27` 数据库子网。已有环境由实际栈绑定固定网络。按专用应用路由表和数据库子网验证公网及私网边界，登记端点及新增关联的归属。 [网络模板](../ops/aws-sandbox/first-open-shared-dedicated-network.mjs) · [网络检查](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) |
 | 域名、TLS 与 Web 镜像 | 生成器核对固定 Sandbox DNS 区和通配符；Web 入口、发布器、验收器均引用固定公开地址。仅改 Route 53 会留下运行时错误。 | 同一目标配置驱动证书覆盖检查、平台和租户 ALB 路由、DNS、Web 公开地址及 HTTPS 验收。用同一镜像分别测试两套域名及错误 Host 的拒绝行为。[Web 入口](../ops/platform-hosting-v1/ingress.mjs) · [云端发布](../ops/platform-hosting-deploy-v1/permanent-cloud.mjs) · [网站验收](../ops/platform-hosting-deploy-v1/permanent-acceptance.mjs) |
 | ECR、IAM 与 Secret | Web 镜像 URI 校验固定旧账号、区域和仓库。模板中还有独立的 ARN、集群和服务名校验。 | 按目标仓库和摘要验证镜像。按目标角色、区域、Secret 版本及 KMS 密钥核对权限。若镜像仍由 GitHub Actions 直推，发布环境变量与 OIDC 角色要指向同一目标仓库。[镜像与模板](../ops/aws-sandbox/first-open-shared-install-candidate.mjs) · [发布回读](../ops/platform-hosting-deploy-v1/permanent-cloud.mjs) |
 | RDS 与控制库首次初始化 | 实例标识、区域、端点规则绑定 Sandbox；删除排空使用加拿大中部 CA 文件。首次初始化到生成完整就绪回执尚缺正式入口。 | 从目标栈输出绑定实例、端点和适用 CA，保持 TLS 主机名验证。补齐首次初始化、迁移、分角色 Secret、独立回读及回执生成；已有有效回执可继续 Web 发布。逻辑库名 `techlong_control`、迁移顺序、已验证的 PostgreSQL 版本可继续作为产品约定。[RDS 规则](../lib/deployments/execution/first-open-shared-rds.mjs) · [删除排空](../ops/platform-hosting-deploy-v1/platform-delete-drain.mjs) · [初始化现状](saas-platform-aws-deploy-and-delete.md#53-准备私有控制库就绪回执) |

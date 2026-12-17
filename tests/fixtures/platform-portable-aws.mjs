@@ -8,6 +8,8 @@ import { FIRST_OPEN_BASELINE_OBJECTS } from '../../lib/deployments/execution/fir
 import { firstOpenMediaBoundaryPolicy } from '../../lib/deployments/execution/first-open-shared-media-access.ts'
 import { firstOpenTenantExecutionBoundaryPolicy } from '../../ops/platform-hosting-v1/first-open-tenant-media.ts'
 import { portableWebInjectedSecrets } from './platform-portable-web-secrets.mjs'
+import { portableTenantDigest, portableTenantManifest } from './platform-portable-tenant-release.mjs'
+import { pg16ReleaseConstraints } from './pg16-release-directory.mjs'
 import { migrationChecksum } from '../../scripts/migration-checksum.mjs'
 
 export const cookie = 'saas_session=' + '5'.repeat(64)
@@ -16,9 +18,9 @@ export const gatewayPolicy = { Version: '2012-10-17', Statement: [] }
 const providerError = (providerCode, providerDetail) => Object.assign(new Error(providerCode), { providerCode, providerDetail })
 const exactMissing = id => providerError('ValidationError', `Stack with id ${id} does not exist`)
 
-export async function createOfflineTransport({ config, scope, operation }) {
+export async function createOfflineTransport({ config, scope, operation, stateFile = process.env.TECHLONG_PORTABILITY_TEST_STATE }) {
   const target = readPermanentTarget(config.target)
-  const filename = process.env.TECHLONG_PORTABILITY_TEST_STATE
+  const filename = stateFile
   const all = JSON.parse(await readFile(filename, 'utf8'))
   const current = all.environments[scope.stackName]
   const now = () => current.clock ?? Date.parse('2026-12-08T12:00:00.000Z')
@@ -37,6 +39,7 @@ export async function createOfflineTransport({ config, scope, operation }) {
   const albDns = `${names.alb}-100.${region}.elb.amazonaws.com`
   const zone = { Id: '/hostedzone/' + edge.hostedZoneId, Name: edge.zoneName + '.', Config: { PrivateZone: false }, CallerReference: 'zone-fixture' }
   const prepared = current.preparedFoundation
+  const preparedNetwork = current.foundationNetwork
   const preparedTags = owner => [{ Key: 'techlong:foundation-owner', Value: owner }]
   const preparedZone = prepared ? { ...zone, CallerReference: 'techlong-foundation-' + prepared.owner } : zone
   const tg = readArn('elasticloadbalancing', `targetgroup/${names.alb}/1111111111111111`)
@@ -161,7 +164,7 @@ export async function createOfflineTransport({ config, scope, operation }) {
         stackIds[side].replace(/[^/]+$/, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') : stackIds[side], StackStatus: row.status,
       RoleARN: row.role, Tags: row.tags, CreationTime: at, LastUpdatedTime: row.updated ?? at, Parameters: [],
       Outputs: Object.entries(row.template.Outputs).map(([OutputKey, value]) => ({ OutputKey,
-        OutputValue: side === 'cell' && OutputKey === 'ClusterName' ? cluster(names.cellCluster) :
+        OutputValue: side === 'cell' && OutputKey === 'ClusterName' ? names.cellCluster :
           typeof value.Value === 'string' ? value.Value : outputPairs[OutputKey], ExportName: value.Export?.Name })),
       }] }
     }
@@ -242,20 +245,51 @@ export async function createOfflineTransport({ config, scope, operation }) {
       return {}
     }
     if (service === 'ec2') {
-      if (action === 'describe-vpcs') return { Vpcs: [{ VpcId: network.vpcId, State: 'available', CidrBlock: network.vpcCidr }] }
+      if (action === 'describe-vpcs') {
+        if (preparedNetwork?.vpcDeleted) throw providerError('InvalidVpcID.NotFound')
+        return { Vpcs: [preparedNetwork?.vpc ?? { VpcId: network.vpcId, State: 'available', CidrBlock: network.vpcCidr, OwnerId: account }] }
+      }
       if (action === 'describe-vpc-attribute') return { VpcId: network.vpcId,
-        [input.Attribute[0].toUpperCase() + input.Attribute.slice(1)]: { Value: true } }
-      if (action === 'describe-internet-gateways') return { InternetGateways: [{ InternetGatewayId: network.internetGatewayId,
-        Attachments: [{ VpcId: network.vpcId, State: 'available' }] }] }
+        [input.Attribute[0].toUpperCase() + input.Attribute.slice(1)]: { Value: preparedNetwork ?
+          preparedNetwork.dns[input.Attribute[0].toUpperCase() + input.Attribute.slice(1)] : true } }
+      if (action === 'describe-internet-gateways') {
+        if (preparedNetwork?.gatewayDeleted && input.InternetGatewayIds) throw providerError('InvalidInternetGatewayID.NotFound')
+        const row = preparedNetwork?.gateway ?? { InternetGatewayId: network.internetGatewayId, OwnerId: account,
+          Attachments: [{ VpcId: network.vpcId, State: 'available' }] }
+        return { InternetGateways: preparedNetwork?.gatewayDeleted || input.Filters && !row.Attachments.length ? [] : [row] }
+      }
+      if (preparedNetwork && action === 'detach-internet-gateway') {
+        assert.deepEqual(input, { VpcId: network.vpcId, InternetGatewayId: network.internetGatewayId })
+        assert.deepEqual(current.stacks, {}, 'detach after platform and Cell stack removal')
+        assert.ok(!preparedNetwork.externalSubnet)
+        preparedNetwork.gateway.Attachments = []
+        return {}
+      }
+      if (preparedNetwork && action === 'delete-internet-gateway') {
+        assert.deepEqual(input, { InternetGatewayId: network.internetGatewayId })
+        assert.equal(preparedNetwork.gateway.Attachments.length, 0)
+        preparedNetwork.gatewayDeleted = true
+        return {}
+      }
+      if (preparedNetwork && action === 'delete-vpc') {
+        assert.deepEqual(input, { VpcId: network.vpcId })
+        assert.equal(preparedNetwork.gatewayDeleted, true)
+        preparedNetwork.vpcDeleted = true
+        return {}
+      }
       if (action === 'describe-availability-zones') return { AvailabilityZones: network.zones.map(ZoneName =>
         ({ ZoneName, RegionName: region, State: 'available', ZoneType: 'availability-zone' })) }
       if (action === 'describe-subnets') {
-        const rows = subnetData().filter(row => !input.SubnetIds || input.SubnetIds.includes(row.SubnetId))
+        const rows = [...subnetData(), ...(preparedNetwork?.externalSubnet ? [preparedNetwork.externalSubnet] : [])]
+          .filter(row => !input.SubnetIds || input.SubnetIds.includes(row.SubnetId))
         if (input.SubnetIds && !rows.length) throw providerError('InvalidSubnetID.NotFound')
         return { Subnets: rows }
       }
       if (action === 'describe-route-tables') {
-        const rows = routeData().filter(row => !input.RouteTableIds || input.RouteTableIds.includes(row.RouteTableId))
+        const main = preparedNetwork ? [{ RouteTableId: 'rtb-3456789a', VpcId: network.vpcId, OwnerId: account,
+          Routes: [{ State: 'active', DestinationCidrBlock: network.vpcCidr, GatewayId: 'local' }],
+          Associations: [{ Main: true }] }] : []
+        const rows = [...main, ...routeData()].filter(row => !input.RouteTableIds || input.RouteTableIds.includes(row.RouteTableId))
         if (input.RouteTableIds && !rows.length) throw providerError('InvalidRouteTableID.NotFound')
         return { RouteTables: rows }
       }
@@ -266,9 +300,22 @@ export async function createOfflineTransport({ config, scope, operation }) {
       }
       if (action === 'describe-security-groups') {
         const rows = Object.keys(platform()).filter(id => platform()[id].Type === 'AWS::EC2::SecurityGroup' &&
-          input.GroupIds?.includes(physical[id])).map(id => ({ GroupId: physical[id], VpcId: network.vpcId, OwnerId: account }))
-        if (!rows.length) throw providerError('InvalidGroup.NotFound')
+          (!input.GroupIds || input.GroupIds.includes(physical[id]))).map(id =>
+          ({ GroupId: physical[id], VpcId: network.vpcId, OwnerId: account }))
+        if (input.GroupIds && !rows.length) throw providerError('InvalidGroup.NotFound')
+        if (preparedNetwork && !input.GroupIds) rows.push({ GroupId: 'sg-55ffee33', VpcId: network.vpcId, OwnerId: account,
+          GroupName: 'default', IpPermissions: [{ IpProtocol: '-1', UserIdGroupPairs: [{ GroupId: 'sg-55ffee33', UserId: account }] }],
+          IpPermissionsEgress: [{ IpProtocol: '-1', IpRanges: [{ CidrIp: '0.0.0.0/0' }] }] })
         return { SecurityGroups: rows }
+      }
+      if (preparedNetwork) {
+        if (action === 'describe-network-acls') return { NetworkAcls: [{ OwnerId: account, VpcId: network.vpcId,
+          NetworkAclId: 'acl-55667788', IsDefault: true, Entries: [true, false].flatMap(Egress => [[100, 'allow'], [32767, 'deny']]
+            .map(([RuleNumber, RuleAction]) => ({ Egress, RuleNumber, RuleAction, Protocol: '-1', CidrBlock: '0.0.0.0/0' }))) }] }
+        const emptyCollections = { 'describe-vpn-gateways': 'VpnGateways',
+          'describe-egress-only-internet-gateways': 'EgressOnlyInternetGateways', 'describe-nat-gateways': 'NatGateways',
+          'describe-transit-gateway-vpc-attachments': 'TransitGatewayVpcAttachments', 'describe-vpc-peering-connections': 'VpcPeeringConnections' }
+        if (emptyCollections[action]) return { [emptyCollections[action]]: [] }
       }
       if (action === 'describe-security-group-rules') {
         const rows = Object.entries(platform()).flatMap(([id, row]) => /^AWS::EC2::SecurityGroup(?:Ingress|Egress)$/.test(row.Type) ? [{
@@ -293,6 +340,10 @@ export async function createOfflineTransport({ config, scope, operation }) {
         }) } }
     }
     if (service === 'route53') {
+      if (action === 'list-hosted-zones-by-vpc' && preparedNetwork) {
+        assert.deepEqual(input, { VPCId: network.vpcId, VPCRegion: region })
+        return { HostedZoneSummaries: preparedNetwork.privateZones ?? [] }
+      }
       if (prepared?.zoneDeleted) throw providerError('NoSuchHostedZone')
       if (action === 'get-hosted-zone') return { HostedZone: preparedZone }
       if (prepared && action === 'list-tags-for-resource') return { ResourceTagSet: { ResourceId: input.ResourceId, Tags: preparedTags(prepared.owner) } }
@@ -308,6 +359,10 @@ export async function createOfflineTransport({ config, scope, operation }) {
       if (action === 'list-resource-record-sets') return { IsTruncated: false, ResourceRecordSets: input.MaxItems === '1' ? [alias] :
         [...(live('FirstOpenSharedWebDns') || current.fault === 'dns-collision' ? [alias] : []),
           ...(input.StartRecordName ? [] : (prepared?.records ?? all.shared.records))] }
+    }
+    if (service === 'ram' && action === 'list-resources' && preparedNetwork) {
+      assert.deepEqual(input, { resourceOwner: 'SELF', resourceArns: subnetData().map(row => readArn('ec2', 'subnet/' + row.SubnetId)).sort() })
+      return { resources: preparedNetwork.subnetShares ?? [] }
     }
     if (service === 'kms') return { KeyMetadata: { Arn: rds.kmsKeyArn, KeyId: rds.kmsKeyArn.split('/').at(-1), AWSAccountId: account,
       Enabled: true, KeyState: 'Enabled', KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: 'CUSTOMER' } }
@@ -345,6 +400,13 @@ export async function createOfflineTransport({ config, scope, operation }) {
         }
         return { imageDetails: [{ ...repo, imageDigest: input.imageIds[0].imageDigest }] }
       }
+      if (action === 'batch-get-image') {
+        const [tenantRegistry, ...path] = firstOpen.tenantImage.split('@')[0].split('/')
+        assert.equal(tenantRegistry, `${account}.dkr.ecr.${region}.amazonaws.com`)
+        assert.deepEqual(input, { registryId: account, repositoryName: path.join('/'), imageIds: [{ imageDigest: portableTenantDigest }] })
+        return { images: [{ registryId: account, repositoryName: input.repositoryName, imageId: { imageDigest: portableTenantDigest },
+          imageManifest: current.fault === 'invalid-release-registry-bytes' ? '{}' : portableTenantManifest }] }
+      }
     }
     if (service === 'secretsmanager' && action === 'describe-secret') {
       const pin = secrets.find(pin => pin.arn === input.SecretId)
@@ -371,9 +433,11 @@ export async function createOfflineTransport({ config, scope, operation }) {
           DBParameterGroupArn: readArn('rds', 'pg:' + physical.FirstOpenPostgresParameters) }] }
       }
       if (action === 'describe-db-subnet-groups') {
-        if (!live('FirstOpenPostgresSubnetGroup')) throw providerError('DBSubnetGroupNotFound')
-        return { DBSubnetGroups: [{ DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup, VpcId: network.vpcId,
-          DBSubnetGroupArn: readArn('rds', 'subgrp:' + physical.FirstOpenPostgresSubnetGroup) }] }
+        if (input.DBSubnetGroupName && !live('FirstOpenPostgresSubnetGroup')) throw providerError('DBSubnetGroupNotFound')
+        const rows = live('FirstOpenPostgresSubnetGroup') ? [{ DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup, VpcId: network.vpcId,
+          DBSubnetGroupArn: readArn('rds', 'subgrp:' + physical.FirstOpenPostgresSubnetGroup),
+          Subnets: subnetData().filter(row => !row.MapPublicIpOnLaunch).map(row => ({ SubnetIdentifier: row.SubnetId })) }] : []
+        return { DBSubnetGroups: input.DBSubnetGroupName ? rows : [...rows, ...(preparedNetwork?.databaseGroups ?? [])] }
       }
       if (action === 'describe-db-snapshots') return { DBSnapshots: [] }
       if (action === 'describe-db-instance-automated-backups') return { DBInstanceAutomatedBackups: [] }
@@ -545,7 +609,7 @@ export async function createOfflineTransport({ config, scope, operation }) {
   let readers = Promise.resolve()
   async function connectControl(binding) {
     assert.deepEqual([binding.host, binding.database], [host, 'techlong_control'])
-    let tx, readOnly, explicitPath
+    let tx, readOnly, explicitPath, mutatedReleaseDdl
     const role = binding.role
     all.databaseReads++
     return {
@@ -553,13 +617,17 @@ export async function createOfflineTransport({ config, scope, operation }) {
         if (sql.startsWith('BEGIN')) {
           readOnly = sql.endsWith('READ ONLY')
           tx = structuredClone(current.controlSim ?? { writes: 0, roles: [] })
+          mutatedReleaseDdl = false
           return {}
         }
         if (sql.startsWith('SET LOCAL search_path = ')) {
           explicitPath = sql.split(';')[0].slice('SET LOCAL search_path = '.length).split(', ')
           return {}
         }
-        if (sql === 'ROLLBACK' || sql.startsWith('SET LOCAL')) return {}
+        if (sql === 'ROLLBACK' || sql.startsWith('SET LOCAL')) {
+          if (sql === 'ROLLBACK' && mutatedReleaseDdl) all.controlReleaseDdlMutationOutcome = 'rolled-back'
+          return {}
+        }
         if (sql.startsWith('SELECT pg_catalog.current_schema() AS schema')) {
           assert.deepEqual(explicitPath, ['public', 'pg_temp'])
           return { rows: [{ schema: explicitPath[0], first: explicitPath.includes('pg_catalog') ? explicitPath[0] : 'pg_catalog' }] }
@@ -571,6 +639,42 @@ export async function createOfflineTransport({ config, scope, operation }) {
         if (sql.startsWith('SELECT rolname')) return { rows: tx.roles.filter(row => args[0].includes(row.name)) }
         if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] }
         if (sql.startsWith('SELECT filename, checksum')) return { rows: tx.ledger }
+        if (sql.startsWith('SELECT\n  pg_catalog.to_regnamespace(\'deployment_release\')')) return { rows: [{
+          present: Boolean(tx.releaseDirectory), ownerExists: tx.roles.some(row => row.name === args[0]),
+          owner: tx.releaseDirectory?.owner, ownerRestricted: tx.roles.some(row => row.name === args[0] && !row.login),
+          noPublicSchema: tx.releaseDirectory?.noPublic, noPublicTables: tx.releaseDirectory?.noPublicTables,
+        }] }
+        if (sql.startsWith('SELECT c.relname AS relation, a.attname AS name, pg_catalog.format_type')) {
+          return { rows: Object.values(tx.releaseDirectory.tables).flatMap(row => row.columns) }
+        }
+        if (sql.startsWith('SELECT t.relname AS relation, c.conname AS name, c.contype AS kind')) {
+          return { rows: Object.values(tx.releaseDirectory.tables).flatMap(row => row.constraints) }
+        }
+        if (sql.includes('AS "webLimited"') && sql.includes('deployment_release.releases')) return { rows: [{ webLimited: true }] }
+        if (sql.includes('AS "paymentColumns"') && sql.includes('AS "retryRoutines"')) return { rows: [{
+          paymentColumns: tx.paymentRecovery ? 3 : 0, currentIndexes: tx.paymentRecovery ? 3 : 0,
+          retryRoutines: tx.paymentRecovery ? 2 : 0,
+        }] }
+        if (sql.includes('AS "claimColumns"') && sql.includes('AS "writerLimited"')) {
+          assert.match(sql, /has_column_privilege\(\$2,a\.attrelid,a\.attnum,'SELECT'\)/)
+          assert.equal(args[1], 'techlong_saas_first_open_writer')
+          const checked = JSON.parse(args[0])
+          const missing = checked.filter(({ relation, column }) => !tx.writerSelect?.[relation]?.includes(column))
+          const reads = all.controlWriterClaimAclReads ??= []
+          reads.push({ readOnly, checked: checked.map(({ relation, column }) => `${relation}.${column}`),
+            missing: missing.map(({ relation, column }) => `${relation}.${column}`) })
+          return { rows: [{ claimColumns: checked.length - missing.length, writerLimited: !tx.writerExecutionTableWrite }] }
+        }
+        if (sql.includes('AS "tenantNamespaceGuard"')) return { rows: [{ tenantNamespaceGuard: tx.tenantNamespaceGuard === args[0] }] }
+        if (/^select document \|\| jsonb_build_object\('status',\s*status\) (?:AS|as) result/.test(sql) ||
+          sql.startsWith("SELECT document || jsonb_build_object('status',status) AS result")) {
+          assert.ok(tx.releaseDirectory?.tables.releases, 'OFFLINE_CONTROL_RELEASE_TABLE_MISSING')
+          const [id, product, component, version, repository, manifest] = args
+          if (readOnly) all.controlIndependentReleaseReads = (all.controlIndependentReleaseReads ?? 0) + 1
+          return { rows: (tx.releases ?? []).filter(row => row.id === id || row.productId === product && row.component === component &&
+            (row.version === version || repository && row.status === 'ecr_verified' && row.image.repository === repository &&
+              row.image.manifestDigest === manifest)).map(result => ({ result })) }
+        }
         if (sql.startsWith('SELECT NOT EXISTS (') && sql.includes('public.first_open_executions e')) {
           return { rows: [{ ready: current.fault !== 'unresolved-legacy-execution' }] }
         }
@@ -664,11 +768,38 @@ export async function createOfflineTransport({ config, scope, operation }) {
         }
         assert.equal(readOnly, false, 'unexpected SQL in READ ONLY')
         if (sql === 'COMMIT') {
+          if (mutatedReleaseDdl) all.controlReleaseDdlMutationOutcome = 'committed'
           tx.writes++
           current.controlSim = tx
           readers = readers.then(save)
           await readers
           return { command: 'COMMIT' }
+        }
+        let submittedSql = sql
+        if (current.releaseDdlMutation && sql.startsWith('CREATE TABLE deployment_release.releases (')) {
+          const [original, replacement] = current.releaseDdlMutation
+          assert.equal(sql.split(original).length, 2, 'expected exactly one original constraint fragment')
+          submittedSql = sql.replace(original, replacement)
+          assert.notEqual(submittedSql, sql, 'fixture did not change the submitted DDL')
+          mutatedReleaseDdl = true
+          all.controlReleaseDdlMutationOutcome = 'submitted'
+        }
+        modelControlReleaseAndGrants(tx, submittedSql, current.fault)
+        if (sql.startsWith('insert into deployment_release.releases(')) {
+          assert.equal(role, 'techlongadmin')
+          assert.ok(tx.releaseDirectory?.tables.releases, 'OFFLINE_CONTROL_RELEASE_TABLE_MISSING')
+          assert.ok(tx.roles.some(actor => actor.name === 'deployment_release_owner' && !actor.login))
+          const [id, product, component, version, document] = args
+          const record = JSON.parse(document)
+          assert.deepEqual([record.id, record.productId, record.component, record.version, record.status],
+            [id, product, component, version, 'ecr_verified'])
+          tx.releases ??= []
+          if (tx.releases.some(row => row.id === id || row.productId === product && row.component === component && row.version === version)) {
+            return { rows: [] }
+          }
+          tx.releases.push(record)
+          tx.releaseWrites = (tx.releaseWrites ?? 0) + 1
+          return { rows: [{ result: record }] }
         }
         if (/^CREATE TABLE users\s*\(/m.test(sql)) {
           tx.tables = modelControlBaselineTables(sql, explicitPath)
@@ -716,11 +847,6 @@ export async function createOfflineTransport({ config, scope, operation }) {
           assert.ok(!tx.ledger.some(row => row.filename === args[0]))
           tx.ledger.push({ filename: args[0], checksum: args[1] })
         }
-        if (sql.startsWith('CREATE ROLE "techlong_saas_control_migrator"')) tx.roles = [
-          { name: 'techlong_saas_control_migrator', login: false, oid: '17734' },
-          { name: 'techlong_platform_web_acceptance_v1', login: true, oid: '17808' },
-          { name: 'techlong_sandbox_first_purchase_webhook', login: true, oid: '17809' },
-        ]
         if (sql.startsWith('CREATE TABLE public.deployment_first_open_resource_bindings')) tx.resourceMigration = true
         if (sql.startsWith('CREATE FUNCTION public.persist_first_open_resource_binding')) tx.resourceBindingRoutine = true
         if (sql.includes('CREATE TRIGGER first_open_execution_approval_snapshot_immutable')) tx.approvalSnapshot = true
@@ -731,6 +857,12 @@ export async function createOfflineTransport({ config, scope, operation }) {
         if (sql.includes('CREATE TABLE public.deployment_tenant_retirements')) tx.tenantRetirements = true
         if (sql.includes('CREATE TABLE public.deployment_failed_tenant_retirements')) {
           tx.failedTenantRetirementGuard = migrationChecksum(sql.split('$failed_tenant_guard$')[1])
+        }
+        if (sql.includes('CREATE FUNCTION public.reopen_first_open_payment_approval')) tx.paymentRecovery = true
+        if (sql.includes('CREATE FUNCTION public.guard_first_open_tenant_namespace')) {
+          assert.match(sql, /CREATE TRIGGER first_open_tenant_namespace_guard\s+BEFORE INSERT OR UPDATE OF environment_id, cell_key, generation, secret_name, runtime_secret_ref/)
+          assert.match(sql, /NEW\.secret_name \|\| '\/g' \|\| NEW\.generation::text \|\| '-'/)
+          tx.tenantNamespaceGuard = migrationChecksum(sql.split('$tenant_namespace$')[1])
         }
         if (sql.startsWith('CREATE ROLE techlong_platform_first_purchase_definer')) {
           assert.ok(!tx.purchase?.owner)
@@ -759,15 +891,12 @@ export async function createOfflineTransport({ config, scope, operation }) {
           assert.ok(name && role)
           Object.assign(tx.purchase.routines[name], { revoked: true, role })
         }
-        if (sql.startsWith('CREATE ROLE "techlong_saas_first_open_')) {
-          const name = sql.split('"')[1]
-          tx.roles.push({ name, login: false, oid: String(17900 + tx.roles.length) })
-        }
         if (sql.startsWith('ALTER ROLE') && sql.includes('PASSWORD')) {
           assert.match(sql, /SCRAM-SHA-256\$4096:/)
           assert.doesNotMatch(sql, /synthetic-fixture-only-password/)
           const actor = tx.roles.find(candidate => candidate.name === sql.split('"')[1])
-          if (actor) actor.login = true
+          assert.ok(actor, 'OFFLINE_CONTROL_ALTER_ROLE_MISSING')
+          actor.login = true
         }
         if (sql.startsWith('INSERT INTO public.users')) tx.user = { id: args[0], email: args[1] }
         if (sql.startsWith('INSERT INTO public.subscription_purchase_orders')) {
@@ -792,6 +921,108 @@ export async function createOfflineTransport({ config, scope, operation }) {
   return { request, fetch, readDatabase, connectControl, now, acceptanceToken, sessionCookie,
     sleep: async () => { throw Error('UNEXPECTED_OFFLINE_POLL') } }
 }
+function modelControlReleaseAndGrants(tx, sql, fault) {
+  const modelTables = tx.modelTables ??= []
+  const present = name => modelTables.includes(name.includes('.') ? name : 'public.' + name)
+  const add = name => { if (!modelTables.includes(name)) modelTables.push(name) }
+  const unquote = value => value.replaceAll('"', '')
+  if (fault === 'p0-control-release-missing' && /CREATE SCHEMA deployment_release|CREATE TABLE deployment_release/.test(sql)) return
+  if (/CREATE SCHEMA deployment_release AUTHORIZATION deployment_release_owner/.test(sql)) {
+    assert.equal(tx.releaseDirectory, undefined)
+    tx.releaseDirectory = { owner: 'deployment_release_owner',
+      noPublic: sql.includes('REVOKE ALL ON SCHEMA deployment_release FROM PUBLIC'), tables: {} }
+  }
+  if (tx.releaseDirectory && sql.startsWith('REVOKE ALL ON ALL TABLES IN SCHEMA deployment_release FROM PUBLIC')) {
+    tx.releaseDirectory.noPublicTables = true
+  }
+  const events = sql.matchAll(/(?:^|[;\n])[ \t]*(?:CREATE ROLE ([\w"]+)|CREATE TABLE ([\w".]+)\s*\(|GRANT ([\s\S]+?)\s+TO\s+([^;\n]+))/g)
+  for (const [, role, table, grant, grantees] of events) {
+    if (role) {
+      const name = unquote(role)
+      if (fault === 'p0-control-role-order' && name === 'techlong_saas_first_open_writer') continue
+      assert.ok(!tx.roles.some(row => row.name === name), 'OFFLINE_CONTROL_ROLE_EXISTS')
+      const fixed = { techlong_saas_control_migrator: '17734', techlong_platform_web_acceptance_v1: '17808',
+        techlong_sandbox_first_purchase_webhook: '17809' }[name]
+      tx.roles.push({ name, login: false, oid: fixed ?? String(17900 + tx.roles.length) })
+    }
+    if (table) add(unquote(table).includes('.') ? unquote(table) : 'public.' + unquote(table))
+    if (!grant) continue
+    for (const raw of grantees.split(/\s+WITH\s+/i)[0].split(',')) {
+      const name = unquote(raw.trim())
+      if (!['SESSION_USER', 'PUBLIC', 'techlongadmin'].includes(name) && !tx.roles.some(row => row.name === name)) {
+        throw Error('OFFLINE_CONTROL_GRANT_ROLE_MISSING')
+      }
+    }
+    const schemaGrant = /\s+ON\s+SCHEMA\s+(.+)$/.exec(grant)?.[1]
+    if (schemaGrant && !schemaGrant.split(',').every(raw => {
+      const name = unquote(raw.trim())
+      return name === 'public' || name === 'deployment_release' && tx.releaseDirectory ||
+        name === 'platform_first_purchase' && tx.purchase?.schema
+    })) throw Error('OFFLINE_CONTROL_GRANT_SCHEMA_MISSING')
+    const relationList = /\s+ON\s+(?:TABLE\s+)?((?:public\.|deployment_release\.)[\s\S]+)$/.exec(grant)?.[1]
+    if (relationList && !relationList.split(',').every(raw => present(unquote(raw.trim())))) {
+      throw Error('OFFLINE_CONTROL_GRANT_RELATION_MISSING')
+    }
+    if (relationList && grantees.includes('techlong_saas_first_open_writer')) {
+      const cols = /SELECT \(([^)]+)\)/.exec(grant)?.[1]?.split(/,\s*/) ?? []
+      const missing = fault === 'p0-control-writer-column' ? 'approved_scope' :
+        /^p0-control-writer-column:([a-z_][a-z0-9_]*)$/.exec(fault ?? '')?.[1]
+      const allowed = relationList === 'public.first_open_executions' ? cols.filter(name => name !== missing) : cols
+      const read = tx.writerSelect ??= {}
+      read[relationList] = [...new Set([...(read[relationList] ?? []), ...allowed])].sort()
+      if (relationList === 'public.first_open_executions' && /^INSERT\s+ON|^UPDATE\s+ON|^DELETE\s+ON/.test(grant)) {
+        tx.writerExecutionTableWrite = true
+      }
+    }
+  }
+  if (sql.includes('CREATE TABLE deployment_release.releases (')) {
+    assert.ok(tx.releaseDirectory, 'OFFLINE_CONTROL_RELEASE_SCHEMA_MISSING')
+    const declaredConstraints = []
+    const observedConstraints = pg16ReleaseConstraints()
+    // Keep quoted values, operators and grouping intact. Only discard whitespace between tokens.
+    const tokens = value => value.match(/'(?:''|[^'])*'|\w+|->>|::|>=|<=|<>|!=|\S/g)?.join(' ')
+    const checkExpressions = new Map(pg16ReleaseConstraints({ expression: 'source' })
+      .filter(row => row.kind === 'c').map(({ relation, name, definition }) => [`${relation}:${name}`, tokens(definition)]))
+    for (const [, relation, body] of sql.matchAll(/CREATE TABLE deployment_release\.(\w+) \(([\s\S]*?)\n\);/g)) {
+      const columns = []
+      const declare = (name, kind) => declaredConstraints.push(`${relation}:${name}:${kind}`)
+      for (const entry of body.split(/,\n(?=  \w)/)) {
+        const item = entry.trim()
+        const field = /^(\w+) (text|jsonb|bigint|integer|timestamptz)\b([\s\S]*)$/u.exec(item)
+        if (!field) {
+          const unique = /^UNIQUE \(([^)]+)\)$/.exec(item)
+          assert.ok(unique, 'OFFLINE_CONTROL_RELEASE_DDL_SHAPE')
+          declare(relation + '_' + unique[1].replaceAll(', ', '_') + '_key', 'u')
+          continue
+        }
+        const [, name, type, tail] = field
+        const rawDefault = /DEFAULT (.*?)(?: CHECK|$)/.exec(tail)?.[1] ?? null
+        const initial = rawDefault?.startsWith("'") ? rawDefault + '::' + type : rawDefault
+        columns.push({ relation, name, type: type === 'timestamptz' ? 'timestamp with time zone' : type,
+          owner: tx.releaseDirectory.owner, required: /PRIMARY KEY|NOT NULL/.test(tail), identity: '', generated: '',
+          initial, rls: false })
+        if (tail.includes('PRIMARY KEY')) declare(relation + '_pkey', 'p')
+        if (/\bCHECK\s*\(/.test(tail)) {
+          const explicit = /\bCONSTRAINT (\w+) CHECK\b/.exec(tail)?.[1]
+          if (['document', 'binding'].includes(name)) assert.ok(explicit, 'OFFLINE_CONTROL_RELEASE_CHECK_MUST_BE_NAMED')
+          const constraint = explicit ?? `${relation}_${name}_check`
+          const expression = /\bCHECK\s*(\([\s\S]*\))$/.exec(tail)?.[1]
+          if (!expression || tokens(expression) !== checkExpressions.get(`${relation}:${constraint}`)) {
+            throw Error('OFFLINE_CONTROL_RELEASE_CHECK_EXPRESSION')
+          }
+          declare(constraint, 'c')
+        }
+        if (/REFERENCES deployment_release\.\w+\(\w+\)/.test(tail)) declare(relation + '_' + name + '_fkey', 'f')
+      }
+      tx.releaseDirectory.tables[relation] = { columns, constraints: observedConstraints.filter(row => row.relation === relation) }
+    }
+    if (sql.includes('ADD CONSTRAINT active_request_fk')) declaredConstraints.push('instance_state:active_request_fk:f')
+    assert.deepEqual(declaredConstraints.sort(), observedConstraints.map(({ relation, name, kind }) => `${relation}:${name}:${kind}`).sort())
+  }
+  if (/CREATE TRIGGER (?:instance_release_retirement_fence|failed_tenant_release_fence)/.test(sql) &&
+    !present('deployment_release.instance_state')) throw Error('OFFLINE_CONTROL_RELEASE_TABLE_MISSING')
+}
+
 export function modelControlBaselineTables(sql, explicitSearchPath) {
   // The default creation namespace is PostgreSQL's first explicit search-path entry.
   const [schema] = explicitSearchPath

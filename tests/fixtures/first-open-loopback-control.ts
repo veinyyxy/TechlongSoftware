@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { fork, type ChildProcess } from "node:child_process";
 import { createHmac, generateKeyPairSync, randomBytes, randomUUID, verify, X509Certificate } from "node:crypto";
-import { createServer, request } from "node:https";
+import { createServer, request, type RequestOptions } from "node:https";
+import type { IncomingMessage } from "node:http";
 import { once } from "node:events";
 import { checkServerIdentity } from "node:tls";
 import { fileURLToPath } from "node:url";
@@ -30,6 +31,7 @@ export type FirstOpenSurvivingTenantFork = {
   start(spec: EndpointSpec): Promise<number>;
   bind(fence: TenantExternalOperationFence): Promise<boolean>;
   inspect(): Promise<FormalTenantDatabaseProof>;
+  technical?(path: "/health" | "/ready", signal: AbortSignal): Promise<number>;
 };
 
 function awaitTenantMessage<T>(process: ChildProcess, select: (message: unknown) => T | undefined): Promise<T> {
@@ -131,8 +133,11 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
   runtimeTls?: { management_tls_certificate: string; management_tls_private_key: string };
   surviving?: FirstOpenSurvivingTenantFork;
   readiness?: PublicReadiness;
+  signingKeys?: { signingPublicKeyPem: string; signingPrivateKeyPem: string };
 }): Promise<{
   createClient(): MtlsSaaSControlClient;
+  transport: SaaSControlTransport;
+  technical(path: "/health" | "/ready", signal: AbortSignal): Promise<number>;
   certificateFingerprintSha256: string;
   formalTenantDatabaseProof?: FormalTenantDatabaseProof;
   requests: string[];
@@ -141,14 +146,19 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
   const certificate = input.runtimeTls ?? await generateTenantManagementTls(input.hostname, { opensslPath: process.env.TEST_OPENSSL_EXECUTABLE });
   const { management_tls_certificate: certificatePem, management_tls_private_key: privateKeyPem } = certificate;
   const leaf = new X509Certificate(certificatePem);
-  const jwt = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const jwtPrivateKeyPem = jwt.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-  const jwtPublicKeyPem = jwt.publicKey.export({ format: "pem", type: "spki" }).toString();
+  const { signingPrivateKeyPem: jwtPrivateKeyPem, signingPublicKeyPem: jwtPublicKeyPem } = input.signingKeys ?? (() => {
+    const jwt = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    return {
+      signingPrivateKeyPem: jwt.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+      signingPublicKeyPem: jwt.publicKey.export({ format: "pem", type: "spki" }).toString(),
+    };
+  })();
   const issuer = `https://${input.platformHostname}`;
   const tokenProvider = loopbackToken(input, jwtPrivateKeyPem);
   const requests: string[] = [];
   const tenantBackendRoot = process.env.TEST_TENANT_BACKEND_ROOT;
   let formalTenant: ChildProcess | undefined;
+  let formalPublicPort: number | undefined;
   let formalTenantDatabaseProof: FormalTenantDatabaseProof | undefined;
   let configurationHash: string | null = null;
   let idempotencyKey: string | undefined;
@@ -164,7 +174,7 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
       assert.equal(claims.instance_id, input.instanceId);
       assert.equal(claims.scope, "speedfeast:control");
       assert.ok(claims.exp > Math.floor(Date.now() / 1000));
-      assert.ok(verify("RSA-SHA256", Buffer.from(`${encodedHeader}.${payload}`), jwt.publicKey, Buffer.from(signature, "base64url")));
+      assert.ok(verify("RSA-SHA256", Buffer.from(`${encodedHeader}.${payload}`), jwtPublicKeyPem, Buffer.from(signature, "base64url")));
       const fence = { external_operation_epoch: Number(req.headers["x-techlong-external-operation-epoch"]),
         external_operation_intent: req.headers["x-techlong-external-operation-intent"],
         external_operation_marker: req.headers["x-techlong-external-operation-marker"],
@@ -203,8 +213,11 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
         certificatePem, privateKeyPem, jwtPublicKeyPem, jwtPrivateKeyPem });
     }
     if (tenantBackendRoot) {
-      formalTenant = formalServer(input, certificatePem, privateKeyPem, jwtPublicKeyPem);
-      return (await listenInfo(formalTenant)).port;
+      formalTenant = formalServer(input, certificatePem, privateKeyPem, jwtPublicKeyPem,
+        input.readiness && { ...input.readiness, hmac: randomBytes(32).toString("hex") });
+      const listening = await listenInfo(formalTenant);
+      formalPublicPort = listening.publicPort;
+      return listening.port;
     }
     // The platform-only test suites do not install the tenant repository.
     server.listen(0, "127.0.0.1");
@@ -224,7 +237,12 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
     return { status: result.status, body: JSON.parse(result.body) };
   } };
   const createClient = () => loopbackClient(input, transport, tokenProvider);
-  return { createClient, certificateFingerprintSha256: leaf.fingerprint256.replaceAll(":", "").toLowerCase(), requests,
+  return { createClient, transport, certificateFingerprintSha256: leaf.fingerprint256.replaceAll(":", "").toLowerCase(), requests,
+    async technical(path, signal) {
+      if (input.surviving?.technical) return input.surviving.technical(path, signal);
+      assert.ok(formalPublicPort);
+      return (await httpsLoopback(input.hostname, certificatePem, formalPublicPort, path, "GET", { host: input.hostname }, undefined, signal)).status;
+    },
     get formalTenantDatabaseProof() { return formalTenantDatabaseProof; },
     async close() {
       if (endpoint && input.surviving) formalTenantDatabaseProof = await input.surviving.inspect();
@@ -243,7 +261,7 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
 /** Keep the original tenant process and the committed SQL double under the local test parent. */
 export function createSurvivingTenantEndpoints() {
   type Endpoint = { spec: EndpointSpec; child: ChildProcess; port: number; publicPort: number;
-    fence?: TenantExternalOperationFence; closed: boolean; buyerHmac: string };
+    fence?: TenantExternalOperationFence; closed: boolean; buyerHmac: string; privateCertificatePem: string };
   const tenants = new Map<string, Endpoint>();
   function get(executionId: string) {
     const tenant = tenants.get(executionId);
@@ -252,7 +270,8 @@ export function createSurvivingTenantEndpoints() {
   }
   function send(tenant: Endpoint, port: number, path: string, signal: AbortSignal, method = "GET",
     headers: Record<string, string> = { host: tenant.spec.hostname }, body?: string) {
-    return httpsLoopback(tenant.spec.hostname, tenant.spec.certificatePem, port, path, method, headers, body, signal);
+    const certificatePem = port === tenant.port ? tenant.privateCertificatePem : tenant.spec.certificatePem;
+    return httpsLoopback(tenant.spec.hostname, certificatePem, port, path, method, headers, body, signal);
   }
   async function close(executionId: string) {
     const tenant = get(executionId);
@@ -274,7 +293,7 @@ export function createSurvivingTenantEndpoints() {
         const { port, publicPort, pid } = await listenInfo(child);
         assert.ok(publicPort && publicPort !== port);
         assert.equal(pid, child.pid);
-        tenants.set(executionId, { spec, child, port, publicPort, closed: false, buyerHmac });
+        tenants.set(executionId, { spec, child, port, publicPort, closed: false, buyerHmac, privateCertificatePem: spec.certificatePem });
         return port;
       } catch (error) {
         child.kill();
@@ -290,7 +309,63 @@ export function createSurvivingTenantEndpoints() {
       return true;
     },
     inspect(executionId: string) { return databaseProof(get(executionId).child, "proof"); },
+    async technical(executionId: string, path: "/health" | "/ready") {
+      const tenant = get(executionId);
+      assert.ok(path === "/health" || path === "/ready");
+      return (await send(tenant, tenant.publicPort, path, AbortSignal.timeout(8_000))).status;
+    },
     certificate(executionId: string) { return get(executionId).spec.certificatePem; },
+    initialManagementTls(executionId: string) {
+      const { spec: { certificatePem, privateKeyPem } } = get(executionId);
+      return { management_tls_certificate: certificatePem, management_tls_private_key: privateKeyPem };
+    },
+    async deployManagementTls(executionId: string, material: { management_tls_certificate: string; management_tls_private_key: string }) {
+      const tenant = get(executionId);
+      assert.ok(!tenant.closed);
+      const { management_tls_certificate: certificatePem, management_tls_private_key: privateKeyPem } = material;
+      const reply = awaitTenantMessage(tenant.child, value =>
+        (value as { kind: string }).kind === 'management-tls-rotated' ? true : undefined);
+      tenant.child.send({ kind: 'rotate-management-tls', certificatePem, privateKeyPem });
+      assert.equal(await reply, true);
+      tenant.privateCertificatePem = certificatePem;
+    },
+    async setManagementReadUnavailable(executionId: string, unavailable: boolean) {
+      const tenant = get(executionId);
+      assert.ok(!tenant.closed);
+      const reply = awaitTenantMessage(tenant.child, value =>
+        (value as { kind: string }).kind === "management-read-availability-set" ? true : undefined);
+      tenant.child.send({ kind: "set-management-read-unavailable", unavailable });
+      assert.equal(await reply, true);
+    },
+    rotationVerificationPorts(executionId: string, privateIp: string, observeStatus: (status: number) => void) {
+      const tenant = get(executionId);
+      assert.ok(!tenant.closed);
+      const { spec, port } = tenant;
+      return {
+        tokenProvider: loopbackToken(spec, spec.jwtPrivateKeyPem),
+        configurationHash: spec.readiness.configurationHash,
+        request(options: RequestOptions, receive: (response: IncomingMessage) => void) {
+          assert.equal(options.hostname, privateIp);
+          assert.equal(options.servername, spec.hostname);
+          assert.equal(options.port, 9443);
+          assert.equal(options.rejectUnauthorized, true);
+          assert.equal(options.method, "GET");
+          assert.equal(options.path, "/api/saas/control");
+          return request({ ...options, hostname: "127.0.0.1", port }, response => {
+            assert.equal(response.socket.remoteAddress, "127.0.0.1");
+            // Model only the VPC address at the local network boundary.
+            Object.defineProperty(response.socket, "remoteAddress", { value: privateIp });
+            observeStatus(response.statusCode ?? 0);
+            receive(response);
+          });
+        },
+      };
+    },
+    async assertStaleManagementPinRejected(executionId: string) {
+      const { spec, port } = get(executionId);
+      await assert.rejects(httpsLoopback(spec.hostname, spec.certificatePem, port, '/api/saas/control', 'GET',
+        { host: spec.hostname }, undefined, AbortSignal.timeout(8_000)), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
+    },
     async probe(executionId: string) {
       const tenant = get(executionId);
       const { spec, fence, child, port, publicPort } = tenant;

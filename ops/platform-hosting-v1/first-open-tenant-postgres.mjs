@@ -193,6 +193,35 @@ async function isEmpty(client, emptySql) {
   return String(empty?.objects) === "0" && String(empty?.closed_public_schema) === "1";
 }
 
+function tenantCatalogClient(client, verifiedOwner) {
+  // The reviewed baseline was installed under cell_admin. SQL restored with
+  // --no-owner runs as this tenant's independently verified management owner.
+  const archivedOwner = "cell_admin";
+  const role = value => {
+    if (value === archivedOwner) fail("TENANT_POSTGRES_BASELINE_CATALOG");
+    return value === verifiedOwner ? archivedOwner : value;
+  };
+  return {
+    async query(sql) {
+      const result = await client.query(sql);
+      const row = result.rows[0];
+      if (!row?.identity || result.rows.length !== 1) return result;
+      const identity = { ...row.identity };
+      for (const key of ["schemas", "relations", "functions", "extensions", "types", "eventTriggers"]) {
+        if (!Array.isArray(identity[key])) fail("TENANT_POSTGRES_BASELINE_CATALOG");
+        identity[key] = identity[key].map(entry => {
+          const named = { ...entry, owner: role(entry.owner) };
+          if (Array.isArray(entry.acl)) named.acl = entry.acl.map(acl => ({
+            ...acl, grantee: role(acl.grantee), grantor: role(acl.grantor),
+          }));
+          return named;
+        });
+      }
+      return { ...result, rows: [{ ...row, identity }] };
+    },
+  };
+}
+
 async function verifyMigrations(client) {
   const migrated = (await client.query(`SELECT
     (SELECT count(*) FROM public.saas_instances WHERE singleton_key AND external_instance_id IS NULL
@@ -334,7 +363,8 @@ export function createTenantPostgresAdapter({ target: input, localPassword, loca
           pgRestorePath, workspace });
         await client.query(baseline.restoreSql);
         await client.query(baseline.verificationSql);
-        if (await programs.baselineCatalogIdentity(client, signal) !== pins.catalogSha256) fail("TENANT_POSTGRES_BASELINE_CATALOG");
+        const catalogClient = target.shared ? tenantCatalogClient(client, identity.owner) : client;
+        if (await programs.baselineCatalogIdentity(catalogClient, signal) !== pins.catalogSha256) fail("TENANT_POSTGRES_BASELINE_CATALOG");
         await client.query("SET LOCAL search_path = pg_catalog, public");
         for (const migration of programs.loadSaasPrograms()) await client.query(migration.sql);
         await verifyMigrations(client);

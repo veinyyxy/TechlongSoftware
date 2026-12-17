@@ -43,7 +43,7 @@ function scopedTags(environment: FirstOpenEnvironmentScope, fence: TenantExterna
 
 /** The same task role is restricted to one admitted namespace on its scoped session. */
 export async function assumeFirstOpenOrderSession(input: FirstOpenOrderSessionInput,
-  { now = Date.now, client }: { now?: () => number; client?: Pick<STSClient, "send"> } = {}): Promise<FirstOpenRuntimeIdentity> {
+  { now = Date.now, client, policy }: { now?: () => number; client?: Pick<STSClient, "send">; policy?: string } = {}): Promise<FirstOpenRuntimeIdentity> {
   const { environment, executionId, fence, identity, signal, writeBefore } = input;
   signal.throwIfAborted();
   const duration = Math.min(3_600, Math.floor((writeBefore - now()) / 1000));
@@ -54,7 +54,7 @@ export async function assumeFirstOpenOrderSession(input: FirstOpenOrderSessionIn
     requestHandler: createFirstOpenHttpsHandler(endpoint, "official", environment.region), maxAttempts: 1 });
   const tags = scopedTags(environment, fence);
   const result = await sts.send(new AssumeRoleCommand({ RoleArn: identity.roleArn, RoleSessionName: executionId,
-    DurationSeconds: duration, Tags: tags }), { abortSignal: signal });
+    DurationSeconds: duration, Tags: tags, ...(policy === undefined ? {} : { Policy: policy }) }), { abortSignal: signal });
   signal.throwIfAborted();
   const sessionArn = result.AssumedRoleUser?.Arn;
   const { AccessKeyId, SecretAccessKey, SessionToken, Expiration } = result.Credentials ?? {};

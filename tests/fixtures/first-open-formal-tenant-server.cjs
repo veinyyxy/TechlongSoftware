@@ -14,9 +14,16 @@ const requireTenant = createRequire(path.join(path.resolve(process.argv[2]), 'pa
 const database = tenantPostgresDouble();
 const pgsqlFile = requireTenant.resolve('./db/pgsql.js');
 assert.equal(require.cache[pgsqlFile], undefined);
+let managementReadUnavailable = false;
+const pool = { ...database.pool, async query(statement, values) {
+  if (managementReadUnavailable && typeof statement === 'string' && statement.includes('LEFT JOIN public.saas_licenses')) {
+    throw Object.assign(Error('Section 8 simulated management database read unavailable'), { statusCode: 503 });
+  }
+  return database.pool.query(statement, values);
+} };
 require.cache[pgsqlFile] = {
   id: pgsqlFile, filename: pgsqlFile, loaded: true,
-  exports: { pool: database.pool, query: database.pool.query },
+  exports: { pool, query: pool.query },
 };
 
 function buyerApp() {
@@ -79,11 +86,22 @@ process.on('message', command => {
     process.send({ kind: 'proof', proof: database.proof() });
     return;
   }
+  if (command?.kind === 'rotate-management-tls') {
+    server.setSecureContext({ key: command.privateKeyPem, cert: command.certificatePem, minVersion: 'TLSv1.3' });
+    process.send({ kind: 'management-tls-rotated' });
+    return;
+  }
+  if (command?.kind === 'set-management-read-unavailable') {
+    assert.equal(typeof command.unavailable, 'boolean');
+    managementReadUnavailable = command.unavailable;
+    process.send({ kind: 'management-read-availability-set' });
+    return;
+  }
   assert.equal(command, 'close');
   Promise.all(listeners.map(listener => new Promise((resolve, reject) => {
     listener.close(error => error ? reject(error) : resolve());
   }))).then(() => {
-    process.send({ kind: 'closed', proof: database.proof() }, () => process.disconnect());
+    process.send({ kind: 'closed', proof: database.proof() });
   }).catch(error => { throw error; });
 });
 process.once('disconnect', () => { for (const listener of listeners) if (listener.listening) listener.close(); });

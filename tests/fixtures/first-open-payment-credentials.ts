@@ -4,6 +4,7 @@ import type { FirstOpenEnvironmentScope } from "../../ops/platform-hosting-v1/fi
 
 export type PaymentPin = { arn: string; versionId: string };
 export type PaymentValue = { ARN?: string; VersionId?: string; SecretString?: string };
+export type PaymentMetadata = { ARN?: string; Tags?: { Key: string; Value: string }[]; VersionIdsToStages?: Record<string, string[]> };
 type TenantTls = { management_tls_certificate: string; management_tls_private_key: string };
 
 class Command { input: Record<string, unknown>; constructor(input: Record<string, unknown>) { this.input = input; } }
@@ -15,6 +16,9 @@ class GetCallerIdentity { constructor(input: Record<string, unknown>) { assert.d
 /** Store runtime material only in the same child and forward only payment request coordinates. */
 export function firstOpenPaymentCredentialsFixture(input: { environment: FirstOpenEnvironmentScope;
   bootstrap: PaymentPin; runtimeArn: string; readPayment(pin: PaymentPin): Promise<PaymentValue>;
+  readPaymentMetadata(pin: PaymentPin): Promise<PaymentMetadata>;
+  paymentMode: "test" | "live";
+  bootstrapSeed?: PaymentPin; bootstrapRole?: string;
   onTls(pair: TenantTls): Promise<void> }) {
   const { environment, bootstrap, runtimeArn } = input;
   const runtimeName = runtimeArn.split(":secret:")[1].slice(0, -7);
@@ -54,14 +58,25 @@ export function firstOpenPaymentCredentialsFixture(input: { environment: FirstOp
   };
   return {
     sdk, readCaller,
-    async readSecret(pin: PaymentPin) {
-      if (pin.arn === bootstrap.arn) {
-        assert.equal(pin.versionId, bootstrap.versionId);
+    async readPaymentMetadata(pin: PaymentPin) {
+      return { $metadata: {}, ...await input.readPaymentMetadata(pin) };
+    },
+    runtimeValue(pin: PaymentPin) {
+      assert.deepEqual(pin, { arn: runtimeArn, versionId: runtime?.versionId });
+      assert.ok(runtime);
+      return runtime.value;
+    },
+    async readSecret({ arn, versionId, versionStage }: PaymentPin & { versionStage?: "AWSCURRENT" }) {
+      const pin = { arn, versionId };
+      if (pin.arn === bootstrap.arn || pin.arn === input.bootstrapSeed?.arn) {
+        assert.equal(versionStage, undefined);
+        assert.equal(pin.versionId, pin.arn === bootstrap.arn ? bootstrap.versionId : input.bootstrapSeed?.versionId);
         return { ARN: pin.arn, VersionId: pin.versionId, SecretString: JSON.stringify({
-          database_url: `postgresql://first_open_bootstrap:fixture-bootstrap@${environment.rds.host}:5432/techlong_control?sslmode=verify-full`,
+          database_url: `postgresql://${input.bootstrapRole ?? "first_open_bootstrap"}:fixture-bootstrap@${environment.rds.host}:5432/techlong_control?sslmode=verify-full`,
           bootstrap_seed: Buffer.alloc(32, 0x45).toString("base64url"),
         }) };
       }
+      assert.equal(versionStage, input.paymentMode === "live" ? "AWSCURRENT" : undefined);
       paymentReadCount++;
       const value = await input.readPayment(pin);
       if (value?.ARN === pin.arn && value.VersionId === pin.versionId && typeof value.SecretString === "string") {

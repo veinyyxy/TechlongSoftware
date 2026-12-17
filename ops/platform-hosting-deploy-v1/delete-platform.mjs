@@ -86,7 +86,7 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
         if (protectedResource?.(item.physicalId) && item.action !== 'retain' && !prepared?.isPrepared(item)) {
           result.blockers.push({ id: item.id, code: 'SHARED_RESOURCE_MUST_BE_RETAINED' })
         }
-        if (!nonWriting.has(item.action) && !supportsDirect(item) && !supportsDeleteAsset(item.kind, item.action)) {
+        if (!nonWriting.has(item.action) && !prepared?.handlesRemoval(item) && !supportsDirect(item) && !supportsDeleteAsset(item.kind, item.action)) {
           result.blockers.push({ id: item.id, code: 'EXACT_RESOURCE_ADAPTER_UNSUPPORTED' })
         }
       }
@@ -105,6 +105,7 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
       return resources.observe(item)
     },
     async remove(item, options) {
+      if (prepared?.handlesRemoval(item)) return prepared.remove(item, options)
       if (prepared?.isPrepared(item)) await prepared.guardRemove(item)
       if (supportsDirect(item)) return resources.remove(item, options)
       requireState(supportsDeleteAsset(item.kind, item.action), 'EXACT_RESOURCE_ADAPTER_UNSUPPORTED')

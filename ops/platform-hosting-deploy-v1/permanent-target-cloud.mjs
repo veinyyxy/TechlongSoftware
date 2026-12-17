@@ -85,7 +85,10 @@ export async function targetNetwork(request, target, stack, { verifyOwnedNetwork
     row.ZoneName === zone && row.RegionName === scope.region && row.State === 'available' && row.ZoneType === 'availability-zone')),
   'AVAILABILITY_ZONES_UNAVAILABLE')
   const tables = routeTables.RouteTables
-  requireState([tables, subnets.Subnets, endpoints.VpcEndpoints].every(Array.isArray), 'VPC_RESOURCE_INVENTORY')
+  requireState([tables, subnets.Subnets, endpoints.VpcEndpoints].every(Array.isArray) &&
+    subnets.Subnets.every(row => row.VpcId === vpcId && ec2Id('subnet', row.SubnetId)), 'VPC_RESOURCE_INVENTORY')
+  const associatedVpcCidrs = (vpc.CidrBlockAssociationSet ?? []).filter(row => row.CidrBlockState?.State === 'associated' &&
+    row.CidrBlock !== vpcCidr).map(row => row.CidrBlock).sort()
   const appTableId = network.applicationRouteTableId ?? binding('FirstOpenSharedApplicationRouteTable')
   const checkedAppTableId = verifyOwnedNetwork ? appTableId : network.applicationRouteTableId
   const dbTableId = verifyOwnedNetwork ? binding('FirstOpenSharedRdsRouteTable') : undefined
@@ -117,6 +120,7 @@ export async function targetNetwork(request, target, stack, { verifyOwnedNetwork
   const blockers = []
   const gatewayEndpoints = gatewayBindings(network, scope, endpoints.VpcEndpoints, appTableId, stack, blockers)
   return { network: { ...network, dnsSupport: true, dnsHostnames: true, gatewayEndpoints,
+    ...(associatedVpcCidrs.length > 0 && { associatedVpcCidrs }),
     existingSubnets: subnets.Subnets.filter(row => !ownedSubnets.has(row.SubnetId)).map(row =>
       ({ id: row.SubnetId, availabilityZone: row.AvailabilityZone, cidrBlock: row.CidrBlock })).sort((a, b) => a.id.localeCompare(b.id)) },
   blockers, ownership: { vpcId, internetGatewayId, externalApplicationRouteTable: network.applicationRouteTableId ?? null,
@@ -203,15 +207,22 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
 }
 
 export async function checkSharedDeletionResources(request, target, platformStack, preparedExclusive = []) {
+  const { vpcId, internetGatewayId, applicationRouteTableId, gatewayEndpoints } = target.network
+  const preparedNetwork = preparedExclusive.includes('vpc') && preparedExclusive.includes('internetGateway') &&
+    !applicationRouteTableId && Object.keys(gatewayEndpoints ?? {}).length === 0
   const selected = ['coordination', 'network', 'certificate', 'hostedZone', 'kms', 'repository',
-    'platformRole', 'cellRole', 'webExecutionRole'].filter(key => !preparedExclusive.includes(key))
+    'platformRole', 'cellRole', 'webExecutionRole'].filter(key => !preparedExclusive.includes(key) &&
+      (key !== 'network' || platformStack || !preparedNetwork))
   const { verified, blockers } = await checkTargetPrerequisites(request, target, platformStack, { selected, verifyOwnedNetwork: false })
   const gatewayBlockers = verified.network?.blockers ?? []
   const otherBlocker = blockers.find(blocker => !gatewayBlockers.includes(blocker))
   requireState(!otherBlocker, 'SHARED_RESOURCES_READBACK_UNCONFIRMED_' + (otherBlocker?.code ?? 'UNKNOWN'))
   const legacyTrust = target.edge.trustStoreArn && !preparedExclusive.includes('trustStore')
     ? { historicalTrustStore: { arn: target.edge.trustStoreArn, disposition: 'RETAIN_UNLESS_EXCLUSIVE_RECEIPT_PROVEN' } } : {}
-  return { retainedShared: { ...verified, network: verified.network.ownership, ...legacyTrust }, gatewayBlockers }
+  const { network, ...retained } = verified
+  // Exact prepared-network ownership and deletion are verified separately. Its IDs need not survive stack deletion.
+  const networkOwnership = preparedNetwork ? { preparedExclusive: { vpcId, internetGatewayId } } : network.ownership
+  return { retainedShared: { ...retained, network: networkOwnership, ...legacyTrust }, gatewayBlockers }
 }
 
 export async function checkTargetWebRole(request, target, pins, image) {

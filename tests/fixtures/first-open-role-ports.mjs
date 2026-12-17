@@ -20,6 +20,10 @@ export function firstOpenRolePorts({ environment, fence, boundaryArn, applicatio
   let roleId = "AROA" + createHash("sha256").update(roleArn).digest("hex").slice(0, 16).toUpperCase();
   const cfnTags = Object.entries(tags).map(([Key, Value]) => ({ Key, Value }));
   let created = false, writes = 0;
+  /** @returns {import('@aws-sdk/client-cloudformation').Stack | undefined} */
+  const readStack = () => created ? { StackId: stackId, StackName: stackName, RoleARN: environment.cloudFormationRoleArn,
+    StackStatus: "CREATE_COMPLETE", CreationTime: new Date(now()), EnableTerminationProtection: false,
+    Tags: cfnTags, Outputs: [{ OutputKey: "RoleArn", OutputValue: roleArn }, { OutputKey: "RoleId", OutputValue: roleId }] } : undefined;
   const iam = { async send({ constructor: { name }, input }) {
     if (name === "GetPolicyCommand") return { Policy: { Arn: input.PolicyArn, DefaultVersionId: "v1" } };
     if (name === "GetPolicyVersionCommand") return { PolicyVersion: { Document: encodeURIComponent(canonicalJson(fault === "boundary" ? {} :
@@ -37,8 +41,7 @@ export function firstOpenRolePorts({ environment, fence, boundaryArn, applicatio
   const cfn = { async send({ constructor: { name }, input }) {
     if (name === "DescribeStacksCommand") {
       if (!created) throw Object.assign(Error(`Stack with id ${stackName} does not exist`), { name: "ValidationError" });
-      return { Stacks: [{ StackId: stackId, StackName: stackName, RoleARN: environment.cloudFormationRoleArn, StackStatus: "CREATE_COMPLETE",
-        Tags: cfnTags, Outputs: [{ OutputKey: "RoleArn", OutputValue: roleArn }, { OutputKey: "RoleId", OutputValue: roleId }] }] };
+      return { Stacks: [readStack()] };
     }
     if (name === "CreateStackCommand") {
       assert.equal(created, false);
@@ -65,6 +68,6 @@ export function firstOpenRolePorts({ environment, fence, boundaryArn, applicatio
     return { ARN: applicationSecret.arn, VersionIdsToStages: { [applicationSecret.versionId]: [fault === "version" ? "AWSPREVIOUS" : "AWSCURRENT"] } };
   } };
 
-  return { deps: { now, ports: { iam, cfn, sts, secrets } }, plan, writes: () => writes, roleId,
+  return { deps: { now, ports: { iam, cfn, sts, secrets } }, plan, writes: () => writes, roleId, readStack,
     replaceRole() { roleId = "AROA" + "E".repeat(16); } };
 }

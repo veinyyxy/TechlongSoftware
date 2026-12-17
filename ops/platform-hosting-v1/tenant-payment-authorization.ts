@@ -38,7 +38,7 @@ function readPin(environment: FirstOpenEnvironmentScope, name: string, input: Re
 }
 
 export function createTenantPaymentAuthorization(environment: FirstOpenEnvironmentScope, describe: Describe) {
-  return async (input: Request, db: ApplicationDatabase): Promise<string> => {
+  const register = async (input: Request, db: ApplicationDatabase): Promise<string> => {
     input.signal.throwIfAborted();
     if (!input.workspace.startsWith("wsp_") || !identifier.test(input.workspace.slice(4)) ||
         !input.actor.startsWith("usr_") || !identifier.test(input.actor.slice(4)) ||
@@ -57,6 +57,22 @@ export function createTenantPaymentAuthorization(environment: FirstOpenEnvironme
     }
     return row.result;
   };
+  return Object.assign(register, {
+    async verifyPin(workspace: string, expected: { arn: string; versionId: string }, signal: AbortSignal) {
+      if (!workspace.startsWith("wsp_") || !identifier.test(workspace.slice(4))) return false;
+      const name = `techlong/${environment.environmentKey}/tenant-payment/${workspace}`;
+      try {
+        const metadata = await describe(name, signal);
+        const actor = metadata.Tags?.find(tag => tag.Key === "AuthorizedOwnerId")?.Value;
+        if (!actor?.startsWith("usr_") || !identifier.test(actor.slice(4))) return false;
+        const pin = readPin(environment, name, { action: "authorize", workspace, actor, signal }, metadata);
+        return pin.arn === expected.arn && pin.version === expected.versionId;
+      } catch (error) {
+        if (error instanceof Error && error.message === "TENANT_PAYMENT_AUTHORIZATION_SOURCE") return false;
+        throw error;
+      }
+    },
+  });
 }
 
 export function createTenantPaymentAuthorizationBinding(env: Env) {
