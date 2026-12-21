@@ -1,6 +1,6 @@
 # SaaS 平台 AWS 部署工具通用化修改清单
 
-同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。可移植部署和完整开通的各自验收结果见部署手册与当前继续点。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#foundation-prepare-network-planning)
+同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。四项输入准备、可移植部署和完整开通的各自验收结果见部署手册与当前继续点。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#platform-single-admin-deploy)
 
 ## 1. 操作者需要提供什么
 
@@ -8,11 +8,17 @@
 
 | 来源 | 内容 |
 |---|---|
-| 操作者指定 | AWS Profile 以及目标区域、账号、环境名、资源名前缀、执行身份、平台域名、租户域名后缀、镜像仓库、协调表、部署角色和 KMS 密钥。已有 VPC、互联网网关、DNS 区和证书可显式指定。 |
-| 工具派生或核实 | 从前缀派生默认名称。首次安装自动选两个可用的标准可用区、VPC CIDR 和四段子网，按预览创建或复用 VPC 与网关。可显式覆盖已知网络参数或提供保留 CIDR。读取身份、栈物理 ID、资源归属、RDS 端点、网络关联和当前模板摘要，并将结果绑定到本轮计划。 |
+| 操作者指定 | 一个由用户预先授权的 AWS 管理员 Profile、区域、平台域名和租户域名后缀。已有目标配置可继续使用并明确覆盖既有资源绑定。 |
+| 工具派生或核实 | STS 实际账号和身份、经云资源归属与实际绑定确认的历史环境或稳定新命名、协调表、ECR、Web 任务执行角色及运行权限边界、RDS 加密模式和区域 CA、DNS 区、证书，以及两区四子网网络方案。按同一计划回填资源引用；部署阶段回读栈物理 ID、RDS 端点、实际加密密钥 ARN 和资源绑定。 |
 | 每次发布提供 | 本版镜像摘要、固定版本 Secret 引用和目标控制库就绪回执。环境配置中只保存引用，密码由运行身份按已有机制取得。 |
 
-首次安装可省略整个 `network`，或只填写要固定的值。`foundation:prepare` 预览 VPC、网关、两区四子网、目标域名、ACM 公共证书和区域 RDS CA。执行前复核计划中的可用区、网段占用和资源绑定。执行并完成回读后，备份并回填 VPC ID、CIDR、网关 ID、两区四子网、托管区 ID、公网证书 ARN、RDS CA Secret ARN 和版本及 CA 摘要。`foundation:config` 离线生成配置，`deploy.mjs plan` 核对现网，`apply` 按获批计划执行。部署栈继续创建专用子网、路由表、安全组和 Gateway Endpoint。删除预览以准备回执和现场依赖区分平台独占和共享网络。开通使用独立生成的 TLS 密钥和证书，复用固定版本的租户运行 Secret。现行平台更新先核清旧 8443 使用者，再按 Cell 到平台的次序退役。 [最简目标样例](../ops/platform-hosting-deploy-v1/target.auto-network.example.json) · [短命令和人工材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+首次安装可从不存在的材料目录开始。`foundation:prepare` 将 STS 身份、DynamoDB、私有 ECR、Web 执行角色及运行权限边界、RDS 加密密钥、VPC、网关、两区四子网、目标域名、ACM 公共证书和区域 RDS CA 绑定到同一计划。已有目标的明确绑定优先。执行后备份及回填，`foundation:config` 离线生成配置，`deploy.mjs plan` 核实资源及实际 RoleId，`apply` 按获批计划执行。数据库就绪、镜像发布及真实租户开通维持各自授权。删除以准确准备回执和依赖证据区分独占与共享资源，协调表、加密密钥和角色的最终退役仍有依赖核查与时序待补。 [短命令和人工材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+
+资源复用以账号、区域、平台域名、租户域名和实际归属为依据。空材料目录可恢复具有一致证据的历史环境标识和名称；实际栈 ID、角色、VPC、子网及数据库绑定用于已有环境的更新。旧资源标签不足或候选冲突时预览显示具体受阻对象，需要操作者明确选择。托管区优先复用已委派且能够管理目标域名的父区；ACM 优先使用覆盖两项域名的有效区域公共证书；区域 CA 必须匹配官方 SHA-256、公开证书内容及精确 Secret 版本。共享资源依原有删除保护处理。
+
+同一材料目录留存的 `delete/target.json` 可作为无标签历史资源的可选明确物理引用，必须与当前身份、区域、两项域名和独立云端环境证据一致，并在预览中绑定原文件摘要。仅有历史文件而无云端环境证据时停止。新安装使用同一管理员 Profile 的临时会话执行 CloudFormation，省略平台、Cell 服务角色 ARN 和删除专用身份。既有栈按准确物理 ID 与实际 RoleARN 保留服务角色，核查信任与必要的运行 PassRole，其余授权以实际 API 结果为准。已退役的历史角色保持原状，单独盘点后才可退役。Web 执行角色独立限定 ECR 和固定版本 Secret（含区域 CA）。已有运行角色和租户开通权限边界继续核验。若未安装环境的旧共享 Web 执行角色无法读取固定材料，则在同一批准计划中创建或复用专用运行角色，原角色保留。整套删除始终使用目标管理员；旧单租户退役仍使用既有 cleanupCallerArn。
+
+RDS 新环境默认采用 `aws-managed-default`，首先只读查询 `alias/aws/rds` 的别名清册，并且仅按实际绑定的物理 KeyId 获取密钥信息。首次尚无实际别名绑定时允许 `kmsKeyArn: null`，模板使用 RDS 原生默认存储加密，创建后独立核查实际密钥 ARN；已部署实例及原模板密钥必须保持一致。已有显式客户管理密钥继续按原 ARN 处理，特殊需求可另行提供已获准的现有密钥。默认客户管理密钥的 USD 1.00/月费用已取消，公有托管区与 CA Secret 全新准备的固定新增费用按原基准为 USD 0.90/月，完整复用为 USD 0/月；已有资源费用及按量费用单列。 [实际准备操作和费用](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca) · [本轮离线验收](../outputs/platform-foundation-legacy-iam/offline-acceptance.md)
 
 开通输入在同一份 `target.json` 的 `firstOpen` 下登记。操作者提供拟用角色、租户镜像和既有外部资源的引用。平台与 Cell 的栈 ID、集群、VPC、ALB、RDS 实际端点与资源 ID 来自部署回读。运行时将部署绑定与控制库 `deployment_environments.policy.firstOpenEnvironment` 精确对照，审批、单次领取与原子激活沿用同一绑定。环境配置完整性、已验证发布目录和逐单资源交接属于独立验收条件。 [环境配置校验](../ops/platform-hosting-deploy-v1/permanent-target.mjs) · [开通绑定](../ops/platform-hosting-v1/first-open-environment.ts)
 

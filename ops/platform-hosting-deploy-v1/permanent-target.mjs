@@ -55,7 +55,7 @@ export function targetStackId(scope, name, id) {
 export function targetOwnsStack(target, side, stack, { requireTag = false } = {}) {
   const pinnedId = target.stackIds?.[side]
   return stack?.StackName === target.names[side] && targetStackId(target.scope, target.names[side], stack.StackId) &&
-    stack.RoleARN === target.roles[side] && (!pinnedId || pinnedId === stack.StackId) &&
+    (stack.RoleARN ?? null) === (target.roles[side] ?? null) && (!pinnedId || pinnedId === stack.StackId) &&
     ((!requireTag && pinnedId === stack.StackId) || stack.Tags?.some(tag => tag.Key === OWNER_TAG && tag.Value === target.owner))
 }
 
@@ -314,11 +314,14 @@ function validateRds(diagnostics, scope, rds, instanceId, prepare) {
   const { add, shape } = diagnostics
   const code = 'PLATFORM_TARGET_RDS_SCOPE'
   const secretCode = 'PLATFORM_TARGET_SECRET_PIN'
-  shape(rds, ['identifier', 'kmsKeyArn', 'ca'], 'rds', code)
+  shape(rds, ['identifier', 'kmsKeyArn', 'kmsMode', 'ca'], 'rds', code)
   add(matches(resourceName, instanceId) && instanceId.length <= 63, 'rds.identifier', 'The RDS identifier is invalid.',
     'Use a lowercase identifier up to 63 characters, or omit it to derive the name from prefix.', code)
-  add(scopedArn(scope, 'kms', rds?.kmsKeyArn, `key/${uuid}`), 'rds.kmsKeyArn', 'An RDS KMS key ARN in the target account and region is required.',
-    'Set the ARN of an existing regional KMS key.', code)
+  add(rds?.kmsMode === undefined || ['aws-managed-default', 'customer-managed'].includes(rds.kmsMode), 'rds.kmsMode',
+    'Unknown encryption mode.', 'Select aws-managed-default or an explicitly approved customer-managed key.', code)
+  add((rds?.kmsKeyArn === null && (rds.kmsMode === 'aws-managed-default' || prepare && rds.kmsMode === undefined)) ||
+    scopedArn(scope, 'kms', rds?.kmsKeyArn, `key/${uuid}`), 'rds.kmsKeyArn', 'An explicit key must be in the target account and region.',
+    'Use aws-managed-default with null for native RDS encryption, or specify the approved existing key ARN.', code)
   const ca = rds?.ca
   shape(ca, ['sha256', 'pin'], 'rds.ca', code)
   add(matches(digest, ca?.sha256) || (prepare && ca?.sha256 === null), 'rds.ca.sha256', 'The CA SHA-256 is missing or invalid.',
@@ -389,10 +392,13 @@ function normalizePermanentTarget(value, prepare) {
   const roleKeys = ['platform', 'cell', 'webExecution']
   shape(roles, roleKeys, 'roles', 'PLATFORM_TARGET_ROLE_ARNS')
   for (const role of roleKeys) {
-    add(iamInAccount(account, roles?.[role], true), `roles.${role}`, 'An IAM role ARN in the target account is required.',
-      'Set the exact ARN of the environment role.', 'PLATFORM_TARGET_ROLE_ARNS')
+    add(role !== 'webExecution' && roles?.[role] == null || iamInAccount(account, roles?.[role], true), `roles.${role}`, 'An IAM role ARN must belong to the target account.',
+      'Omit unused stack service roles; retain the actual bound legacy role. The Web execution role is required.', 'PLATFORM_TARGET_ROLE_ARNS')
   }
-  add(matches(new RegExp(`^${uuid}$`), raw.coordinationTableId), 'coordinationTableId', 'The DynamoDB table ID is missing or invalid.',
+  add(!roles?.webExecution || roles.webExecution !== principalArn && ![roles?.platform, roles?.cell].includes(roles.webExecution),
+    'roles.webExecution', 'The task execution role must be isolated from administration and stack service roles.',
+    'Use a dedicated ECS execution role.', 'PLATFORM_TARGET_ROLE_ARNS')
+  add((prepare && raw.mode === 'install' && raw.coordinationTableId === null) || matches(new RegExp(`^${uuid}$`), raw.coordinationTableId), 'coordinationTableId', 'The DynamoDB table ID is missing or invalid.',
     'Supply the immutable TableId of the target coordination table.', 'PLATFORM_TARGET_COORDINATION_TABLE_ID')
   if (raw.mode === 'install') {
     add(stackIds === undefined, 'stackIds', 'New installation cannot supply existing stack IDs.', 'Omit stackIds or use update for existing stacks.', 'PLATFORM_TARGET_STACK_IDS')
@@ -408,9 +414,13 @@ function normalizePermanentTarget(value, prepare) {
   const instanceId = rds?.identifier ?? `${prefix}-control-pg16`
   validateRds(diagnostics, scope, rds, instanceId, prepare)
   const firstOpen = validateFirstOpen(diagnostics, scope, raw.firstOpen, prefix)
+  if (firstOpen) add(!['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn'].some(key =>
+    firstOpen[key] === principalArn || firstOpen[key] === roles?.webExecution), 'firstOpen',
+  'Application and tenant runtime identities must be isolated from the administrator and Web execution role.',
+  'Keep distinct least-privilege runtime roles.', 'PLATFORM_TARGET_ROLE_ARNS')
   if (deletion) {
-    add(iamInAccount(account, deletion.principalArn) && deletion.principalArn !== principalArn, 'deletion.principalArn',
-      'The deletion identity must be distinct and in the target account.', 'Set the exact ARN of the independent deletion role.', 'PLATFORM_TARGET_DELETION_SCOPE')
+    add(deletion.principalArn === undefined || iamInAccount(account, deletion.principalArn), 'deletion.principalArn',
+      'The optional legacy deletion identity must be in the target account.', 'Omit to use the deployment administrator.', 'PLATFORM_TARGET_DELETION_SCOPE')
     add(stackIds && (!deletion.platformStackId || deletion.platformStackId === stackIds.platform), 'deletion.platformStackId',
       'Deletion requires the current platform stack binding.', 'Use update mode with both current stack IDs.', 'PLATFORM_TARGET_DELETION_SCOPE')
   }
@@ -425,7 +435,7 @@ function normalizePermanentTarget(value, prepare) {
     }
   }
   const owner = hash([scope.partition, account, region, environment, names.platform, names.cell])
-  const target = { scope, names, repository, network, edge, roles, stackIds, owner, mode: raw.mode, firstOpen,
+  const target = { scope, prefix, names, repository, network, edge, roles: Object.fromEntries(Object.entries(roles ?? {}).filter(([, value]) => value != null)), stackIds, owner, mode: raw.mode, firstOpen,
     rds: { ...rds, identifier: instanceId }, coordinationTableId: raw.coordinationTableId, deletion, publication }
   if (prepare) validateReleaseInputs(diagnostics, raw, target)
   finish(prepare)
@@ -494,23 +504,28 @@ export function targetReleaseInputs(raw, target = readPermanentTarget(raw)) {
   return inputs
 }
 
-export function configuredPlatformScope(config, operation) {
+export function configuredPlatformScope(config, operation, { tenantCleanup = false } = {}) {
   if (config.target === undefined) return config.scope
   const target = readPermanentTarget(config.target)
   check(hash(config.scope) === hash(target.scope) && config.coordinationTableId === target.coordinationTableId, 'CONFIG_SCOPE')
   targetReleaseInputs(config.target, target)
-  if (operation !== 'delete') return target.scope
-  check(target.deletion, 'DELETION_REQUIRED')
+  if (operation !== 'delete' || !tenantCleanup) return target.scope
+  // Tenant-specific cleanup keeps the existing, separately bound runtime
+  // cleanup identity. It is not the whole-platform administrator operation.
+  const principalArn = target.firstOpen?.cleanupCallerArn
+  check(principalArn && (!target.deletion?.principalArn || target.deletion.principalArn === principalArn), 'TENANT_CLEANUP_IDENTITY')
   const { principalId: unused, ...scope } = target.scope
-  const { principalArn, principalId } = target.deletion
+  const principalId = target.deletion?.principalId
   return { ...scope, principalArn, ...(principalId !== undefined && { principalId }) }
 }
 
 export function configuredPlatformDeletion(raw) {
   const target = readPermanentTarget(raw)
-  const { deletion, scope, stackIds, roles, network, edge, rds, repository } = target
-  check(deletion && stackIds && (!deletion.inventory || deletion.inventory === 'scoped'), 'DELETION_SCOPE')
-  const principals = [scope.principalArn, ...Object.values(roles)]
+  const { deletion = {}, scope, stackIds, roles, network, edge, rds, repository, firstOpen } = target
+  check(stackIds && (!deletion.inventory || deletion.inventory === 'scoped'), 'DELETION_SCOPE')
+  const runtime = [...Object.values(roles).filter(arn => arn !== scope.principalArn),
+    ...['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn'].map(key => firstOpen?.[key]).filter(Boolean)]
+  const principals = [scope.principalArn, deletion.principalArn, ...runtime].filter(Boolean)
   const protectedIds = [scope.coordinationTable, network.vpcId, network.internetGatewayId, network.applicationRouteTableId,
     ...Object.values(network.gatewayEndpoints ?? {}).map(endpoint => endpoint.id), edge.hostedZoneId, '/hostedzone/' + edge.hostedZoneId,
     edge.certificateArn, edge.trustStoreArn, rds.kmsKeyArn, repository, ...principals,
@@ -540,6 +555,6 @@ export function configuredPlatformDeletion(raw) {
     else stacks.push({ stackId: id, mode: 'exclusive', evidenceSha256: hash([target.owner, id]) })
   }
   return { settings: { ...deletion, assets, inventory: 'scoped', platformStackId: stackIds.platform, stacks,
-    deployPrincipalArn: scope.principalArn, runtimePrincipalArns: [...new Set([...principals, ...(deletion.runtimePrincipalArns ?? [])])] },
+    deployPrincipalArn: scope.principalArn, runtimePrincipalArns: [...new Set([...runtime, ...(deletion.runtimePrincipalArns ?? []).filter(arn => arn !== scope.principalArn)])] },
   isProtected }
 }

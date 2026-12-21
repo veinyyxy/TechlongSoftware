@@ -6,6 +6,8 @@ import { checkRdsCaBytes } from '../platform-hosting-v1/rds-ca.mjs'
 import { createFoundationPrepareNetwork } from './foundation-prepare-network.mjs'
 import { foundationOwner } from './foundation-prepare-receipt.mjs'
 import { errorCode } from './permanent-cli.mjs'
+import { foundationIdentityTags } from './foundation-bootstrap-discovery.mjs'
+import { bootstrapDnsZone } from './foundation-bootstrap-target.mjs'
 
 const ownerTag = 'techlong:foundation-owner'
 const caTag = 'techlong:foundation-ca-sha256'
@@ -36,8 +38,8 @@ function absent(fields = {}) {
 }
 
 function discoveryIssue(field, error) {
-  return error?.issue ?? { field, code: errorCode(error), reason: 'The resource could not be verified.',
-    solution: 'Confirm the target binding and Profile permissions, then run the preview again.' }
+  return { ...(error?.issue ?? { field, code: errorCode(error), reason: 'The resource could not be verified.',
+    solution: 'Confirm the target binding and Profile permissions, then run the preview again.' }), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }) }
 }
 
 function scopedCertificate(scope, arn) {
@@ -152,18 +154,28 @@ export function createFoundationPrepareCloud({
     return value
   }
 
-  async function zoneDelegation(names) {
-    let actual
-    try {
-      actual = await resolveNs(edge.zoneName)
-    } catch (error) {
-      if (!['ENODATA', 'ENOTFOUND', 'SERVFAIL', 'ESERVFAIL'].includes(error.code)) throw error
-      actual = []
+  async function zoneDelegation(names, zoneName) {
+    const read = async hostname => {
+      try { return await resolveNs(hostname) } catch (error) {
+        if (!['ENODATA', 'ENOTFOUND'].includes(error.code)) throw error
+        return []
+      }
     }
-    return Array.isArray(actual) && sameNames(actual, names)
+    const actual = await read(zoneName)
+    if (!Array.isArray(actual) || !sameNames(actual, names)) return false
+    const descendants = new Set()
+    for (const hostname of [edge.domain, edge.tenantDomain]) {
+      const parts = hostname.split('.')
+      while (parts.join('.') !== zoneName) { descendants.add(parts.join('.')); parts.shift() }
+    }
+    const observed = await Promise.all([...descendants].map(read))
+    check(observed.every(servers => !servers.length || sameNames(servers, names)), zoneField,
+      'FOUNDATION_HOSTED_ZONE_DESCENDANT_DELEGATED', 'A required descendant domain is delegated to another DNS authority.',
+      'Choose the actual authoritative zone or coordinate DNS validation with its owner.')
+    return true
   }
 
-  async function zoneDetails(id) {
+  async function zoneDetails(id, expectedName = edge.zoneName) {
     check(/^[A-Z0-9]{4,32}$/.test(id), zoneField, 'FOUNDATION_HOSTED_ZONE_ID',
       'Route 53 did not return a valid hosted zone ID.', 'Pin the exact public hosted zone ID.')
     const [{ HostedZone: zone, DelegationSet }, { ResourceTagSet }] = await Promise.all([
@@ -171,19 +183,19 @@ export function createFoundationPrepareCloud({
       request('route53', 'list-tags-for-resource', { ResourceType: 'hostedzone', ResourceId: id }),
     ])
     const servers = DelegationSet?.NameServers
-    check(zoneId(zone?.Id) === id && dns(zone?.Name) === edge.zoneName && zone.Config?.PrivateZone === false &&
+    check(zoneId(zone?.Id) === id && dns(zone?.Name) === expectedName && zone.Config?.PrivateZone === false &&
       Array.isArray(servers) && servers.length === 4 && unique(servers.map(dns)).length === 4 &&
       servers.every(server => /^ns-\d+\.awsdns-\d+\.(com|net|org|co\.uk)$/.test(dns(server))),
     zoneField, 'FOUNDATION_HOSTED_ZONE_MISMATCH',
     'The zone is not the target public hosted zone with a valid delegation set.', 'Choose the exact public Route 53 hosted zone.')
     const currentTags = tagsOf(ResourceTagSet?.Tags ?? [], zoneField)
     const managed = zone.CallerReference === callerReference
-    const delegated = await zoneDelegation(servers)
+    const delegated = await zoneDelegation(servers, expectedName)
     return disposition(ownership(currentTags, owner, zoneField, { managed }), {
-      id, name: edge.zoneName, nameServers: servers.map(dot).sort(), delegated, callerReference: zone.CallerReference ?? null,
+      id, name: expectedName, nameServers: servers.map(dot).sort(), delegated, callerReference: zone.CallerReference ?? null,
       needsTag: managed && currentTags[ownerTag] === undefined,
       manual: delegated ? [] : [{ field: zoneField, code: 'EXT_DNS_DELEGATION_REQUIRED', type: 'NS',
-        name: dot(edge.zoneName), values: servers.map(dot).sort() }],
+        name: dot(expectedName), values: servers.map(dot).sort() }],
     })
   }
 
@@ -195,8 +207,12 @@ export function createFoundationPrepareCloud({
       zoneField, 'FOUNDATION_HOSTED_ZONE_INVENTORY', 'Hosted zone discovery was incomplete.', 'Pin the exact public hosted zone ID.')
     check(candidates.length <= 1, zoneField, 'FOUNDATION_HOSTED_ZONE_AMBIGUOUS',
       'Multiple public hosted zones match this domain.', 'Pin the correct hosted zone ID after checking its NS delegation.')
-    if (!candidates.length) return absent({ name: edge.zoneName, callerReference })
-    const zone = await zoneDetails(zoneId(candidates[0].Id))
+    const zone = candidates.length ? await zoneDetails(zoneId(candidates[0].Id)) : null
+    if (!zone || !zone.delegated && zone.ownership === 'shared') {
+      const preferred = await bootstrapDnsZone({ region: scope.region, domain: edge.domain, tenantDomain: edge.tenantDomain }, request, resolveNs)
+      if (preferred.id && preferred.name !== edge.zoneName) return zoneDetails(preferred.id, preferred.name)
+    }
+    if (!zone) return absent({ name: edge.zoneName, callerReference })
     check(zone.ownership === 'exclusive' || zone.delegated, zoneField, 'FOUNDATION_HOSTED_ZONE_UNVERIFIED',
       'The matching zone is neither tagged for this environment nor publicly delegated.', 'Confirm the intended hosted zone ID or correct the NS delegation.')
     return zone
@@ -273,13 +289,16 @@ export function createFoundationPrepareCloud({
       if (!mightCover) continue
       const { Certificate } = await request('acm', 'describe-certificate', { CertificateArn: row.CertificateArn })
       if (Certificate?.Type === 'AMAZON_ISSUED' && covers(Certificate) &&
-          (Certificate.Status === 'PENDING_VALIDATION' || Certificate.Status === 'ISSUED' && Date.parse(Certificate.NotAfter) > now())) {
+          (Certificate.Status === 'PENDING_VALIDATION' || Certificate.Status === 'ISSUED' &&
+            Date.parse(Certificate.NotBefore) <= now() && Date.parse(Certificate.NotAfter) > now())) {
         candidates.push([row.CertificateArn, Certificate])
       }
     }
-    check(candidates.length <= 1, certField, 'FOUNDATION_CERTIFICATE_AMBIGUOUS',
+    const issued = candidates.filter(([, cert]) => cert.Status === 'ISSUED')
+    const preferred = issued.length ? issued : candidates
+    check(preferred.length <= 1, certField, 'FOUNDATION_CERTIFICATE_AMBIGUOUS',
       'Multiple ACM public certificates cover the requested names.', 'Pin the intended certificate ARN.')
-    return candidates.length ? certificateDetails(...candidates[0]) : absent({ domains: requiredDomains, status: 'ABSENT', records: [] })
+    return preferred.length ? certificateDetails(...preferred[0]) : absent({ domains: requiredDomains, status: 'ABSENT', records: [] })
   }
 
   async function existingValidationRecord(hostedZoneId, wanted) {
@@ -389,10 +408,35 @@ export function createFoundationPrepareCloud({
     check(!pin.arn || scopedSecret(scope, pin.arn), secretField, 'FOUNDATION_RDS_CA_SECRET_SCOPE',
       'The CA Secret ARN is outside the target account and region.', 'Pin the approved CA Secret in the target account and region.')
     const ca = await checkedRegionalCa()
-    const secret = await request('secretsmanager', 'describe-secret', { SecretId: pin.arn ?? secretName }).catch(error => {
+    let secret = await request('secretsmanager', 'describe-secret', { SecretId: pin.arn ?? secretName }).catch(error => {
       if (!pin.arn && error.providerCode === 'ResourceNotFoundException') return null
       throw error
     })
+    let discovered = false
+    if (!pin.arn && !secret) {
+      const list = await request('secretsmanager', 'list-secrets', { Filters: [{ Key: 'tag-key', Values: [caTag] }] })
+      check(Array.isArray(list.SecretList) && !list.NextToken, secretField, 'FOUNDATION_RDS_CA_INVENTORY',
+        'CA Secret metadata discovery was incomplete.', 'Check the metadata inventory or pin the exact CA ARN.')
+      const ownedCandidates = list.SecretList.filter(row => !row.DeletedDate && row.Tags?.some(tag => tag.Key === caTag) &&
+        row.Tags.some(tag => tag.Key === ownerTag && tag.Value === owner))
+      check(ownedCandidates.every(row => row.Tags.some(tag => tag.Key === caTag && tag.Value === ca.sha256)), secretField,
+        'FOUNDATION_RDS_CA_SECRET_DIGEST', 'A CA Secret assigned to this environment has a different checksum.',
+        'Review the exact version and official regional CA before creating or replacing any Secret.')
+      const candidates = ownedCandidates.length ? ownedCandidates : list.SecretList.filter(row => !row.DeletedDate &&
+        row.Tags?.some(tag => tag.Key === caTag && tag.Value === ca.sha256) && !row.Tags.some(tag => tag.Key === ownerTag) &&
+        row.Description === 'Techlong regional RDS public CA bundle')
+      check(candidates.length <= 1, secretField, 'FOUNDATION_RDS_CA_SECRET_AMBIGUOUS',
+        'Multiple approved CA Secret candidates match the official bundle.', 'Pin the intended Secret ARN and version.')
+      if (candidates.length) {
+        const candidate = candidates[0]
+        check(scopedSecret(scope, candidate.ARN), secretField, 'FOUNDATION_RDS_CA_SECRET_SCOPE',
+          'Discovered CA Secret is outside the target scope.', 'Check Profile and region.')
+        secret = await request('secretsmanager', 'describe-secret', { SecretId: candidate.ARN })
+        check(secret.ARN === candidate.ARN, secretField, 'FOUNDATION_RDS_CA_SECRET_SCOPE',
+          'CA Secret differs from the discovered metadata.', 'Re-run preview after verifying the resource.')
+        discovered = true
+      }
+    }
     const jsonKey = pin.jsonKey ?? 'pem'
     if (!secret) {
       check(!pin.versionId, 'rds.ca.pin.versionId', 'FOUNDATION_RDS_CA_SECRET_VERSION_WITHOUT_SECRET',
@@ -403,14 +447,15 @@ export function createFoundationPrepareCloud({
     const kmsKeyArn = new RegExp(`^${uuid}$`).test(secret.KmsKeyId ?? '')
       ? `arn:aws:kms:${scope.region}:${scope.account}:key/${secret.KmsKeyId}` : secret.KmsKeyId
     const scopedKms = new RegExp(`^arn:aws:kms:${scope.region}:${scope.account}:key/${uuid}$`)
-    check(scopedSecret(scope, secret.ARN) && (pin.arn ? pin.arn === secret.ARN : secret.Name === secretName) &&
+    check(scopedSecret(scope, secret.ARN) && (pin.arn ? pin.arn === secret.ARN : discovered || secret.Name === secretName) &&
       !secret.DeletedDate && (!kmsKeyArn || scopedKms.test(kmsKeyArn)) && (!pin.kmsKeyArn || kmsKeyArn === pin.kmsKeyArn),
     secretField, 'FOUNDATION_RDS_CA_SECRET_SCOPE',
     'The CA Secret is outside the target account or region, pending deletion, or has a different KMS key.',
     'Pin the existing approved CA Secret and the expected KMS key, if one is used.')
     const actualTags = tagsOf(secret.Tags ?? [], secretField)
     const owned = ownership(actualTags, owner, secretField)
-    check(pin.arn || owned === 'exclusive', secretField, 'FOUNDATION_RDS_CA_SECRET_OWNERSHIP',
+    check(pin.arn || owned === 'exclusive' || actualTags[caTag] === ca.sha256 &&
+      secret.Description === 'Techlong regional RDS public CA bundle', secretField, 'FOUNDATION_RDS_CA_SECRET_OWNERSHIP',
       'The chosen name belongs to an untagged Secret. No Secret value was read.',
       'Pin the exact approved public CA Secret ARN or choose a different prefix.')
     check(!actualTags[caTag] || actualTags[caTag] === ca.sha256, secretField, 'FOUNDATION_RDS_CA_SECRET_DIGEST',
@@ -441,7 +486,7 @@ export function createFoundationPrepareCloud({
       const remote = await checkedRegionalCa()
       const metadata = { Name: secretName, Description: 'Techlong regional RDS public CA bundle',
         ClientRequestToken: hash([owner, secretName, remote.sha256]),
-        Tags: [...tags, { Key: caTag, Value: remote.sha256 }], ...(ca.kmsKeyArn && { KmsKeyId: ca.kmsKeyArn }),
+        Tags: [...tags, ...foundationIdentityTags({ ...target, prefix }), { Key: caTag, Value: remote.sha256 }], ...(ca.kmsKeyArn && { KmsKeyId: ca.kmsKeyArn }),
       }
       const result = await write('create-rds-ca-secret', 'secretsmanager', 'create-secret', { ...metadata,
         SecretString: ca.jsonKey ? JSON.stringify({ [ca.jsonKey]: remote.bytes.toString('utf8') }) : remote.bytes.toString('utf8'),

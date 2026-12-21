@@ -118,7 +118,8 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
 function externalCoordinationCheck(item, scope) {
   const tableArn = 'arn:aws:dynamodb:' + scope.region + ':' + scope.account + ':table/' + scope.coordinationTable
   const external = [tableArn, scope.coordinationTable]
-  return ![item.physicalId, item.data?.tableName, item.data?.tableArn].some(value => external.includes(value))
+  return ![item.physicalId, item.data?.tableName, item.data?.tableArn].some(value => external.includes(value)) ||
+    item.data?.preparedBase === 'coordination' && item.action === 'retain' && item.physicalId === tableArn
 }
 
 function captureObjects(inventory, scope) {
@@ -207,7 +208,7 @@ function independentOperator({ scope, config }) {
     Array.isArray(runtimePrincipalArns) &&
     runtimePrincipalArns.every(arn => typeof arn === 'string' && arn.startsWith(rolePrefix)),
   'DELETION_OPERATOR_CONFIGURATION_REQUIRED')
-  return deployPrincipalArn !== scope.principalArn && !runtimePrincipalArns.includes(scope.principalArn)
+  return (Boolean(config.target) || deployPrincipalArn !== scope.principalArn) && !runtimePrincipalArns.includes(scope.principalArn)
 }
 
 async function planDeletion(context) {
@@ -219,7 +220,7 @@ async function planDeletion(context) {
   const targets = objects.filter(item => item.action !== 'history')
   const observations = await observeItems(adapter, targets)
   const prerequisites = [...blockersFrom(inventory, policy), ...unconfirmedTargets(targets, observations)]
-  if (!independent) prerequisites.push({ id: 'identity', code: 'INDEPENDENT_DELETION_IDENTITY_REQUIRED' })
+  if (!independent) prerequisites.push({ id: 'identity', code: config.target ? 'DELETION_RUNTIME_IDENTITY_FORBIDDEN' : 'INDEPENDENT_DELETION_IDENTITY_REQUIRED' })
   const drain = !prerequisites.length && objects.some(item => !nonWriting.has(item.action))
     ? await adapter.planDrain(inventory)
     : { required: false, blockers: [] }
@@ -404,7 +405,7 @@ async function applyDeletion(context, approved, effects) {
       })
       state.attempts.set(item.id, { status: 'SUBMITTED_OR_ALREADY_RECONCILED' })
     } catch (error) {
-      state.attempts.set(item.id, { status: 'CHECK_BEFORE_RETRY', code: errorCode(error) })
+      state.attempts.set(item.id, { status: 'CHECK_BEFORE_RETRY', code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }) })
     }
     state.readback.set(item.id, await observeObject(adapter, item))
     // CloudFormation may delete the precise stack members preceding a later dependency.

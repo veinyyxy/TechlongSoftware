@@ -2,6 +2,7 @@ import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { checkFoundationPreparationReceipt, foundationOwner } from './foundation-prepare-receipt.mjs'
 import { errorCode, requireState } from './permanent-cli.mjs'
 import { createPreparedNetworkDeletion } from './platform-delete-prepared-network.mjs'
+import { createPreparedBaseDeletion } from './platform-delete-prepared-base.mjs'
 
 const ownerTag = 'techlong:foundation-owner'
 const globalRegion = 'us-east-1'
@@ -36,6 +37,7 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
   const { scope, edge } = target
   const owner = foundationOwner(scope)
   const { resources } = checkFoundationPreparationReceipt(receipt, target)
+  const base = createPreparedBaseDeletion({ receipt, target, request })
   const keys = Object.keys(names).filter(key => resources[key])
   const created = resources.certificate.createdValidationRecords ?? []
   requireState(Array.isArray(created) && (!created.length || Array.isArray(resources.certificate.records)),
@@ -235,6 +237,7 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
     if (inventory.blockers.some(item => item.blocking !== false)) inventory.coverage.complete = false
     inventory.coverage.preparedFoundation = prepared.map(({ id, kind, physicalId, action, ownership, observation }) =>
       ({ id, kind, physicalId, action, ownership, ...(observation && { reason: observation.disposition }) }))
+    if (base) await base.append(inventory)
   }
 
   function checkedKey(item) {
@@ -258,6 +261,7 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
   }
 
   async function observe(item) {
+    if (base?.isPrepared(item)) return base.observe(item)
     const key = checkedKey(item)
     if (key === attachmentKey) {
       const gateway = await probe('internetGateway')
@@ -293,13 +297,14 @@ export function createPreparedFoundationDeletion({ receipt, target, request }) {
   }
 
   return { append, observe, guardRemove,
-    isPrepared: item => Object.hasOwn(item.data ?? {}, 'preparedFoundation'),
-    handlesRemoval: item => network && [...networkKeys, attachmentKey].includes(item.data?.preparedFoundation),
+    isPrepared: item => Object.hasOwn(item.data ?? {}, 'preparedFoundation') || base?.isPrepared(item),
+    handlesRemoval: item => base?.handlesRemoval(item) || network && [...networkKeys, attachmentKey].includes(item.data?.preparedFoundation),
     remove(item, options) {
+      if (base?.isPrepared(item)) return base.remove(item, options)
       checkedKey(item)
       return network.remove(item, options)
     },
-    exclusiveChecks: keys.filter(key => key !== 'rdsCa' && resources[key].ownership === 'exclusive' &&
-      (!networkKeys.includes(key) || network.eligible.length === 2)),
+    exclusiveChecks: [...keys.filter(key => key !== 'rdsCa' && resources[key].ownership === 'exclusive' &&
+      (!networkKeys.includes(key) || network.eligible.length === 2)), ...(base?.exclusiveChecks ?? [])],
   }
 }

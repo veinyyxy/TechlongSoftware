@@ -93,7 +93,7 @@ function model(raw, index) {
   Object.assign(physical, { FirstOpenPostgresSubnetGroup: `${raw.prefix}-db-subnet`, FirstOpenPostgresParameters: `${raw.prefix}-db-params`,
     FirstOpenSharedTenantMediaDistribution: 'E' + hash(names.platform).slice(0, 10).toUpperCase(),
     FirstOpenSharedTenantMediaOrigin: 'O' + hash(names.platform).slice(0, 10).toUpperCase() })
-  return { stackIds, physical, stacks: {}, host: raw.control.host, dbi: 'db-' + hash(raw.prefix).slice(0, 20).toUpperCase(),
+  return { stackIds, physical, stacks: {}, host: raw.control?.host ?? `${raw.rds.identifier}.abcdef.${raw.region}.rds.amazonaws.com`, dbi: 'db-' + hash(raw.prefix).slice(0, 20).toUpperCase(),
     dbPresent: false, datasets: [record.orderId], databases: ['tenant_alpha_db'] }
 }
 
@@ -148,7 +148,7 @@ async function scene(t) {
     Object.assign(target.rds.ca.pin, { arn: null, versionId: null })
     if (newNetwork) delete target.network
     await writeFile(join(folder, 'target.json'), JSON.stringify(target))
-    await writeFile(join(folder, 'provider-state.json'), JSON.stringify(newMockState()))
+    await writeFile(join(folder, 'provider-state.json'), JSON.stringify(newMockState({ missingBase: ['webExecutionRole'] })))
     const plan = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter)
     assert.deepEqual(plan.issues, [])
     assert.deepEqual(Object.keys(plan.resources).sort(), ['certificate', 'hostedZone', 'internetGateway', 'rdsCa', 'vpc'])
@@ -158,16 +158,43 @@ async function scene(t) {
     assert.equal(built.outcome, 'FOUNDATION_CONFIG_READY')
     const config = JSON.parse(await readFile(built.output, 'utf8'))
     assert.deepEqual(config.foundationPreparation.resources, prepared.resources)
+    const provider = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
+    const deployment = await read()
+    const environment = deployment.environments[readPermanentTarget(config.target).names.platform]
+    environment.foundationBase = { roles: provider.baseRoles, policies: provider.basePolicies, boundaries: provider.boundaries,
+      repository: provider.repository, repositoryTags: provider.repositoryTags, coordinationTags: provider.coordinationTags, keyTags: provider.keyTags,
+      keyAlias: provider.keyAlias, caTags: provider.secret?.tags }
     if (newNetwork) {
-      const provider = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
-      const deployment = await read()
-      deployment.environments[readPermanentTarget(config.target).names.platform].foundationNetwork = {
+      environment.foundationNetwork = {
         vpc: provider.vpcs.find(row => row.VpcId === config.target.network.vpcId),
         gateway: provider.internetGateways.find(row => row.InternetGatewayId === config.target.network.internetGatewayId),
         dns: provider.vpcDns[config.target.network.vpcId],
       }
-      await save(deployment)
     }
+    await save(deployment)
+    return { file: built.output, target: config.target, receipt: config.foundationPreparation }
+  }
+  const bootstrapMaterials = async () => {
+    const folder = join(dir, 'four-input-materials')
+    const plan = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--region', 'eu-west-1',
+      '--domain', 'console.bootstrap.example.net', '--tenant-domain', 'bootstrap.example.net')
+    assert.deepEqual(plan.issues, [])
+    const ready = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--apply', '--approve', plan.approval)
+    assert.equal(ready.outcome, 'FOUNDATION_PREPARE_READY')
+    const built = await runNpm(folder, 'foundation:config')
+    const config = JSON.parse(await readFile(built.output, 'utf8'))
+    const provider = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
+    const state = await read()
+    const environment = model(config.target, 9)
+    environment.foundationBase = { roles: provider.baseRoles, policies: provider.basePolicies, boundaries: provider.boundaries,
+      repository: provider.repository, repositoryTags: provider.repositoryTags, coordinationTags: provider.coordinationTags, keyTags: provider.keyTags,
+      keyAlias: provider.keyAlias, caTags: provider.secret?.tags }
+    environment.preparedFoundation = { owner: config.foundationPreparation.owner, records: provider.records }
+    environment.foundationNetwork = { vpc: provider.vpcs[0], gateway: provider.internetGateways[0], dns: provider.vpcDns[provider.vpcs[0].VpcId] }
+    names.bootstrap = config.target
+    targets.bootstrap = environment
+    state.environments[byName('bootstrap')] = environment
+    await save(state)
     return { file: built.output, target: config.target, receipt: config.foundationPreparation }
   }
   const continueMaterials = async (file, raw, receipt) => {
@@ -209,7 +236,7 @@ async function scene(t) {
     state.environments[byName(key)].fault = fault
     await save(state)
   }
-  return { names, targets, byName, initial, read, save, materials, prepareMaterials, continueMaterials, plan, apply, fault, statePath }
+  return { names, targets, byName, initial, read, save, materials, prepareMaterials, bootstrapMaterials, continueMaterials, plan, apply, fault, statePath }
 }
 
 async function syntheticReceipt(raw, state) {
@@ -251,10 +278,10 @@ async function install(io, key, prepare = false) {
   const raw = io.names[key]
   const { normal, foundation, foundationPreparation } = await installFoundation(io, key, prepare)
   const receipt = await syntheticReceipt(normal, io.targets[key])
-  const webConfig = await io.materials(normal, receipt)
+  const webConfig = await io.materials(normal, receipt, 0, foundationPreparation)
   const web = await io.plan(deploy, webConfig)
   assert.equal(web.manifest.details.foundation.action, 'noop')
-  assert.equal(web.manifest.details.web.roleArn, raw.roles.platform)
+  assert.equal(web.manifest.details.web.roleArn, normal.roles.platform ?? null)
   assert.deepEqual(Object.keys(web.manifest.details.web.changes).sort(), ['FirstOpenSharedWebDns', 'Service', 'TaskDefinition'])
   const published = await io.apply(deploy, webConfig, web)
   assert.equal(published.outcome, 'DEPLOYED')
@@ -323,6 +350,79 @@ test('1 Sandbox settings regress through the same CLI and retain expected names'
   assert.deepEqual((await io.read()).unexpected, [])
 })
 
+test('four-input bootstrap reaches deploy plan before any image is published', async t => {
+  const io = await scene(t)
+  const prepared = await io.bootstrapMaterials()
+  const plan = await io.plan(deploy, prepared.file)
+  assert.equal(plan.manifest.details.blocked, undefined)
+  assert.deepEqual(plan.manifest.details.foundation.stacks.map(row => row.action), ['create', 'create'])
+  assert.ok(plan.manifest.details.foundation.stacks.every(row => row.roleArn === null))
+  assert.equal(prepared.target.rds.kmsMode, 'aws-managed-default')
+  assert.equal(prepared.target.rds.kmsKeyArn, null)
+  const dbProperties = plan.manifest.details.foundation.stacks[0].target.Resources.FirstOpenPostgresDatabase.Properties
+  assert.equal(dbProperties.StorageEncrypted, true)
+  assert.equal(Object.hasOwn(dbProperties, 'KmsKeyId'), false)
+  assert.equal(plan.manifest.details.web, null)
+  assert.ok(!prepared.target.release)
+  assert.deepEqual(writes(await io.read()), [])
+  const changed = await io.read()
+  changed.environments[io.byName('bootstrap')].foundationBase.roles[prepared.target.roles.webExecution.split('/').at(-1)].RoleId = 'AROAFOREIGNPHYSICAL0001'
+  await io.save(changed)
+  const blocked = await io.plan(deploy, prepared.file, 2)
+  assert.ok(blocked.manifest.details.blockers.some(row => row.code === 'PREPARED_ROLE_PHYSICAL_ID_CHANGED'))
+})
+
+test('four-input prepared resources enter the formal deletion preview with retention and dependencies', async t => {
+  const io = await scene(t)
+  const prepared = await io.bootstrapMaterials()
+  const plan = await io.plan(deploy, prepared.file)
+  const parked = await io.apply(deploy, prepared.file, plan, 2)
+  assert.equal(parked.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED')
+  assert.match(parked.environment.rdsEncryptionKeyArn, /^arn:aws:kms:eu-west-1:123456789012:key\//)
+  const state = io.targets.bootstrap
+  const normal = { ...prepared.target, mode: 'update', stackIds: state.stackIds }
+  const deletion = { freeze: {
+    routes: [{ ruleArn: parked.environment.bindings.FirstOpenSharedWebListenerRule.physicalId }], services: [],
+    controlDatabase: { identifier: normal.rds.identifier, resourceId: state.dbi, host: state.host,
+      database: 'techlong_control', readRole: 'techlong_retirement_reader' } },
+  databases: [{ dbiResourceId: state.dbi, instanceIdentifier: normal.rds.identifier, host: state.host,
+    evidenceSha256: hash('synthetic database catalog'), databases: [{ name: 'techlong_control', owner: 'platform' }, { name: 'tenant_alpha_db', owner: 'tenant' }],
+    snapshotDisposition: 'delete', deleteAutomatedBackups: true }] }
+  const config = await io.materials({ ...normal, deletion }, undefined, 0, prepared.receipt)
+  const before = await io.read()
+  const preview = await io.plan(retire, config)
+  const bases = preview.manifest.details.coverage.preparedBase
+  assert.ok(!bases.some(row => row.kind === 'kms-key' || row.kind === 'kms-alias'))
+  assert.equal(bases.find(row => row.kind === 'ecr-repository').action, 'delete')
+  assert.ok(bases.filter(row => row.kind !== 'ecr-repository').every(row => row.action === 'retain'))
+  assert.deepEqual(writes(await io.read()), writes(before))
+  const result = await io.apply(retire, config, preview)
+  assert.equal(result.outcome, 'DELETION_VERIFIED')
+  const after = await io.read()
+  assert.deepEqual(after.environments[io.byName('neighbor')], before.environments[io.byName('neighbor')])
+  assert.deepEqual(after.shared, before.shared)
+  assert.equal(after.environments[io.byName('bootstrap')].foundationBase.repositoryDeleted, true)
+  assert.equal(after.environments[io.byName('bootstrap')].nativeKmsCreated, true)
+})
+
+test('the approved native RDS installation resumes after the default key appears and execution acknowledgement is lost', async t => {
+  const io = await scene(t)
+  const prepared = await io.bootstrapMaterials()
+  const original = await io.plan(deploy, prepared.file)
+  await io.fault('bootstrap', 'install-lost-execute-ack')
+  const interrupted = await io.apply(deploy, prepared.file, original, 2)
+  assert.equal(interrupted.outcome, 'RESULT_UNCONFIRMED')
+  await io.fault('bootstrap', undefined)
+  const resumed = await io.apply(deploy, prepared.file, original, 2)
+  assert.equal(resumed.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED', JSON.stringify(resumed))
+  assert.match(resumed.environment.rdsEncryptionKeyArn, /^arn:aws:kms:eu-west-1:123456789012:key\//)
+  const cloud = await io.read()
+  const creates = cloud.calls.filter(row => row.operation === 'cloudformation:create-change-set')
+  assert.equal(creates.length, 2)
+  assert.ok(creates.every(row => !Object.hasOwn(row.input, 'RoleARN')))
+  assert.equal(cloud.calls.filter(row => row.operation === 'cloudformation:execute-change-set').length, 2)
+})
+
 test('automatically planned network passes the deploy plan with an unchanged main route table', async t => {
   const io = await scene(t)
   const { file, target } = await io.prepareMaterials(io.names.second, { newNetwork: true })
@@ -385,12 +485,22 @@ test('2 second account prepares missing pins, creates both stacks and publishes 
   assert.deepEqual(task.ContainerDefinitions[0].Command, ['node', 'ops/platform-hosting-v1/start.mjs'])
   assert.ok(task.ContainerDefinitions[0].Secrets.every(pin => pin.ValueFrom.startsWith('arn:aws:secretsmanager:eu-west-1:123456789012:')))
   const env = Object.fromEntries(task.ContainerDefinitions[0].Environment.map(({ Name, Value }) => [Name, Value]))
+  assert.ok(!Object.keys(env).some(key => /AWS_(ACCESS|SECRET_ACCESS|SESSION_TOKEN|PROFILE)/.test(key)))
+  assert.ok(!task.TaskRoleArn)
+  assert.ok(!platform.roleArn && !cell.roleArn)
   const policy = ingressPolicy(env, { host: '0.0.0.0', port: 3000 })
   for (const [host, expected] of [[io.names.second.edge.domain, 0], [io.names.sandbox.edge.domain, 421]]) {
     const headers = { host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443' }
     assert.equal(checkIngress({ rawHeaders: Object.entries(headers).flat(), headers, url: '/login', method: 'GET' }, policy), expected)
   }
   const state = await io.read()
+  const webPolicy = state.environments[io.byName('second')].foundationBase.policies[task.ExecutionRoleArn.split('/').at(-1)].TechlongPlatformFoundation
+  for (const pin of task.ContainerDefinitions[0].Secrets) {
+    const parts = pin.ValueFrom.split(':')
+    const arn = parts.slice(0, 7).join(':'), version = parts[9]
+    assert.ok(webPolicy.Statement.some(row => row.Action === 'secretsmanager:GetSecretValue' && row.Resource === arn &&
+      row.Condition.StringEquals['secretsmanager:VersionId'] === version), pin.Name)
+  }
   assert.ok(state.webReads.every(read => read.origin === 'https://' + io.names.second.edge.domain))
   assert.ok(state.calls.some(row => row.operation === 'iam:simulate-principal-policy' && row.input.PolicySourceArn === task.ExecutionRoleArn))
   assert.deepEqual(state.unexpected, [])
@@ -579,7 +689,7 @@ test('5 deletes the approved platform and Cell, retaining a second environment a
   const deletion = deletionConfig(io, 'second', installed)
   const config = await io.materials({ ...normal, deletion }, receipt)
   const approved = await io.plan(retire, config)
-  assert.equal(approved.manifest.scope.principalArn, deletion.principalArn)
+  assert.equal(approved.manifest.scope.principalArn, normal.principalArn)
   assert.equal(approved.manifest.details.coverage.retainedShared.network.vpcId, normal.network.vpcId)
   const before = await io.read()
   const result = await io.apply(retire, config, approved)

@@ -47,9 +47,36 @@ function selectEc2(rows, input, ids, id, filter) {
 
 export async function createFoundationPrepareOfflineTransport({ target, directory }) {
   const path = join(directory, 'provider-state.json')
-  const state = JSON.parse(await readFile(path, 'utf8'))
+  const state = await readFile(path, 'utf8').then(JSON.parse).catch(error => {
+    if (error.code === 'ENOENT') return newMockState()
+    throw error
+  })
   const { scope, edge } = target
   const network = target.network ?? {}
+  if (!state.baseSeeded && target.coordinationTableId && target.rds.kmsKeyArn && !state.coordination) {
+    state.baseSeeded = true
+    const name = target.names.coordination
+    state.coordination ??= { TableName: name, TableArn: `arn:aws:dynamodb:${scope.region}:${scope.account}:table/${name}`,
+      TableId: target.coordinationTableId, TableStatus: 'ACTIVE', KeySchema: [{ AttributeName: 'operationKey', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'operationKey', AttributeType: 'S' }] }
+    state.repository ??= { repositoryName: target.repository, repositoryArn: `arn:aws:ecr:${scope.region}:${scope.account}:repository/${target.repository}`,
+      registryId: scope.account, imageTagMutability: 'IMMUTABLE', imageScanningConfiguration: { scanOnPush: true }, encryptionConfiguration: { encryptionType: 'AES256' } }
+    state.repositoryTags ??= []
+    state.key ??= { KeyId: target.rds.kmsKeyArn.split('/').at(-1), Arn: target.rds.kmsKeyArn, AWSAccountId: scope.account,
+      KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: 'CUSTOMER', KeyState: 'Enabled', Enabled: true }
+    state.baseRoles ??= Object.fromEntries(Object.entries(target.roles).map(([key, arn], index) => [arn.split('/').at(-1), {
+      Arn: arn, RoleName: arn.split('/').at(-1), RoleId: `AROATESTEXAMPLE000${index + 1}`, Tags: [],
+      AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: {
+        Service: key === 'webExecution' ? 'ecs-tasks.amazonaws.com' : 'cloudformation.amazonaws.com' }, Action: 'sts:AssumeRole' }] },
+    }]))
+    for (const key of state.missingBase ?? []) {
+      if (key === 'platformRole' || key === 'cellRole' || key === 'webExecutionRole') {
+        const arn = target.roles[key.replace(/Role$/, '')]
+        if (arn) delete state.baseRoles[arn.split('/').at(-1)]
+      }
+      else delete state[key]
+    }
+  }
   state.vpcs ??= network.vpcId ? [testVpc(scope.account, network.vpcCidr, network.vpcId)] : []
   state.internetGateways ??= network.internetGatewayId
     ? [testInternetGateway(scope.account, network.internetGatewayId, network.vpcId)] : []
@@ -75,7 +102,112 @@ export async function createFoundationPrepareOfflineTransport({ target, director
   function model(key, input) {
     switch (key) {
       case 'sts:get-caller-identity': return { Account: state.foreignIdentity ? '222222222222' : scope.account,
-        Arn: scope.principalArn, UserId: 'AIDATESTEXAMPLE123456' }
+        Arn: state.bootstrapIdentity?.Arn ?? scope.principalArn, UserId: state.bootstrapIdentity?.UserId ?? scope.principalId ?? 'AIDATESTEXAMPLE123456' }
+      case 'cloudformation:describe-stacks': return { Stacks: (state.bootstrapStacks ?? []).filter(row => !input.StackName || row.StackId === input.StackName) }
+      case 'cloudformation:list-stack-resources': return { StackResourceSummaries: state.bootstrapResources ?? [] }
+      case 'rds:describe-db-instances': return { DBInstances: state.bootstrapDb ? [state.bootstrapDb] : [] }
+      case 'dynamodb:describe-table': {
+        if (!state.coordination) throw denied('ResourceNotFoundException')
+        assert.equal(input.TableName, state.coordination.TableName)
+        return { Table: state.coordination }
+      }
+      case 'dynamodb:list-tags-of-resource': return { Tags: state.coordinationTags ?? [] }
+      case 'dynamodb:create-table': {
+        assert.ok(!state.coordination)
+        state.coordination = { TableName: input.TableName, TableArn: `arn:aws:dynamodb:${scope.region}:${scope.account}:table/${input.TableName}`,
+          TableId: state.nextCoordinationId ?? '00000000-0000-4000-8000-000000000031', KeySchema: input.KeySchema,
+          AttributeDefinitions: input.AttributeDefinitions, TableStatus: 'ACTIVE' }
+        state.coordinationTags = input.Tags
+        return { TableDescription: state.coordination }
+      }
+      case 'ecr:describe-repositories': if (!state.repository) throw denied('RepositoryNotFoundException'); else return { repositories: [state.repository] }
+      case 'ecr:list-tags-for-resource': return { tags: state.repositoryTags }
+      case 'ecr:describe-images': return { imageDetails: state.images ?? [] }
+      case 'ecr:get-repository-policy':
+        if (!state.repositoryPolicy) throw denied('RepositoryPolicyNotFoundException')
+        return { registryId: scope.account, repositoryName: input.repositoryName, policyText: state.repositoryPolicy }
+      case 'ecr:set-repository-policy': state.repositoryPolicy = input.policyText; return {}
+      case 'ecr:delete-repository': assert.equal(input.force, false); assert.equal((state.images ?? []).length, 0); delete state.repository; return {}
+      case 'ecr:create-repository': {
+        assert.ok(!state.repository)
+        state.repository = { repositoryName: input.repositoryName, registryId: scope.account,
+          repositoryArn: `arn:aws:ecr:${scope.region}:${scope.account}:repository/${input.repositoryName}`,
+          repositoryUri: `${scope.account}.dkr.ecr.${scope.region}.amazonaws.com/${input.repositoryName}`,
+          imageTagMutability: input.imageTagMutability, imageScanningConfiguration: input.imageScanningConfiguration,
+          encryptionConfiguration: input.encryptionConfiguration }
+        state.repositoryTags = input.tags
+        return { repository: state.repository }
+      }
+      case 'kms:describe-key': {
+        const row = state.key
+        if (!row || ![row.KeyId, row.Arn, state.keyAlias].filter(Boolean).includes(input.KeyId)) throw denied('NotFoundException')
+        return { KeyMetadata: row }
+      }
+      case 'kms:list-keys': return { Keys: state.key ? [{ KeyId: state.key.KeyId, KeyArn: state.key.Arn }] : [], Truncated: false }
+      case 'kms:list-resource-tags': return { Tags: state.keyTags ?? [], Truncated: false }
+      case 'kms:list-aliases': return { Aliases: state.keyAlias ? [{ AliasName: state.keyAlias, TargetKeyId: state.key?.KeyId }] : [], Truncated: false }
+      case 'kms:get-key-policy': return { Policy: state.keyPolicy ?? JSON.stringify({ Version: '2012-10-17', Statement: [
+        { Effect: 'Allow', Principal: { AWS: `arn:aws:iam::${scope.account}:root` }, Action: 'kms:*', Resource: '*' },
+      ] }) }
+      case 'kms:create-key': {
+        assert.ok(!state.key)
+        const KeyId = state.nextKeyId ?? '00000000-0000-4000-8000-000000000032'
+        state.key = { KeyId, Arn: `arn:aws:kms:${scope.region}:${scope.account}:key/${KeyId}`, AWSAccountId: scope.account,
+          KeyUsage: input.KeyUsage, KeySpec: input.KeySpec, KeyManager: 'CUSTOMER', KeyState: 'Enabled', Enabled: true }
+        state.keyTags = input.Tags
+        state.keyPolicy = input.Policy
+        return { KeyMetadata: state.key }
+      }
+      case 'kms:create-alias': assert.equal(input.TargetKeyId, state.key.KeyId); state.keyAlias = input.AliasName; return {}
+      case 'iam:get-role': {
+        const role = state.baseRoles?.[input.RoleName]
+        if (!role) throw denied('NoSuchEntity')
+        return { Role: role }
+      }
+      case 'iam:list-role-policies': return { PolicyNames: Object.keys(state.basePolicies?.[input.RoleName] ?? {}), IsTruncated: false }
+      case 'iam:list-attached-role-policies': return { AttachedPolicies: [], IsTruncated: false }
+      case 'iam:get-role-policy': return { PolicyDocument: state.basePolicies[input.RoleName][input.PolicyName] }
+      case 'iam:get-policy': {
+        const row = state.boundaries?.[input.PolicyArn]
+        if (!row) throw denied('NoSuchEntity')
+        return { Policy: row.policy }
+      }
+      case 'iam:list-policy-tags': return { Tags: state.boundaries[input.PolicyArn].tags, IsTruncated: false }
+      case 'iam:get-policy-version': return { PolicyVersion: { Document: state.boundaries[input.PolicyArn].document, VersionId: 'v1' } }
+      case 'iam:create-policy': {
+        state.boundaries ??= {}
+        const arn = `arn:aws:iam::${scope.account}:policy/${input.PolicyName}`
+        assert.ok(!state.boundaries[arn])
+        const policy = { Arn: arn, PolicyId: `ANPATESTEXAMPLE${String(Object.keys(state.boundaries).length + 1).padStart(4, '0')}`, DefaultVersionId: 'v1' }
+        state.boundaries[arn] = { policy, tags: input.Tags, document: JSON.parse(input.PolicyDocument) }
+        return { Policy: policy }
+      }
+      case 'iam:simulate-principal-policy': return { EvaluationResults: input.ActionNames.flatMap(EvalActionName => input.ResourceArns.map(EvalResourceName => {
+        const override = state.iamEvaluationOverrides?.find(row => (!row.principal || row.principal === input.PolicySourceArn) &&
+          row.action === EvalActionName && (!row.resource || row.resource === EvalResourceName) && (!row.contextName ||
+            input.ContextEntries?.some(entry => entry.ContextKeyName === row.contextName && entry.ContextKeyValues.includes(row.contextValue) &&
+              (!row.contextType || entry.ContextKeyType === row.contextType))))
+        return { EvalActionName, EvalResourceName, EvalDecision: override?.decision ??
+          (state.missingIamActions?.includes(EvalActionName) ? 'implicitDeny' : 'allowed'),
+          ...(override?.missingContext && { MissingContextValues: override.missingContext }),
+          ...(override?.boundaryBlocked && { PermissionsBoundaryDecisionDetail: { AllowedByPermissionsBoundary: false } }) }
+      })) }
+      case 'iam:create-role': {
+        state.baseRoles ??= {}
+        assert.ok(!state.baseRoles[input.RoleName])
+        const role = { RoleName: input.RoleName, Arn: `arn:aws:iam::${scope.account}:role/${input.RoleName}`,
+          RoleId: `AROATESTEXAMPLE${String(Object.keys(state.baseRoles).length + 1).padStart(4, '0')}`,
+          AssumeRolePolicyDocument: JSON.parse(input.AssumeRolePolicyDocument), Tags: input.Tags,
+          PermissionsBoundary: { PermissionsBoundaryArn: input.PermissionsBoundary } }
+        state.baseRoles[input.RoleName] = role
+        return { Role: role }
+      }
+      case 'iam:put-role-policy': {
+        state.basePolicies ??= {}
+        state.basePolicies[input.RoleName] ??= {}
+        state.basePolicies[input.RoleName][input.PolicyName] = JSON.parse(input.PolicyDocument)
+        return {}
+      }
       case 'ec2:describe-availability-zones': {
         const zones = state.availabilityZones ?? ['a', 'b', 'c', 'd'].map((suffix, index) => ({
           ZoneName: scope.region + suffix, ZoneId: `test-az${index + 1}`, ZoneType: 'availability-zone',
@@ -147,7 +279,7 @@ export async function createFoundationPrepareOfflineTransport({ target, director
       case 'route53:create-hosted-zone':
         assert.equal(state.zone, undefined)
         state.zone = { Id: '/hostedzone/ZFOUNDATION01', Name: input.Name, CallerReference: input.CallerReference,
-          Config: { PrivateZone: false } }
+          Config: { ...input.HostedZoneConfig, PrivateZone: false } }
         return { HostedZone: state.zone }
       case 'route53:change-tags-for-resource': state.zoneTags = input.AddTags; return {}
       case 'route53:list-resource-record-sets': return { ResourceRecordSets: state.records }
@@ -174,9 +306,11 @@ export async function createFoundationPrepareOfflineTransport({ target, director
         state.certTags = input.Tags
         return { CertificateArn: acmArn }
       case 'secretsmanager:describe-secret':
-        if (!state.secret) throw denied('ResourceNotFoundException')
+        if (!state.secret || ![state.secret.name, state.secret.arn].includes(input.SecretId)) throw denied('ResourceNotFoundException')
         return { ARN: state.secret.arn, Name: state.secret.name, KmsKeyId: state.secret.kmsKeyId,
-          VersionIdsToStages: { [state.secret.version]: ['AWSCURRENT'] }, Tags: state.secret.tags }
+          Description: state.secret.description, VersionIdsToStages: { [state.secret.version]: ['AWSCURRENT'] }, Tags: state.secret.tags }
+      case 'secretsmanager:list-secrets': return { SecretList: state.secret ? [{ ARN: state.secret.arn,
+        Name: state.secret.name, Description: state.secret.description, Tags: state.secret.tags }] : [] }
       case 'secretsmanager:get-secret-value':
         assert.equal(input.SecretId, state.secret.arn)
         assert.equal(input.VersionId, state.secret.version)
@@ -185,7 +319,7 @@ export async function createFoundationPrepareOfflineTransport({ target, director
         assert.equal(state.secret, undefined)
         assert.ok(Object.values(JSON.parse(input.SecretString)).includes(ca.toString('utf8')))
         state.secret = { arn: secretArn(input.Name), name: input.Name, version: input.ClientRequestToken,
-          tags: input.Tags, value: input.SecretString, kmsKeyId: input.KmsKeyId }
+          tags: input.Tags, description: input.Description, value: input.SecretString, kmsKeyId: input.KmsKeyId }
         return { ARN: state.secret.arn, VersionId: state.secret.version }
       default: throw Error('Unexpected offline AWS request: ' + key)
     }
@@ -195,7 +329,7 @@ export async function createFoundationPrepareOfflineTransport({ target, director
     const run = serial.then(async () => {
       const key = `${service}:${action}`
       state.calls.push(key)
-      if (!/^(list|get|describe|head)-/.test(action)) state.writes.push(key)
+      if (!/^(list|get|describe|head|simulate)-/.test(action)) state.writes.push(key)
       try {
         if (key === 'ec2:describe-vpcs' && !input.VpcIds && state.appearVpcOnInventory) {
           if (--state.appearVpcOnInventory.remaining === 0) {
@@ -208,6 +342,10 @@ export async function createFoundationPrepareOfflineTransport({ target, director
         if (state.denyOnce === key) {
           delete state.denyOnce
           throw denied('AccessDeniedException')
+        }
+        if (state.throttleOnce === key) {
+          delete state.throttleOnce
+          throw denied('ThrottlingException')
         }
         const result = model(key, input)
         if (state.loseOnce === key) {
@@ -225,4 +363,57 @@ export async function createFoundationPrepareOfflineTransport({ target, director
 
   return { request, loadRegionalCa: regionalCa, sleep: async () => {}, now,
     resolveNs: async () => state.externalDns ? ['ns.example.net.'] : nameservers }
+}
+
+export async function createFoundationBootstrapIdentityRequest({ directory, inputs }) {
+  const path = join(directory, 'provider-state.json')
+  const state = await readFile(path, 'utf8').then(JSON.parse).catch(error => {
+    if (error.code === 'ENOENT') return newMockState()
+    throw error
+  })
+  const account = inputs.region === 'eu-west-1' ? '123456789012' : '402010193138'
+  state.bootstrapIdentity ??= { Account: account, Arn: `arn:aws:iam::${account}:user/bootstrap-test`, UserId: 'AIDATESTEXAMPLE123456' }
+  await writeFile(path, JSON.stringify(state))
+  const request = async (service, action, input) => {
+    state.calls.push(`${service}:${action}`)
+    await writeFile(path, JSON.stringify(state))
+    if (service === 'sts' && action === 'get-caller-identity') return state.bootstrapIdentity
+    if (service === 'iam' && action === 'get-role') return { Role: state.baseRoles?.[input.RoleName] ?? state.bootstrapCallerRole }
+    if (service === 'route53' && action === 'list-hosted-zones-by-name') return { HostedZones: state.zone ? [state.zone] : [], IsTruncated: false }
+    if (service === 'route53' && action === 'get-hosted-zone') return { HostedZone: state.zone, DelegationSet: { NameServers: nameservers } }
+    if (service === 'cloudformation' && action === 'describe-stacks') return { Stacks: state.bootstrapStacks ?? [] }
+    if (service === 'cloudformation' && action === 'get-template') return { TemplateBody: state.bootstrapTemplates?.[input.StackName] }
+    if (service === 'cloudformation' && action === 'list-stack-resources') return { StackResourceSummaries: state.bootstrapResources ?? [] }
+    if (service === 'ec2' && action === 'describe-vpcs') return { Vpcs: state.vpcs.filter(row => input.VpcIds.includes(row.VpcId)) }
+    if (service === 'ec2' && action === 'describe-internet-gateways') return { InternetGateways: state.internetGateways }
+    if (service === 'ec2' && action === 'describe-subnets') return { Subnets: state.subnets.filter(row => input.SubnetIds.includes(row.SubnetId)) }
+    if (service === 'rds' && action === 'describe-db-instances') return { DBInstances: state.bootstrapDb ? [state.bootstrapDb] : [] }
+    if (service === 'secretsmanager' && action === 'list-secrets') return { SecretList: state.secret ? [{ ARN: state.secret.arn,
+      Name: state.secret.name, Description: state.secret.description, Tags: state.secret.tags }] : [] }
+    if (service === 'resourcegroupstaggingapi' && action === 'get-resources') return { ResourceTagMappingList: [
+      ...(state.coordination ? [{ ResourceARN: state.coordination.TableArn, Tags: state.coordinationTags }] : []),
+      ...(state.repository ? [{ ResourceARN: state.repository.repositoryArn, Tags: state.repositoryTags.map(row => ({ Key: row.key, Value: row.value })) }] : []),
+      ...(state.vpcs ?? []).map(vpc => ({ ResourceARN: `arn:aws:ec2:${inputs.region}:${account}:vpc/${vpc.VpcId}`, Tags: vpc.Tags })),
+    ].filter(row => row.Tags?.some(t => t.Key === 'techlong:foundation-owner' && t.Value === input.TagFilters[0].Values[0])) }
+    if (service === 'iam' && action === 'list-roles') return { Roles: Object.values(state.baseRoles ?? {}) }
+    if (service === 'dynamodb' && action === 'describe-table') return { Table: state.coordination }
+    if (service === 'dynamodb' && action === 'list-tables') return { TableNames: state.coordination ? [state.coordination.TableName] : [] }
+    if (service === 'dynamodb' && action === 'list-tags-of-resource') return { Tags: state.coordinationTags ?? [] }
+    if (service === 'ecr' && action === 'describe-repositories') {
+      if (!state.repository) throw Object.assign(Error('RepositoryNotFoundException'), { providerCode: 'RepositoryNotFoundException' })
+      return { repositories: [state.repository] }
+    }
+    if (service === 'ecr' && action === 'list-tags-for-resource') return { tags: state.repositoryTags ?? [] }
+    if (service === 'kms' && action === 'describe-key') {
+      if (state.key?.Arn !== input.KeyId) throw Object.assign(Error('NotFoundException'), { providerCode: 'NotFoundException' })
+      return { KeyMetadata: state.key }
+    }
+    if (service === 'kms' && action === 'list-aliases') return { Aliases: state.keyAlias ? [{ AliasName: state.keyAlias, TargetKeyId: state.key?.KeyId }] : [] }
+    if (service === 'acm' && action === 'list-certificates') return { CertificateSummaryList: state.cert ? [state.cert] : [] }
+    if (service === 'acm' && action === 'describe-certificate') return { Certificate: state.cert }
+    if (service === 'acm' && action === 'list-tags-for-certificate') return { Tags: state.certTags ?? [] }
+    throw Error(`Unexpected bootstrap identity request: ${service}:${action}`)
+  }
+  request.resolveNs = async () => state.externalDns ? ['ns.example.net.'] : nameservers
+  return request
 }

@@ -1,6 +1,8 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { errorCode, requireState } from './permanent-cli.mjs'
 import { ec2Id } from './permanent-target.mjs'
+import { readRdsEncryptionKey } from './rds-encryption-key.mjs'
+import { inspectFoundationRoleTrust } from './foundation-iam-trust.mjs'
 
 const filter = (Name, ...Values) => ({ Name, Values })
 const regional = ({ region, account }, service, type) => `arn:aws:${service}:${region}:${account}:${type}`
@@ -148,10 +150,11 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
       return { id: edge.hostedZoneId, name: edge.zoneName }
     },
     kms: async () => {
-      const { KeyMetadata: key } = await request('kms', 'describe-key', { KeyId: rds.kmsKeyArn })
-      requireState(key?.Arn === rds.kmsKeyArn && key.AWSAccountId === scope.account && key.KeyState === 'Enabled' &&
-        key.Enabled === true && key.KeyUsage === 'ENCRYPT_DECRYPT' && key.KeySpec === 'SYMMETRIC_DEFAULT', 'RDS_KMS_KEY_MISMATCH')
-      return key.Arn
+      const key = await readRdsEncryptionKey(request, scope, rds, { allowAbsent: !stack?.bindings.FirstOpenPostgresDatabase })
+      // The AWS-managed alias may first bind a physical key during the
+      // approved RDS create. Its binding is independently checked above.
+      return rds.kmsMode === 'aws-managed-default' && !rds.kmsKeyArn ?
+        'alias/aws/rds (native default)' : key?.Arn ?? 'alias/aws/rds (native default on first creation)'
     },
     repository: async () => {
       const arn = regional(scope, 'ecr', 'repository/' + repository)
@@ -168,6 +171,10 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
       requireState(Array.isArray(DBInstances) && DBInstances.length <= 1 && (DBInstances.length === 0 ||
         (stack?.bindings.FirstOpenPostgresDatabase?.physicalId === rds.identifier && DBInstances[0].DBInstanceIdentifier === rds.identifier)),
       'RDS_IDENTIFIER_ALREADY_IN_USE')
+      if (DBInstances.length) {
+        requireState(DBInstances[0].StorageEncrypted === true && Boolean(DBInstances[0].KmsKeyId), 'RDS_STORAGE_ENCRYPTION_MISMATCH')
+        await readRdsEncryptionKey(request, scope, rds, { actualArn: DBInstances[0].KmsKeyId })
+      }
       return rds.identifier
     },
     dnsRecord: async () => {
@@ -190,7 +197,9 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
     ...Object.fromEntries(Object.entries(roles).map(([id, arn]) => [id + 'Role', async () => {
       const { Role: role } = await request('iam', 'get-role', { RoleName: arn.split('/').at(-1) })
       requireState(role?.Arn === arn && role.RoleId, 'EXECUTION_ROLE_SCOPE_MISMATCH')
-      return { arn, id: role.RoleId }
+      const trust = role.AssumeRolePolicyDocument === undefined ? null : inspectFoundationRoleTrust(role.AssumeRolePolicyDocument, target, id)
+      requireState(!trust || trust.compatible, 'EXECUTION_ROLE_TRUST_MISMATCH')
+      return { arn, id: role.RoleId, ...(trust && { trustSha256: trust.sha256 }) }
     }])),
   }
   const names = selected ?? Object.keys(checks)
@@ -200,7 +209,7 @@ export async function checkTargetPrerequisites(request, target, stack, { selecte
   names.forEach((id, index) => {
     const result = results[index]
     if (result.status === 'fulfilled') verified[id] = result.value
-    else blockers.push({ id, code: errorCode(result.reason) })
+    else blockers.push({ id, code: errorCode(result.reason), ...(result.reason.awsDiagnostic && { aws: result.reason.awsDiagnostic }) })
   })
   blockers.push(...(verified.network?.blockers ?? []))
   return { verified, blockers }
@@ -211,7 +220,7 @@ export async function checkSharedDeletionResources(request, target, platformStac
   const preparedNetwork = preparedExclusive.includes('vpc') && preparedExclusive.includes('internetGateway') &&
     !applicationRouteTableId && Object.keys(gatewayEndpoints ?? {}).length === 0
   const selected = ['coordination', 'network', 'certificate', 'hostedZone', 'kms', 'repository',
-    'platformRole', 'cellRole', 'webExecutionRole'].filter(key => !preparedExclusive.includes(key) &&
+    ...Object.keys(target.roles).map(key => key + 'Role')].filter(key => !preparedExclusive.includes(key) &&
       (key !== 'network' || platformStack || !preparedNetwork))
   const { verified, blockers } = await checkTargetPrerequisites(request, target, platformStack, { selected, verifyOwnedNetwork: false })
   const gatewayBlockers = verified.network?.blockers ?? []
@@ -236,7 +245,9 @@ export async function checkTargetWebRole(request, target, pins, image) {
     })
     requireState(!IsTruncated && EvaluationResults?.length === ActionNames.length && ActionNames.every(action =>
       EvaluationResults.some(row => row.EvalActionName === action && row.EvalResourceName === ResourceArns[0] &&
-        row.EvalDecision === 'allowed' && !row.MissingContextValues?.length)), code)
+        row.EvalDecision === 'allowed' && !row.MissingContextValues?.length &&
+        row.PermissionsBoundaryDecisionDetail?.AllowedByPermissionsBoundary !== false &&
+        row.OrganizationsDecisionDetail?.AllowedByOrganizations !== false)), code)
   }
   await Promise.all([
     simulate(['*'], ['ecr:GetAuthorizationToken'], [], 'WEB_ECR_TOKEN_PERMISSION'),
@@ -249,4 +260,20 @@ export async function checkTargetWebRole(request, target, pins, image) {
     ]),
   ])
   return { roleArn: target.roles.webExecution, sha256: hash({ pins, image }) }
+}
+
+export async function checkLegacyStackPassRole(request, target, roleArns) {
+  const principal = target.roles.platform
+  if (!principal) return
+  for (const arn of roleArns) {
+    const { EvaluationResults, IsTruncated } = await request('iam', 'simulate-principal-policy', {
+      PolicySourceArn: principal, ResourceArns: [arn], ActionNames: ['iam:PassRole'],
+      ContextEntries: [{ ContextKeyName: 'iam:PassedToService', ContextKeyValues: ['ecs-tasks.amazonaws.com'], ContextKeyType: 'string' }],
+    })
+    const row = EvaluationResults?.[0]
+    requireState(!IsTruncated && EvaluationResults?.length === 1 && row.EvalActionName === 'iam:PassRole' &&
+      row.EvalResourceName === arn && row.EvalDecision === 'allowed' && !row.MissingContextValues?.length &&
+      row.PermissionsBoundaryDecisionDetail?.AllowedByPermissionsBoundary !== false &&
+      row.OrganizationsDecisionDetail?.AllowedByOrganizations !== false, 'LEGACY_STACK_WEB_PASS_ROLE')
+  }
 }

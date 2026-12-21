@@ -13,8 +13,6 @@
     "roleArn": "arn:aws:iam::123456789012:role/ExampleStagingEcrPublisher"
   },
   "roles": {
-    "platform": "arn:aws:iam::123456789012:role/ExamplePlatformCloudFormation",
-    "cell": "arn:aws:iam::123456789012:role/ExampleCellCloudFormation",
     "webExecution": "arn:aws:iam::123456789012:role/ExampleWebTaskExecution"
   },
   "network": {

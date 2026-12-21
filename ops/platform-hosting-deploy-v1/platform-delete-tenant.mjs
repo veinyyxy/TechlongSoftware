@@ -507,6 +507,7 @@ async function createTenantRetirementAdapter({ config, scope, request, transport
 export function tenantRetirementMain([instanceId, ...argv]) {
   requireState(instancePattern.test(instanceId ?? ''), 'TENANT_RETIREMENT_INSTANCE_REQUIRED')
   return runPlatformCli({
+    tenantCleanup: true,
     operation: 'delete', argv, createAdapter: options => createTenantRetirementAdapter(options, instanceId),
     plan: ({ adapter }) => adapter.plan(), apply: ({ adapter }, approved, effects) => adapter.apply(approved, effects),
     validateApproved(approved) {

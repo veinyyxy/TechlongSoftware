@@ -179,7 +179,7 @@ async function createAdapter({ config, scope, request, transport }, executionId)
 
 export function failedFirstOpenRetirementMain([executionId, ...argv]) {
   need(executionPattern.test(executionId ?? ''), 'EXECUTION_ID_REQUIRED')
-  return runPlatformCli({ operation: 'delete', argv,
+  return runPlatformCli({ operation: 'delete', argv, tenantCleanup: true,
     createAdapter: options => createAdapter(options, executionId),
     plan: ({ adapter }) => adapter.plan(), apply: ({ adapter }, approved, effects) => adapter.apply(approved, effects),
     validateApproved(approved) {

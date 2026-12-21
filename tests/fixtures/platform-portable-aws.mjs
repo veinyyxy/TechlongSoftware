@@ -102,9 +102,11 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       RouteTableIds: current.fault === 'unassociated' ? [] : [appTable, ...(current.extraGatewayRoutes?.[service] ?? [])],
       PolicyDocument: JSON.stringify(external ? gatewayPolicy : platform()[id].Properties.PolicyDocument) }]
   })
+  const nativeKmsArn = readArn('kms', 'key/00000000-0000-4000-8000-000000000032')
+  const effectiveKmsArn = rds.kmsKeyArn ?? nativeKmsArn
   const db = () => ({ DBInstanceIdentifier: rds.identifier, DBInstanceArn: dbArn, DbiResourceId: dbi, DBInstanceStatus: 'available',
     Engine: 'postgres', EngineVersion: '16.14', Port: 5432, DBName: 'techlong_control', PubliclyAccessible: false,
-    DeletionProtection: current.protected !== false, StorageEncrypted: true, KmsKeyId: rds.kmsKeyArn,
+    DeletionProtection: current.protected !== false, StorageEncrypted: true, KmsKeyId: effectiveKmsArn,
     Endpoint: { Address: host, Port: 5432 }, DBSubnetGroup: { VpcId: network.vpcId,
       DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup },
     VpcSecurityGroups: [{ VpcSecurityGroupId: physical.FirstOpenPostgresSecurityGroup, Status: 'active' }] })
@@ -204,6 +206,8 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
         if (change.type === 'CREATE' && side === 'platform') current.dbPresent = true
       }
       change.response.ExecutionStatus = 'EXECUTE_COMPLETE'
+      if (side === 'platform' && change.type === 'CREATE' && current.fault === 'install-lost-execute-ack')
+        throw providerError('OFFLINE_CHANGE_SET_ACK_LOST')
       return {}
     }
     if (action === 'delete-stack') {
@@ -223,6 +227,7 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
     if (service === 'sts') return { Account: current.fault === 'identity' ? '999999999999' : account,
       Arn: scope.principalArn, UserId: scope.principalId ?? 'AIDAEXAMPLEPLATFORM1' }
     if (service === 'dynamodb') {
+      if (action === 'list-tags-of-resource' && current.foundationBase) return { Tags: current.foundationBase.coordinationTags ?? [] }
       if (action === 'describe-table' && firstOpen && input.TableName === firstOpen.ownershipTableArn) {
         return { Table: { TableArn: firstOpen.ownershipTableArn, TableId: 'first-open-authority-table', TableStatus: 'ACTIVE',
           KeySchema: [{ AttributeName: 'authority_key', KeyType: 'HASH' }] } }
@@ -364,9 +369,31 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       assert.deepEqual(input, { resourceOwner: 'SELF', resourceArns: subnetData().map(row => readArn('ec2', 'subnet/' + row.SubnetId)).sort() })
       return { resources: preparedNetwork.subnetShares ?? [] }
     }
-    if (service === 'kms') return { KeyMetadata: { Arn: rds.kmsKeyArn, KeyId: rds.kmsKeyArn.split('/').at(-1), AWSAccountId: account,
-      Enabled: true, KeyState: 'Enabled', KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: 'CUSTOMER' } }
+    if (service === 'kms' && current.foundationBase && action === 'list-resource-tags') return { Tags: current.foundationBase.keyTags ?? [] }
+    if (service === 'kms' && action === 'list-aliases') {
+      const managed = rds.kmsMode === 'aws-managed-default'
+      const nativeKeyAvailable = managed && (rds.kmsKeyArn || live('FirstOpenPostgresDatabase') || current.nativeKmsCreated)
+      const alias = nativeKeyAvailable ? 'alias/aws/rds' : current.foundationBase?.keyAlias
+      return { Aliases: alias ? [{ AliasName: alias, TargetKeyId: effectiveKmsArn.split('/').at(-1) }] :
+        managed ? [{ AliasName: 'alias/aws/rds' }] : [], Truncated: false }
+    }
+    if (service === 'kms') {
+      const managed = rds.kmsMode === 'aws-managed-default'
+      if (managed && !rds.kmsKeyArn && !live('FirstOpenPostgresDatabase') && !current.nativeKmsCreated) throw providerError('NotFoundException')
+      if (managed && live('FirstOpenPostgresDatabase')) current.nativeKmsCreated = true
+      return { KeyMetadata: { Arn: effectiveKmsArn, KeyId: effectiveKmsArn.split('/').at(-1), AWSAccountId: account,
+        Enabled: true, KeyState: 'Enabled', KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: managed ? 'AWS' : 'CUSTOMER' } }
+    }
     if (service === 'iam') {
+      const preparedRole = current.foundationBase?.roles?.[input.RoleName]
+      const preparedBoundary = current.foundationBase?.boundaries?.[input.PolicyArn]
+      if (action === 'get-role' && preparedRole) return { Role: preparedRole }
+      if (action === 'get-role-policy' && preparedRole && current.foundationBase?.policies?.[input.RoleName]?.[input.PolicyName]) {
+        return { ...input, PolicyDocument: current.foundationBase.policies[input.RoleName][input.PolicyName] }
+      }
+      if (action === 'get-policy' && preparedBoundary) return { Policy: preparedBoundary.policy }
+      if (action === 'list-policy-tags' && preparedBoundary) return { Tags: preparedBoundary.tags, IsTruncated: false }
+      if (action === 'get-policy-version' && preparedBoundary) return { PolicyVersion: { VersionId: 'v1', Document: preparedBoundary.document } }
       if (opening && [opening.mediaRoleBoundaryArn, opening.tenantExecutionRoleBoundaryArn].includes(input.PolicyArn) && input.PolicyArn) {
         if (action === 'get-policy') return { Policy: { Arn: input.PolicyArn, DefaultVersionId: 'v1', IsAttachable: true } }
         const render = input.PolicyArn === opening.mediaRoleBoundaryArn ? firstOpenMediaBoundaryPolicy : firstOpenTenantExecutionBoundaryPolicy
@@ -387,12 +414,31 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       if (action === 'list-role-policies') return { IsTruncated: false, PolicyNames: observed?.policyName ? [observed.policyName] : [] }
       if (action === 'list-attached-role-policies') return { IsTruncated: false,
         AttachedPolicies: (observed?.managedPolicies ?? []).map(({ arn: PolicyArn }) => ({ PolicyArn })) }
-      if (action === 'simulate-principal-policy') return { EvaluationResults: input.ActionNames.map(EvalActionName => ({
-        EvalActionName, EvalResourceName: input.ResourceArns[0], EvalDecision: current.fault === 'deny' ? 'explicitDeny' : 'allowed' })) }
+      if (action === 'simulate-principal-policy') {
+        const owned = current.foundationBase?.policies?.[input.PolicySourceArn.split('/').at(-1)]?.TechlongPlatformFoundation
+        const context = Object.fromEntries((input.ContextEntries ?? []).map(item => [item.ContextKeyName, item.ContextKeyValues]))
+        const grants = (statement, action, resource) => statement.Effect === 'Allow' &&
+          [statement.Action].flat().includes(action) && [statement.Resource].flat().includes(resource) &&
+          Object.entries(statement.Condition?.StringEquals ?? {}).every(([key, value]) => [value].flat().some(entry => context[key]?.includes(entry)))
+        return { EvaluationResults: input.ActionNames.map(EvalActionName => ({
+          EvalActionName, EvalResourceName: input.ResourceArns[0], EvalDecision: current.fault === 'deny' ? 'explicitDeny' :
+            owned && !owned.Statement.some(statement => grants(statement, EvalActionName, input.ResourceArns[0])) ? 'implicitDeny' : 'allowed' })) }
+      }
     }
     if (service === 'ecr') {
-      if (action === 'describe-repositories') return { repositories: current.fault === 'no-repository' ? [] : [repo] }
+      if (action === 'describe-repositories') {
+        if (current.foundationBase?.repositoryDeleted) throw providerError('RepositoryNotFoundException')
+        return { repositories: current.fault === 'no-repository' ? [] : [current.foundationBase?.repository ?? repo] }
+      }
+      if (action === 'list-tags-for-resource' && current.foundationBase) return { tags: current.foundationBase.repositoryTags ?? [] }
+      if (action === 'get-repository-policy' && current.foundationBase) {
+        if (!current.foundationBase.repositoryPolicy) throw providerError('RepositoryPolicyNotFoundException')
+        return { registryId: account, repositoryName: input.repositoryName, policyText: current.foundationBase.repositoryPolicy }
+      }
+      if (action === 'set-repository-policy' && current.foundationBase) { current.foundationBase.repositoryPolicy = input.policyText; return {} }
+      if (action === 'delete-repository' && current.foundationBase) { assert.equal(input.force, false); current.foundationBase.repositoryDeleted = true; return {} }
       if (action === 'describe-images') {
+        if (input.maxResults === 1 && current.foundationBase) return { imageDetails: config.target.release ? [{ imageDigest: config.target.release.image.split('@')[1] }] : [] }
         const tenantRepository = firstOpen?.tenantImage.split('/').slice(1).join('/').split('@')[0]
         if (input.repositoryName === tenantRepository) {
           return { imageDetails: [{ ...repo, repositoryName: tenantRepository, imageDigest: current.fault === 'wrong-tenant-image'
@@ -411,7 +457,8 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
     if (service === 'secretsmanager' && action === 'describe-secret') {
       const pin = secrets.find(pin => pin.arn === input.SecretId)
       assert.ok(pin, input.SecretId)
-      return { ARN: pin.arn, KmsKeyId: pin.kmsKeyArn, VersionIdsToStages: current.fault === 'missing-version' ? {} : { [pin.versionId]: ['AWSCURRENT'] } }
+      return { ARN: pin.arn, KmsKeyId: pin.kmsKeyArn, VersionIdsToStages: current.fault === 'missing-version' ? {} : { [pin.versionId]: ['AWSCURRENT'] },
+        ...(pin.arn === rds.ca.pin.arn && current.foundationBase && { Tags: current.foundationBase.caTags }) }
     }
     if (service === 'secretsmanager' && action === 'get-secret-value') {
       const pin = secrets.find(pin => pin.arn === input.SecretId && pin.versionId === input.VersionId)

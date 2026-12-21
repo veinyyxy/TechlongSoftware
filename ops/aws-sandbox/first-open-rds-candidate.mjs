@@ -33,7 +33,7 @@ function render(scope, target, sourceAllowed = value => typeof value === "string
       !scope.database.test(target.databaseName) ||
       !Number.isSafeInteger(target.storageGiB) || target.storageGiB < 20 || target.storageGiB > 65_536 ||
       !Number.isSafeInteger(target.backupRetentionDays) || target.backupRetentionDays < 1 || target.backupRetentionDays > 35 ||
-      typeof target.multiAz !== "boolean" || !(scope.kmsKey ?? kmsKey).test(target.kmsKeyArn)) throw Error("FIRST_OPEN_RDS_INSTANCE_SCOPE");
+      typeof target.multiAz !== "boolean" || !(scope.nativeEncryption === true || (scope.kmsKey ?? kmsKey).test(target.kmsKeyArn))) throw Error("FIRST_OPEN_RDS_INSTANCE_SCOPE");
   const SubnetIds = resolveSubnets(target.subnets, scope.vpcId);
   const sources = target.applicationSecurityGroups;
   if (!sources || Object.keys(sources).length !== scope.sources.length ||
@@ -61,7 +61,8 @@ function render(scope, target, sourceAllowed = value => typeof value === "string
         Type: "AWS::RDS::DBInstance", DeletionPolicy: "Retain", UpdateReplacePolicy: "Retain",
         Properties: { DBInstanceIdentifier: scope.instanceId, DBName: target.databaseName, Engine: "postgres", EngineVersion: "16.14",
           AutoMinorVersionUpgrade: false, DBInstanceClass: target.instanceClass, Port: 5432, NetworkType: "IPV4",
-          PubliclyAccessible: false, DeletionProtection: true, StorageEncrypted: true, KmsKeyId: target.kmsKeyArn,
+          PubliclyAccessible: false, DeletionProtection: true, StorageEncrypted: true,
+          ...(!scope.nativeEncryption && { KmsKeyId: target.kmsKeyArn }),
           StorageType: "gp3", AllocatedStorage: String(target.storageGiB), BackupRetentionPeriod: target.backupRetentionDays,
           MultiAZ: target.multiAz, DBSubnetGroupName: { Ref: "FirstOpenPostgresSubnetGroup" },
           DBParameterGroupName: { Ref: "FirstOpenPostgresParameters" },
@@ -145,6 +146,7 @@ export function renderFirstOpenSharedRdsCandidate({ vpcId, subnets, kmsKeyArn, t
   const key = deploymentTarget?.rds.kmsKeyArn;
   const platform = render({ ...scopes.control, vpcId, instanceId, ...(deploymentTarget && {
     ownerStack: deploymentTarget.names.platform, kmsKey: new RegExp('^' + key + '$'),
+    nativeEncryption: deploymentTarget.rds.kmsMode === 'aws-managed-default',
   }),
     sources: ["Web", "TenantApi"] }, {
     subnets, kmsKeyArn, instanceClass: "db.t4g.micro", databaseName: FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE,

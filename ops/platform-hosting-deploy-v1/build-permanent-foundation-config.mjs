@@ -250,7 +250,18 @@ async function main(args) {
     if (values.out) paths.out = values.out;
   }
   requireFact(paths.target, "ARGUMENTS");
-  const target = await readJson(paths.target);
+  const target = await readJson(paths.target).catch(async error => {
+    if (error.code !== "ENOENT" || directory === undefined) throw error;
+    const [plan, receipt] = await Promise.all(["foundation-prepare.plan.json", foundationPreparationReceipt].map(name =>
+      readJson(resolve(directory, name)).catch(failure => { if (failure.code !== "ENOENT") throw failure; })));
+    throw Object.assign(Error("PERMANENT_FOUNDATION_PREPARATION_REQUIRED"), {
+      issues: [{ field: "target.json", reason: receipt ? "Preparation receipt exists but target.json was not written; resume the approved preparation." :
+        plan?.issues?.length ? "Foundation preparation is blocked by the recorded preview issues." :
+          plan ? "Foundation preparation has not completed; finish the approved preparation." : "No foundation preparation plan exists.",
+        ...(plan?.issues?.length && { blockers: plan.issues.map(({ field, code, reason }) => ({ field, code, reason })) }),
+        solution: "Use foundation:prepare with the original materials and administrator Profile; run foundation:config after preparation is ready." }]
+    });
+  });
   if (isPortableTarget(target)) {
     requireFact(!scopeOnly || values.out === undefined, "ARGUMENTS");
     const reviewed = readPermanentTarget(target);

@@ -734,7 +734,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
           migration0014ReadbackSha256: hash({ ...independent, ledger: actual.ledger }), secretBindingsSha256: hash(control.logins) } }
       return result(true, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', { controlReceipt })
     } catch (error) {
-      return result(false, 'CONTROL_SETUP_INCOMPLETE', { code: errorCode(error) })
+      return result(false, 'CONTROL_SETUP_INCOMPLETE', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }) })
     }
   } }
 }

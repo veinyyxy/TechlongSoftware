@@ -10,10 +10,11 @@ import {
 } from "../../lib/deployments/execution/first-open-shared-media.mjs";
 import { PUBLIC_ORIGIN } from "../platform-hosting-v1/ingress.mjs";
 import { OWNER_TAG, platformStripePins, targetImage, targetOwnsStack } from "./permanent-target.mjs";
-import { checkTargetPrerequisites, checkTargetWebRole, targetNetwork } from "./permanent-target-cloud.mjs";
+import { checkLegacyStackPassRole, checkTargetPrerequisites, checkTargetWebRole, targetNetwork } from "./permanent-target-cloud.mjs";
 import { verifyPermanentFirstOpenInputs, verifyPermanentOpeningIam, verifyPermanentOpeningInstallation } from "./permanent-first-open-environment.mjs";
 import { renderPermanentFirstOpenIamCandidate } from "../aws-sandbox/first-open-web-iam-candidate.mjs";
 import { readFirstOpenInstallation } from "../platform-hosting-v1/first-open-installation.ts";
+import { readRdsEncryptionKey } from './rds-encryption-key.mjs';
 
 const originalDomain = new URL(PUBLIC_ORIGIN).hostname;
 const permanentPurpose = "platform-permanent-hosting";
@@ -193,7 +194,7 @@ const digestOf = image => image.slice(image.lastIndexOf("@") + 1);
 const dnsName = value => String(value ?? "").replace(/\.$/, "").toLowerCase();
 const readyResource = row => ["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"].includes(row?.ResourceStatus);
 
-export function createPermanentCloud({ scope, inputs, target, request, sleep = delay, now = Date.now }) {
+export function createPermanentCloud({ scope, inputs, target, request, foundationPreparation, sleep = delay, now = Date.now }) {
   requireFact(scope?.partition === "aws" && typeof request === "function" && (target ? hash(scope) === hash(target.scope) :
     scope.account === "402010193138" && scope.region === "ca-central-1" && scope.stackName === stackName(WEB_INSTALL_STACKS.platform)), "SCOPE");
   const names = target?.names ?? { platform: scope.stackName, cell: stackName(WEB_INSTALL_STACKS.cell) };
@@ -309,6 +310,14 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
   }
 
   function makeStackStage(side, current, target, kind, removal = {}) {
+    const existingDb = side === 'platform' && current?.template?.Resources?.FirstOpenPostgresDatabase?.Properties;
+    const nextDb = side === 'platform' && target.Resources.FirstOpenPostgresDatabase?.Properties;
+    if (existingDb && nextDb) {
+      requireFact(existingDb.StorageEncrypted === true && nextDb.StorageEncrypted === true, 'RDS_STORAGE_ENCRYPTION_CHANGE');
+      if (existingDb.KmsKeyId && nextDb.KmsKeyId === undefined && inputs.databases?.kmsMode === 'aws-managed-default' &&
+        existingDb.KmsKeyId === inputs.databases.kmsKeyArn) nextDb.KmsKeyId = existingDb.KmsKeyId;
+      requireFact(hash(existingDb.KmsKeyId ?? null) === hash(nextDb.KmsKeyId ?? null), 'RDS_KMS_TEMPLATE_CHANGE');
+    }
     const tags = current?.stackTags ?? [{ Key: "Environment", Value: owner ? scope.environment : "aws-sandbox" }];
     const replacedTagKeys = side === "platform" ? ["HostingExpiresAt", "Purpose"] : ["ExpiresAt", "CleanupMode", "DeliveryTrack"];
     const targetTags = tags.filter(tag => !replacedTagKeys.includes(tag.Key));
@@ -356,7 +365,8 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     const o = platform.outputs;
     requireFact(db.DBInstanceIdentifier === rdsId && db.DBInstanceStatus === "available" && db.Engine === "postgres" &&
       db.EngineVersion === "16.14" && db.DBName === "techlong_control" && db.PubliclyAccessible === false &&
-      db.DeletionProtection === true && db.StorageEncrypted === true && db.KmsKeyId === inputs.databases?.kmsKeyArn &&
+      db.DeletionProtection === true && db.StorageEncrypted === true && typeof db.KmsKeyId === 'string' &&
+      (target || db.KmsKeyId === inputs.databases?.kmsKeyArn) &&
       db.DBSubnetGroup?.VpcId === inputs.network?.vpcId && db.DBSubnetGroup.DBSubnetGroupName === bind("FirstOpenPostgresSubnetGroup") &&
       db.VpcSecurityGroups?.length === 1 && db.VpcSecurityGroups[0].VpcSecurityGroupId === bind("FirstOpenPostgresSecurityGroup") &&
       db.VpcSecurityGroups[0].Status === "active" && /^db-[A-Z0-9]{16,32}$/.test(db.DbiResourceId) &&
@@ -364,6 +374,7 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
       db.Endpoint?.Address === o.FirstOpenPostgresHost && (target ? isFirstOpenSharedRdsEndpoint(db.Endpoint?.Address, instanceId, scope.region) :
         isFirstOpenSharedRdsEndpoint(db.Endpoint?.Address)) &&
       db.Endpoint.Port === 5432 && o.FirstOpenPostgresControlDatabase === "techlong_control", "RDS_PHYSICAL_FACTS");
+    if (target) await readRdsEncryptionKey(request, scope, target.rds, { actualArn: db.KmsKeyId });
     const publicSubnets = ["FirstOpenSharedApplicationSubnetA", "FirstOpenSharedApplicationSubnetB"].map(logicalId =>
       ({ logicalId, id: bind(logicalId) }));
     requireFact(new Set(publicSubnets.map(s => s.id)).size === 2 && publicSubnets.every(s => s.id) &&
@@ -431,6 +442,7 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
       }
     }
     return { ...state, ready: Boolean(ready), publicSubnets, media: { bucket, distribution, publicBaseUrl: mediaUrl },
+      ...(target && { rdsEncryptionKeyArn: db.KmsKeyId }),
       rds: { identifier: rdsId, resourceId: db.DbiResourceId, host: db.Endpoint.Address, port: db.Endpoint.Port,
         engineVersion: db.EngineVersion, publiclyAccessible: db.PubliclyAccessible },
       alb: { arn: albArn, dnsName: lb.DNSName, canonicalHostedZoneId: lb.CanonicalHostedZoneId },
@@ -514,6 +526,32 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     }
     const [platform] = await Promise.all([readExact("platform", platformRow), readExact("cell", cellRow)]);
     prerequisites = await checkTargetPrerequisites(request, target, platform);
+    const preparedBase = foundationPreparation?.foundationResources;
+    if (preparedBase) {
+      for (const key of ['platformRole', 'cellRole', 'webExecutionRole']) {
+        const entry = preparedBase[key];
+        if (!entry) continue;
+        if (prerequisites.verified[key]?.id !== entry.roleId) prerequisites.blockers.push({ id: key, code: 'PREPARED_ROLE_PHYSICAL_ID_CHANGED' });
+        if (entry.trust && prerequisites.verified[key]?.trustSha256 !== hash(entry.trust))
+          prerequisites.blockers.push({ id: key, code: 'PREPARED_ROLE_TRUST_CHANGED' });
+        if (entry.ownership === 'exclusive') {
+          try {
+            const [inline, boundary, identity] = await Promise.all([
+              call('iam', 'get-role-policy', { RoleName: entry.name, PolicyName: 'TechlongPlatformFoundation' }),
+              call('iam', 'get-policy', { PolicyArn: entry.boundary.arn }),
+              call('iam', 'get-role', { RoleName: entry.name }),
+            ]);
+            const version = await call('iam', 'get-policy-version', { PolicyArn: entry.boundary.arn, VersionId: boundary.Policy.DefaultVersionId });
+            const doc = value => typeof value === 'string' ? JSON.parse(decodeURIComponent(value)) : value;
+            requireFact(identity.Role?.RoleId === entry.roleId && identity.Role.PermissionsBoundary?.PermissionsBoundaryArn === entry.boundary.arn &&
+              hash(doc(identity.Role.AssumeRolePolicyDocument)) === hash(entry.trust) && boundary.Policy.PolicyId === entry.boundary.id && hash(doc(inline.PolicyDocument)) === entry.policySha256 &&
+              hash(doc(version.PolicyVersion.Document)) === hash(entry.boundary.document), 'PREPARED_ROLE_POLICY_CHANGED');
+          } catch (error) {
+            prerequisites.blockers.push({ id: key, code: 'PREPARED_ROLE_POLICY_UNCONFIRMED' });
+          }
+        }
+      }
+    }
     const retiring = managementRetirement(platform);
     const activeWeb = platform?.template.Resources.TaskDefinition?.Properties.ContainerDefinitions?.find(row => row.Name === "web");
     if (retiring && activeWeb?.Environment?.some(row => row.Name === "TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED" && row.Value === "true")) {
@@ -603,6 +641,8 @@ export function createPermanentCloud({ scope, inputs, target, request, sleep = d
     }));
     let executionRole;
     if (target) {
+      const taskRole = template.Resources.TaskDefinition.Properties.TaskRoleArn;
+      await checkLegacyStackPassRole(request, target, [target.roles.webExecution, ...(typeof taskRole === "string" ? [taskRole] : [])]);
       const dns = await call("route53", "list-resource-record-sets", { HostedZoneId: target.edge.hostedZoneId,
         StartRecordName: domain + ".", MaxItems: "100" });
       const exact = dns.ResourceRecordSets?.filter(record => dnsName(record.Name) === domain && ["A", "CNAME"].includes(record.Type));

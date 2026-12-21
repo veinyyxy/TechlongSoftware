@@ -335,9 +335,15 @@ export function createPlatformDeleteDrain({ config, scope, request, readDatabase
     const repositories = records.filter(item => item.kind === 'ecr-repository' && item.action !== 'retain').map(item => ({ item,
       arn: item.data?.repositoryArn ?? (item.physicalId.startsWith('arn:') ? item.physicalId :
         regionalArn(scope, 'ecr', item.region, 'repository/' + item.physicalId)) }));
+    const preparedRepository = config.foundationPreparation?.foundationResources?.repository;
+    const unpublished = item => item.id === 'prepared-foundation-base:repository' && item.data?.preparedBase === 'repository' &&
+      preparedRepository?.id === item.physicalId && preparedRepository.origin === 'created' && preparedRepository.ownership === 'exclusive' &&
+      !config.target?.publication && !config.target?.release;
     const repoArns = repositories.map(repo => repo.arn);
-    if (hash(sorted(new Set(publishers.flatMap(pin => pin.repositories ?? [])))) !== hash(sorted(repoArns)) ||
-      (repoArns.length && !digest.test(freeze.publicationSourcesSha256 ?? ''))) {
+    const declared = new Set(publishers.flatMap(pin => pin.repositories ?? []));
+    const requiredArns = repositories.filter(({ item }) => !unpublished(item)).map(repo => repo.arn);
+    if (requiredArns.some(arn => !declared.has(arn)) || [...declared].some(arn => !repoArns.includes(arn)) ||
+      (declared.size && !digest.test(freeze.publicationSourcesSha256 ?? ''))) {
       blockers.push(block('publishers', 'DELETION_DRAIN_PUBLICATION_SOURCES_UNCONFIRMED'));
     }
     for (const pin of publishers) {
@@ -350,7 +356,7 @@ export function createPlatformDeleteDrain({ config, scope, request, readDatabase
     }
     for (const { item, arn } of repositories) {
       const relevant = publishers.filter(pin => pin.repositories.includes(arn));
-      if (!relevant.length || item.ownership !== 'exclusive') {
+      if ((!relevant.length && !unpublished(item)) || item.ownership !== 'exclusive') {
         blockers.push(block(item.id, 'DELETION_DRAIN_REPOSITORY_NOT_EXCLUSIVE_OR_UNBOUND'));
         continue;
       }

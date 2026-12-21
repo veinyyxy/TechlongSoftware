@@ -1,6 +1,7 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { errorCode, readAwsIdentity, requireState, runPlatformCli } from './permanent-cli.mjs'
 import { readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
+import { checkFoundationPreparationReceipt } from './foundation-prepare-receipt.mjs'
 
 async function createDeploymentAdapter({ config, scope, request, transport }) {
   const { createPermanentCloud } = await import('./permanent-cloud.mjs')
@@ -12,7 +13,8 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
   const inputs = target ? { network: target.network, databases: target.rds, roles: target.roles,
     ...targetReleaseInputs(config.target, target) } : config.inputs
   if (target) validateControlReceiptTarget(config.controlReceipt, target, inputs.control)
-  const cloud = createPermanentCloud({ scope, inputs, target, request, sleep: transport?.sleep })
+  const prepared = config.foundationPreparation && checkFoundationPreparationReceipt(config.foundationPreparation, target)
+  const cloud = createPermanentCloud({ scope, inputs, target, request, sleep: transport?.sleep, foundationPreparation: prepared })
   return {
     ...cloud,
     identity: () => readAwsIdentity(request),
@@ -159,10 +161,11 @@ async function applyDeployment({ adapter }, approved, effects) {
         return result(false, 'ROLLED_BACK', { code: errorCode(error), release: observed.release, hold: false, ...proof })
       }
     } catch (readbackError) {
-      return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), readbackCode: errorCode(readbackError),
+      return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }),
+        readbackCode: errorCode(readbackError),
         hold: writes > 0 || errorCode(error) === 'WRITE_ALREADY_ATTEMPTED_INSPECT' || undefined })
     }
-    return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), observed,
+    return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }), observed,
       hold: writes > 0 || errorCode(error) === 'WRITE_ALREADY_ATTEMPTED_INSPECT' || observed?.unsettled === true || undefined })
   }
 }

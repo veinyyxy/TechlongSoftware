@@ -20,6 +20,30 @@ export function errorCode(error) {
   return /^[A-Za-z][A-Za-z0-9_.]{2,110}$/.test(value ?? '') ? value : 'OPERATION_FAILED'
 }
 
+const retryableRead = new Set(['Throttling', 'ThrottlingException', 'TooManyRequestsException', 'RequestLimitExceeded',
+  'ServiceUnavailable', 'InternalError', 'InternalFailure', 'AWS_REQUEST_UNCONFIRMED'])
+export const rejectedAwsWrite = error => /^(AccessDenied|AccessDeniedException|UnauthorizedOperation|ValidationError|ValidationException|Throttling|ThrottlingException|TooManyRequestsException|RequestLimitExceeded)$/.test(error.providerCode ?? '')
+
+export function awsDiagnostic(service, operation, input, identity) {
+  const fields = /^(StackName|RoleName|PolicyArn|TableName|DBInstanceIdentifier|VpcId|InternetGatewayId|SecretId|CertificateArn|HostedZoneId|KeyId|repositoryName|Name|Bucket|Id|ChangeSetName)$/
+  return { operation: service + ':' + operation, target: Object.fromEntries(Object.entries(input ?? {})
+    .filter(([key, value]) => fields.test(key) && typeof value === 'string')), ...(identity && { identity }) }
+}
+
+export function guardedAwsRequest(request, { identity, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  return async (service, operation, input, region) => {
+    const limit = /^(get|list|describe|head|simulate)-/.test(operation) ? 3 : 1
+    for (let attempt = 1; ; attempt++) {
+      try { return await request(service, operation, input, region) }
+      catch (error) {
+        error.awsDiagnostic = { ...awsDiagnostic(service, operation, input, identity), ...(error.transportFailure && { transport: error.transportFailure }) }
+        if (attempt >= limit || !retryableRead.has(errorCode(error))) throw error
+        await pause(250 * attempt)
+      }
+    }
+  }
+}
+
 export function isEntryPoint(url) {
   return Boolean(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === url)
 }
@@ -81,6 +105,7 @@ export function createAwsRequest({ region, profile }) {
       const error = new Error('AWS_REQUEST_UNCONFIRMED')
       // Callers may classify exact provider absence. This detail never enters the receipts.
       Object.assign(error, parseAwsCliFailure(cause.stderr))
+      if (!error.providerCode) error.transportFailure = cause.killed || cause.code === 'ETIMEDOUT' ? 'TIMEOUT' : 'CLI_OR_NETWORK_UNCONFIRMED'
       throw error
     } finally {
       if (file) await unlink(file)
@@ -255,7 +280,7 @@ function argumentsFor(argv, operation) {
   return { command, values }
 }
 
-export async function runPlatformCli({ operation, argv, createAdapter, plan, apply, validateApproved, preflightApproved }) {
+export async function runPlatformCli({ operation, argv, createAdapter, plan, apply, validateApproved, preflightApproved, tenantCleanup = false }) {
   if (argv.length === 1 && argv[0] === '--help') {
     const entry = { deploy: 'deploy.mjs', delete: 'delete-platform.mjs', control: 'prepare-platform-control.mjs' }[operation]
     const command = 'node --experimental-strip-types ops/platform-hosting-deploy-v1/' + entry
@@ -272,7 +297,7 @@ export async function runPlatformCli({ operation, argv, createAdapter, plan, app
   }
   const { command, values } = argumentsFor(argv, operation)
   const rawConfig = JSON.parse(await readFile(values['--config'], 'utf8'))
-  const scope = validateScope(configuredPlatformScope(rawConfig, operation))
+  const scope = validateScope(configuredPlatformScope(rawConfig, operation, { tenantCleanup }))
   const configSha256 = hash(rawConfig)
   const config = operation === 'delete' && rawConfig.target ?
     { ...rawConfig, deletion: configuredPlatformDeletion(rawConfig.target).settings } : rawConfig
@@ -293,7 +318,8 @@ export async function runPlatformCli({ operation, argv, createAdapter, plan, app
     typeof transport[{ deploy: 'fetch', delete: 'readDatabase', control: 'connectControl' }[operation]] === 'function',
   'OFFLINE_TRANSPORT_REQUIRED')
   requireState(!filename || !config.target || transport, 'PORTABLE_OFFLINE_TRANSPORT_REQUIRED')
-  const cloudRequest = filename ? transport?.request : createAwsRequest({ region: scope.region, profile: values['--profile'] })
+  const rawRequest = filename ? transport?.request : createAwsRequest({ region: scope.region, profile: values['--profile'] })
+  const cloudRequest = rawRequest && guardedAwsRequest(rawRequest, { identity: scope.principalArn, pause: transport?.sleep })
   const readCounts = cloudRequest && operation === 'delete' && command === 'plan' ? {} : null
   const request = readCounts ? deletionPreviewRequest(cloudRequest, readCounts, config.deletion?.previewReads) : cloudRequest
   const factory = filename && !transport ? offline.createOfflineAdapter : createAdapter
@@ -348,7 +374,8 @@ export async function printCli(main) {
     console.log(JSON.stringify(result, null, 2))
     if (result.ok === false || result.manifest?.details?.blocked === true) process.exitCode = 2
   } catch (error) {
-    console.error(JSON.stringify({ status: 'INCOMPLETE', code: errorCode(error) }))
+    console.error(JSON.stringify({ status: 'INCOMPLETE', code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic,
+      solution: 'Check the named operation, resource and administrator permissions; retain the approved plan and progress for readback.' }) }))
     process.exitCode = 2
   }
 }

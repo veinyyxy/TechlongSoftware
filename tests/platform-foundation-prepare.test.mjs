@@ -47,16 +47,17 @@ async function scene(t, { target = template(), mock = {} } = {}) {
   await write('provider-state.json', newMockState(mock))
   const npm = process.env.npm_execpath ?? (process.platform === 'win32' ?
     join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js') : null)
-  async function run(script, args, expected = 0) {
+  async function run(script, args, expected) {
     const command = npm ? process.execPath : 'npm'
     try {
       const { stdout } = await exec(command, [...(npm ? [npm] : []), 'run', '--silent', script, '--', ...args],
         { cwd: root, windowsHide: true, maxBuffer: 1024 * 1024 })
-      assert.equal(expected, 0, stdout)
+      assert.equal(expected ?? 0, 0, stdout)
       return JSON.parse(stdout)
     } catch (error) {
-      assert.equal(error.code, expected, error.stderr || error.stdout || error.message)
-      return JSON.parse(error.stderr?.trim() || error.stdout)
+      const result = JSON.parse(error.stderr?.trim() || error.stdout)
+      assert.equal(error.code, expected ?? (result.outcome === 'FOUNDATION_PREPARE_BLOCKED' ? 1 : 0), error.stderr || error.stdout || error.message)
+      return result
     }
   }
   const prepare = (args = [], expected) => run('foundation:prepare', [directory, '--offline-adapter', adapter, ...args], expected)

@@ -79,6 +79,11 @@ function imagePull(repository, secrets, context = { account, region, regional, p
   ]);
 }
 
+export function renderFoundationWebExecutionPolicy({ account, region, repository, secrets = [] }) {
+  return imagePull(`arn:aws:ecr:${region}:${account}:repository/${repository}`, secrets,
+    { account, region, regional: { 'aws:RequestedRegion': region }, portable: true });
+}
+
 /** Candidate policy for the persistent environment. Per-order resources are
  * resolved by the self-assumed role's session tags after the control-store claim. */
 export const PERMANENT_FIRST_OPEN_CFN_POLICY = 'TechlongPermanentTenantRoles';
