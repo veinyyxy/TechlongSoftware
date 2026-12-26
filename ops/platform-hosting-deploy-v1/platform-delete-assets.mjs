@@ -1,5 +1,6 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { errorCode, requireState } from './permanent-cli.mjs'
+import { matchesManagedInterfaceIdentity } from './platform-delete-prepared-network.mjs'
 
 const absent = () => ({ state: 'absent' })
 const present = (details = {}) => ({ state: 'present', ...details })
@@ -375,6 +376,8 @@ export function createPlatformDeleteAssets({ scope, request }) {
         if (!row || (row.OwnerId && row.OwnerId !== scope.account) ||
           (keyPair && data.keyName !== undefined && row.KeyName !== data.keyName) ||
           (data.vpcId && (row.VpcId ?? row.Attachments?.[0]?.VpcId) !== data.vpcId)) return badRead()
+        if (kind === 'network-interface' && data.providerRelease &&
+          !matchesManagedInterfaceIdentity(row, data.providerRelease.identity)) return badRead()
         if (['deleted', 'rejected', 'expired'].includes(row.State?.Code ?? row.State)) return absent()
         if (['deleting'].includes(row.State?.Code ?? row.State)) return pending()
         return present({ associated: Boolean(row.AssociationId || row.Attachment || row.Attachments?.length),

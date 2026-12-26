@@ -1,5 +1,9 @@
 # SaaS 平台 AWS 常驻部署与整套删除
 
+**现行删除状态。** 工具用于开发和测试环境止费撤回。审核问题 3、4、5 已修正，AWS-only RDS 删除、托管 ENI 等待及独立完整合成材料通过 28 项专用及 178 项原定向回归，39/39 项模板资源及独占准备资源完成合成核销。正式生产环境由用户通过 AWS 控制台手动处置。真实 AWS 操作另行授权，T4.3 继续暂停。 [本轮第 6.1 节](saas-first-open-ecs-migration-plan.md#development-delete-review-345) · [资源覆盖表](../outputs/development-delete-review-345/resource-coverage.md)
+
+**上一轮删除记录。** 26 个新增离线场景通过，原 39/39 项合成撤回及独立回读记录保留。 [历史第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-foundation-delete-materials)
+
 **现行开通状态。** 平台部署与租户开通生命周期分离，离线验收通过。第 8 节单租户 TLS 到期后的受控恢复、建表 CHECK 校验及双环境联测均已通过。真实 AWS 部署、镜像发布和 T4.3 正式数据库切换继续暂停。 [本地检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-expired-tls-and-ddl) · [验收回执](../outputs/platform-tenant-opening-separation/section8-expiry-acceptance-receipt.json) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
 
 **2026-12-08（温尼伯）｜六项审核修复已通过离线验收。** 同名栈和共享 Gateway 冲突会在写入前拦截。初始化、ECR 目标绑定及验收会话续发沿用每环境目标材料。 [审核修复证据](saas-first-open-ecs-migration-plan.md#platform-portability-review-fixes-20261208)
@@ -17,7 +21,7 @@ T4.3 正式逐库切换与对账保持暂停。Sandbox SaaS 常驻部署第 1–
 | 入口 | 交付给操作者的结果 |
 |---|---|
 | 完成 `ops/platform-hosting-deploy-v1/deploy.mjs` | 首次部署、更新同一平台或核对已部署版本。输出网站地址、实际镜像摘要、控制库标识和上线验收结果。 |
-| `ops/platform-hosting-deploy-v1/delete-platform.mjs` | 先列出整个平台的删除清单和数据影响。用户确认该清单后执行，逐项给出已删除、已解除关联、等待删除或受阻的结果。 |
+| `ops/platform-hosting-deploy-v1/delete-platform.mjs` | 列出正式部署工具创建的平台资源及数据影响。存在租户依赖时阻塞。用户确认同一清单后执行并逐项独立核销。 |
 
 两个脚本使用 JS／TS，均提供独立命令行入口。约定 `plan` 生成可读清单，`apply` 按已确认的清单摘要执行并核验结果。执行前匹配 AWS 身份、账户、区域、平台环境、栈和实际物理资源标识。同一环境同时只允许一个部署或删除操作推进。整套删除由同一部署管理员通过删除入口发起，单独批准删除摘要；Web 和开通子进程只持日常运行权限。保留 `deployHosting` 的原试装调用契约及历史回执。[原部署函数](../ops/platform-hosting-deploy-v1/deploy.mjs) · [现有命令行适配](../ops/platform-hosting-deploy-v1/local.mjs) · [原 Web 撤回逻辑](../ops/aws-sandbox/first-open-shared-install-candidate.mjs)
 
@@ -27,7 +31,7 @@ T4.3 正式逐库切换与对账保持暂停。Sandbox SaaS 常驻部署第 1–
 
 沿用定稿架构。平台与租户在同一个 VPC，共用一台公网 ALB 和一个私有 Amazon RDS for PostgreSQL 16.14 实例。SaaS 使用 `techlong_control`，租户使用各自的 database。Web 和租户 API 各有自己的 Fargate 服务。软件由 GitHub Actions 直接发布到 ECR，部署脚本使用已发布的镜像摘要。[共享架构](saas-first-open-shared-alb-rds-change.md#traffic) · [数据库边界](saas-first-open-shared-alb-rds-change.md#databases) · [镜像发布](saas-first-open-direct-ecr-change.md)
 
-新平台栈提供一个私有 S3 桶。每个新租户的文件位于 `tenants/<SaaS 实例 ID>/`，任务角色的 AWS 权限按前缀划分。共享 CDN 只提供商品图片。部署先核对旧代退役回执，再核对新桶、所有者和 CDN 绑定。逐租户退役时清除本租户前缀内的全部对象版本，整套平台退役时处理整只桶。 [存储模板](../lib/deployments/execution/first-open-shared-media.mjs)
+新平台栈提供一个私有 S3 桶。每个新租户的文件位于 `tenants/<SaaS 实例 ID>/`，任务角色的 AWS 权限按前缀划分。共享 CDN 只提供商品图片。部署先核对旧代退役回执，再核对新桶、所有者和 CDN 绑定。逐租户退役时清除本租户前缀内的全部对象版本，平台基础设施退役前确认该桶内无租户对象及在途上传。 [存储模板](../lib/deployments/execution/first-open-shared-media.mjs)
 
 | 顺序 | 优先复用什么 | 本步只补什么 | 通过条件 |
 |---|---|---|---|
@@ -38,33 +42,47 @@ T4.3 正式逐库切换与对账保持暂停。Sandbox SaaS 常驻部署第 1–
 
 已有订单的对账和数据回退由数据库切换流程负责。Web 版本回滚时保持控制库的唯一写入点，必要的数据回退按 T4.3 停写、对账后处理。后续发版只核对所需数据库版本和绑定。本地 SaaS 使用现有 Neon 测试库，本地租户服务使用用户已有数据库。本地租户库未启动时通知用户启动。[分环境规则与切库顺序](saas-first-open-ecs-migration-plan.md#rds-migration)
 
-## 3. 删除整个平台
+## 3. 删除平台基础设施
 
-**全量模式删除指定平台及其全部租户的专属资源。** 定向模式使用已有的栈和资产归属回执，适合回收已知环境并保留指定资源。两种模式均检查目标栈的物理成员和导出依赖。删除共享 RDS 会同时清除 SaaS 控制数据和该实例中的租户数据。
+**现行职责。** `delete-platform.mjs` 负责撤回 `foundation:prepare`、`foundation:config` 对应的部署和 `deploy.mjs` 所创建的独占平台资源，以及本次部署新增的共享关联。本入口专用于开发、测试阶段快速撤回及止费。RDS 整实例及内部全部测试数据随整批批准永久删除。独立租户栈、ECS 服务、目标组、DNS、Secret、媒体对象等外部资源由 SaaS 的单租户退役机制处理，外部租户仍依赖共享设施时保留原归属和依赖门禁。
 
-外部系统也使用的实体按实际使用者处理。共用 Route 53 托管区时删除本平台的域名记录，保留其他业务记录和托管区。共用 S3 桶时清除本平台拥有的对象及版本。专属本平台的托管区或桶则删除实体。仍需营业的租户须先迁出并核实接管。若同一 RDS 实例还承载外部业务库，暂停删除实例，先核实归属并确定迁出或按库处置的范围。GitHub 仓库、Stripe 账户、原 Neon 源及用户本地数据库在 AWS 删除范围之外。[现有共享资源归属](saas-first-open-shared-alb-rds-change.md#acceptance)
-
-### 删除清单必须覆盖什么
-
-以下按实际出现的资源盘点，同时涵盖栈内、栈外、历史遗留、全局服务和跨区域副本。每个对象记录准确标识、归属证据、使用者、处置动作和最终核对方式。栈清单、部署回执、资源关系和服务侧清册交叉核对，名称和标签仅用来找候选。
-
-| 资源 | 清理边界 |
+| 归属 | 处置 |
 |---|---|
-| 运行与入口 | 平台和各租户的 ECS 服务、任务、任务定义、专属集群，ALB、监听器、规则、目标组、信任库、域名记录及专属证书。专属注册域名以注册清册消失为终态，注册局拒绝删除时登记为未完成。有买家静态站点时包括对应的 CloudFront 分配及源站关联。有历史开通入口时包括其 Lambda、触发器和专属权限。 |
-| 数据与备份 | 平台专属 RDS 实例及两类业务库、参数组、子网组、自动备份、手工快照、跨区副本和实际存在的 AWS Backup 恢复点。清单明示数据丢失范围及最后一份可恢复副本。整套删除跳过最终快照并删除自动备份。专属副本或其他平台资源要求保留时，预览标明冲突并拒绝执行。[RDS 删除与备份规则](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_DeleteInstance.html) |
-| 存储、镜像与历史记录 | S3 媒体、基线、发布和证据对象，含历史版本、删除标记和未完成的分段上传。另核对 ECR 平台与租户镜像及专属仓库、DynamoDB 归属记录与专属表及备份、项目专有的历史日志组。共用服务按对象归属处理。[S3 清空规则](https://docs.aws.amazon.com/AmazonS3/latest/userguide/empty-bucket.html) |
-| 网络、身份与密钥 | 平台专属 VPC、子网、路由及关联、网关端点、安全组和规则，以及查实的旧 ALB、NAT、EIP、接口端点或对等连接。清理专属 IAM 角色、策略、发布信任、Secret、KMS 客户管理密钥及关联。共用网络、身份和密钥只移除本平台专属关联。AWS 托管密钥记录归属。[KMS 删除规则](https://docs.aws.amazon.com/kms/latest/developerguide/deleting-keys.html) |
+| 本环境独占的新建和有创建回执的历史复用资源 | 绑定创建批准、实际物理 ID、归属和依赖后纳入删除。 |
+| 外部既有资源及其他环境共用资源 | 保留实体和范围外关联。 |
+| 本环境独占而创建来源不明 | 保留并列出缺失的创建凭证。 |
+| SaaS 独立租户资源 | 只读识别并保留原外部依赖门禁。测试 RDS 内全部数据库、数据和账号随已批准的实例删除。 |
+| AWS 服务托管资源 | 按精确服务依赖核销，保留 AWS 管理资源及历史记录。 |
 
-### 删除顺序与完成条件
+### 命令和材料
 
-| 顺序 | 优先复用什么 | 本步只补什么 | 通过条件 |
-|---|---|---|---|
-| 1. 预览并确认 | 复用部署清单、按栈 ID 读取的原始模板和物理标识、模板引用解析。Cell 已有栈资源分页读取，另有栈输出使用者的核验逻辑。[栈与依赖读取](../ops/temporary-idle/environment-cfn.mjs#L16) · [Cell 分页读取](../lib/deployments/execution/aws-sdk-shared-cell-cleanup-deletion.ts#L506) · [栈输出使用者核验](../ops/aws-sandbox/first-open-shared-trial-list-imports-proof.mjs#L7) | 在已有盘点上补齐各租户、栈外和跨区资产、备份及外部使用者。复用各服务已有的分页读取，将完整结果合并为本平台的一份删除清单。 | 预览产生的 AWS 写入为零。用户能看清哪些数据将永久失去、最后一份可恢复副本的处置或确无备份。归属、目标或处置有出入时，停在受影响动作前。 |
-| 2. 停止产生新资源和写入 | 复用子进程的启动和退出记录，以及 `renderFirstOpenSharedWithdrawal` 对新审批已冻结、在途子进程及结果不明的执行均为零的检查。该函数核验传入的证据，冻结动作须由相应入口执行。[进程记录](../lib/deployments/execution/ecs-first-open-dispatch-store.ts#L159) · [撤回前检查](../ops/aws-sandbox/first-open-shared-install-candidate.mjs#L427) | 接通本环境实际的发布、开通和支付写入控制，核清在途任务和支付回调，生成本轮排空证据。把清单和脱敏记录保存到平台之外的指定位置。 | 已确认停止写入和排空。受永久记录或保留期约束的待删对象列为受阻，并说明与全删目标的冲突。[执行手册](aws-auto-deployment-execution-runbook.md) |
-| 3. 按依赖删除 | 复用已覆盖目标的撤回逻辑、单次写入记录和变更集预览核验。现有 Cell 删栈适配器受自身范围限制，RDS 专项退役只验过固定试装对象。可提取共用的请求及校验逻辑，保留原入口的范围限制。[单次写入记录](../ops/temporary-idle/environment-cfn.mjs#L63) · [Cell 删栈适配器](../lib/deployments/execution/aws-sdk-shared-cell-cleanup-deletion.ts#L590) · [RDS 变更集执行](../ops/aws-sandbox/first-open-rds-only-stages.mjs#L142) | 依本次清单先撤工作负载、入口及引用，再清 ALB、RDS、存储和网络，最后清理无使用方的身份及密钥。逐类调用已有适配器，只给尚未覆盖的资源补删除操作。 | 专属整栈核对无外部依赖后可删除，混合归属的栈只移除平台对象。RDS 删除保护和保留策略只在明确批准的整套删除中处理。独立核验通路可用。 |
-| 4. 逐项核销 | 复用 RDS 专项已有的按物理标识回读，以及对资源仍在、确已消失、结果未确认的判定。复用第 1 步盘点逻辑和第 3 步逐项执行记录。[资源读回判定](../ops/aws-sandbox/first-open-rds-only-exit.mjs#L179) | 排空后复核清单再开始删除。逐项读取资源终态，按原账户和区域范围再盘点，列出遗漏和异步删除项。 | 分页不全、无权读取、出现清单外残留或状态未明均记未完成。Secret 在恢复期或 KMS 密钥待删除时显示实际状态，再次核对已确认消失的对象时无需重发删除。[Secret 恢复期](https://docs.aws.amazon.com/secretsmanager/latest/userguide/manage_delete-secret.html) · [KMS 等待期](https://docs.aws.amazon.com/kms/latest/developerguide/deleting-keys.html) |
+```powershell
+npm.cmd run foundation:delete -- .\aws_deploy_materials --profile techlong-sandbox-user
+npm.cmd run foundation:delete -- .\aws_deploy_materials --profile techlong-sandbox-user --apply
+```
 
-**完成标准。** 平台专属资源和数据副本均已清除，外部共用资源上的平台专属对象和关联均已解除，待删、未知和未核对项均为零。AWS 留下的只读历史记录单列。报告列出仍可能计费的保留项或待删项，账单滞后部分与资源核销分开呈现。删除结果未知时先核对原请求，同一清单再次运行时跳过已确认消失的对象。[历史试装清理的实际边界](aws-platform-hosting-w7p-cleanup-observed.md) · [既有临时启停工具](aws-environment-tool.md)
+默认预览只读。选择执行时输入所选计划完整 SHA-256 一次，或在上述命令附加 `--approve <SHA256>`。有未完成的原批准时沿用原计划核销。原 `plan <材料目录>`、`apply <材料目录>` 和 `plan/apply --config <材料目录/deploy.json>` 命令可继续使用。真实整套退役使用材料目录；历史手工全量清单只保留离线回归用法。精准单资源与单租户退役保留独立入口及各自批准。
+
+自动读取目标、准备和部署计划、回执、执行结果及日志摘要。以计划中的创建令牌或匹配的正式部署回执和实际栈标签、物理 ID、Original 证明归属。首次安装的 `mode=install` 可直接使用，无需修改模式、手填栈 ID 或重生成部署配置。原材料保持只读，派生配置、不可覆盖的预览、执行日志和最终回执保存在同目录的 `delete-runs/`。预览和执行会复核本次身份、归属与依赖。
+
+### 删除顺序与验收
+
+| 顺序 | 实际处理 |
+|---|---|
+| 1. 盘点及确认 | 从同一材料目录确定实际平台和 Cell 栈、准备资源及 Web 资源，检查租户栈、共享集群子项、网络、ALB、媒体和 RDS 物理资源、备份。整批清单列出数据影响、保留项、费用口径、执行摘要和具体阻塞。 |
+| 2. 停止新写入并排空 | 已运行的 Web 使用 AWS 入口冻结、服务及 ECS 任务排空。RDS 通过 AWS API 核对实例身份和删除保护，内部数据库及 SQL 活动不再作为整批删除前置条件。 |
+| 3. 按依赖删除 | 复用独立 CloudFormation、RDS、ECS、ALB、网络和媒体适配器。先清消费者及引用，再退役实例、备份、栈和独占网络，最后处理经证明独占的 Web 执行角色、内联策略、边界及 CA Secret。已批准的测试 RDS 整实例永久删除，自动解除删除保护，使用 `SkipFinalSnapshot=true`、`DeleteAutomatedBackups=true` 并等待独立回读。共享协调表仍用于互斥和写入意图核销。 |
+| 4. 独立回读 | 逐项区分已删除、已解除关联、等待释放、保留、失败、未核实；待删和未证实继续登记。请求结果不明先观察准确对象及原写入意图，续跑沿用原摘要。资源状态与账单停费分别报告。 |
+
+> ⚠️ 本次操作将永久删除测试环境的 RDS 实例及其中的全部数据库和数据，包括可能存在的租户数据库。不会创建最终快照，自动备份也将删除，数据不可恢复。
+
+使用当前材料对应的 AWS 管理员 Profile。整套删除无需 PostgreSQL 凭据、连接字符串、CA 文件或私网验证来源，空库、未初始化和部分初始化的实例均可按其 AWS 物理身份删除。删除计划与一次整批确认显示相同的数据损失提示。
+
+ALB、RDS、ECS 的服务托管 ENI 根据实际服务、VPC、子网、安全组及关联识别为等待释放项。预览即决定独占 VPC 和互联网网关的删除范围。先撤消费者，再等待 ENI 消失，沿同一批准计划继续核销网络。不向服务托管 ENI 提交直接解绑或删除请求。无法证明归属或外部接口使用专用网络时保留阻塞。
+
+独占 VPC 和网关按准备创建批准、实际 ID、子网使用者及其他依赖核对。平台文件桶发现对象、历史版本或分段上传时保守列为可能的租户资源，须先经 SaaS 退役。Gateway 端点若连到范围外路由表、外部 CDN 若仍使用本桶，整套删除暂停。Secret 使用七天恢复窗口，等待期间列为待释放。共享协调表、外部 ECR、证书、托管区、KMS 和无创建证据资源有明确的保留原因。价格引用已有历史区域费率及标准配置示例，其他区域、实际使用量和账单金额仍须独立核对。
+
+[本轮独立材料入口测试](../tests/platform-delete-materials.test.mjs) · [审核修正进度](saas-first-open-ecs-migration-plan.md#development-delete-review-345) · [上一轮覆盖表](../outputs/platform-delete-materials/resource-coverage.md)
 
 ## 4. 实施与验收进度
 
@@ -85,17 +103,11 @@ T4.3 正式逐库切换与对账保持暂停。Sandbox SaaS 常驻部署第 1–
 node --experimental-strip-types ops/platform-hosting-deploy-v1/deploy.mjs plan --config deploy.json --profile $DeployProfile --out deploy-plan.json
 node --experimental-strip-types ops/platform-hosting-deploy-v1/deploy.mjs apply --config deploy.json --profile $DeployProfile --plan deploy-plan.json --approve $DeploySha256 --evidence $EvidenceDirectory
 
-node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.mjs plan --config delete.json --profile $DeployProfile --out delete-plan.json
-node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.mjs apply --config delete.json --profile $DeployProfile --plan delete-plan.json --approve $DeleteSha256
+npm.cmd run foundation:delete -- .\aws_deploy_materials --profile $DeployProfile
+npm.cmd run foundation:delete -- .\aws_deploy_materials --profile $DeployProfile --apply
 ```
 
-- 两份配置的 `scope` 都指定 `partition`、`account`、`region`、`environment`、`stackName`、`principalArn`、`coordinationTable`。真实执行使用平台外的 `techlong-platform-operation-coordination` 表，分区键是字符串 `operationKey`。在配置顶层填其准确 `coordinationTableId`。部署与删除通过同一平台栈名协调。每次云写先记录意图。执行中断留下活跃锁时，先按实际云端状态独立核销。
-- 部署配置的 `inputs` 沿用共享安装渲染参数，包含两份 Original 原文、网络证据、入口、RDS、身份与固定镜像。此版部署实参绑定现有 Sandbox 栈和 `console.sandbox.techlong.cloud`。缺 `controlReceipt` 时，先保存常驻环境。独立库工作完成后更新配置、重新预览，使用新摘要从 Web 阶段继续。验收使用操作者已有的同工作区会话，私下通过进程环境提供 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE`。
-- 删除配置的 `deletion` 指定同一管理员的独立删除范围、准确平台栈 ID、租户及历史栈、区域、栈外归属凭证、数据库和备份处置及冻结对象。预览输出会列出依赖、数据损失、保留项和读证阻塞。排空阶段从获批的私网来源使用只读角色，连接信息仅在进程环境 `TECHLONG_PLATFORM_DELETE_CONTROL_RDS_URL` 提供。进程等待和资源待删状态均写入回执。
-- 部署身份可直接生成整套删除预览并执行其独立批准的清单。预览继续核对现场证据及 AWS 读取尝试次数。
-- 已有明确清单时，在删除配置设 `deletion.inventory: "scoped"`，填完整的 `deletion.platformStackId`。沿用 `stacks` 的 `stackId`、归属证据和范围，混合栈的 `logicalIds` 只列实际移除的成员。栈外 `assets` 沿用物理 ID、区域、动作、归属、消费者、证据与身份摘要。要保留的 ECR 库使用 `action: "retain"`。如果仓库仍是待删栈或待移除逻辑成员，预览会指出冲突。已知跨区备份补入 `deletion.regions`。独立的旧备份用物理 ID 单列。定向模式查清单内对象及其依赖，无需重新扫描全账户。
-- `--approve` 使用同一份预览输出的 `sha256`。定向清单的策略是 `delete-scoped/v1`，全量清单是 `delete-all-owned/v1`。默认把回执写入清单旁的 `delete-evidence`，也可显式给出 `--evidence`。异步操作用同一份清单继续回读，已提交的动作不会重发。回执单列 `remaining`、`retained` 及可能继续计费的资源。
-- 只有在明确接受跳过 SQL 排空的定向清单中才设 `deletion.freeze.skipDatabaseDrain: true`。该选项进入摘要。入口照常冻结并核对运行资源，核对 RDS 的物理身份与已审批库清册。回执记录 SQL 活动未查。其余情况沿用原排空流程。
+平台部署继续使用原部署配置、独立控制库回执和已批准的镜像。开发测试删除及 AWS 回读方式见第 3 节。真实平台删除使用同一材料目录和 Profile，原始部署材料不移动、不改写。执行时确认同一计划摘要。同步写入不可覆盖的预览、执行日志和独立核销回执。历史手工删除配置及旧实证保存在相应历史章节。
 
 ### 盘点 AWS 资源并生成审核表
 
@@ -148,7 +160,7 @@ node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.m
 | `roles`、`coordinationTableId` | 准备工具读取、复用或创建 Web 任务执行角色及协调表，生成该运行角色的最小 inline 权限及权限边界；已存在的栈服务角色按实际绑定回读。表为按需计费，分区键为字符串 `operationKey`，固定实际 `TableId`。部署、控制库初始化和删除共享该操作锁。 |
 | `network` | 首次安装由 `foundation:prepare` 填齐 VPC、互联网网关、两个可用区和四段子网 CIDR。合法的显式覆盖优先，部分配置只补缺项。复用外部应用路由表时，填写 `applicationRouteTableId` 和已关联端点的 `id`、`policySha256`。缺少关联时计划报告 `GATEWAY_ASSOCIATION_REQUIRED`。部署与删除预览均核对平台栈持有端点的全部路由表关联，关联其他环境时列出冲突。 |
 | `edge` | 首次由平台域名和租户通配符基域推导可覆盖两者的公有区，选用已存在且可核实的托管区或准备新托管区。公网证书覆盖 `domain` 和 `*.tenantDomain`。旧 `trustStoreArn` 只用于历史资源归属核对。 |
-| `repository`、`release`、`publication` | 准备工具查找或创建私有 ECR，使用不可变标签、推送扫描和默认加密。空仓可完成基础资源准备。后续发布时登记 `release.image`（完整 `仓库@sha256:…`）和 `release.sourceCommit`。GitHub Actions 发布和相应权限仍属于独立授权阶段。 |
+| `repository`、`release`、`publication` | 准备工具查找或创建私有 ECR，使用不可变标签、推送扫描和默认加密。空仓可完成基础资源准备。控制库初始化从发布标签核验镜像摘要与提交，Web 配置自动生成 `release.image` 和 `release.sourceCommit`。已有显式发布版本时沿用指定值并核验。GitHub Actions 发布和相应权限仍属于独立授权阶段。 |
 | `rds`、`control` | 准备工具复用或创建目标区域的 RDS 加密密钥及别名，并固定区域 CA Secret、版本和摘要。生成 RDS 实例标识。控制库的实际端点、初始化回执、登录 Secret 和支付凭据仍在后续阶段完成。私密值留在 Secret 或私有进程环境中。 |
 | `firstOpen` | 可选的开通候选输入。使用同一目标文件登记固定的租户 ECR 镜像、已准备的 Web 与开通角色、协调所需的归属表、固定基线桶、控制签名公钥 Secret 版本和支付公钥。配置这一节时补齐 `control.logins.reader` 与 `control.logins.writer` 固定版本。实际栈 ID、网络和 RDS 归属由部署回读登记。逐单绑定写入和完整链待验时，模板保持 Web 开通开关关闭。 |
 
@@ -284,32 +296,80 @@ node --experimental-strip-types "$Ops/deploy.mjs" plan --config "$Config" --prof
 node --experimental-strip-types "$Ops/deploy.mjs" apply --config "$Config" --profile "$DeployProfile" --plan "$FoundationPlan" --approve $ApprovedFoundation --evidence "$Evidence"
 ```
 
-已批准的首次安装中断后，仍用原配置、计划和摘要执行 `apply`。入口按该摘要核对对应变更集、物理栈 ID、模板和执行状态，确认已完成的创建步骤直接回读；仍待执行的原变更集沿用原审批。变更集归属或前次写入状态无法确认时，结果保留待核对状态。
+已批准的首次安装中断后，仍用原配置、计划和摘要执行上面同一条 `apply`。工具优先按完整 ChangeSet ARN 查询；CloudFormation 已创建完成且准确变更集返回 `ChangeSetNotFound` 时，核对原创建和执行写入意图的请求摘要、实际 StackId、根栈创建完成事件的执行令牌、Original 模板、标签与角色、全部资源物理绑定及状态、参数和输出，再完成原有网络、RDS、ALB 和跨栈回读。证据一致的已完成栈跳过创建和更新，只执行原计划中剩余的栈。`REVIEW_IN_PROGRESS` 状态仍须能读取并校验原变更集，权限失败或证据不一致时停止。
+
+`RESULT_UNCONFIRMED` 的栈级回执包含栈名称及状态、变更集名称和 ARN、失败 API、AWS 错误码、已确认阶段与 `originalPlanResumeAllowed`。可以继续时，`resumeCommand` 给出沿原批准重试的完整命令；先解决回执中的实际读取问题。原写入意图和占用继续发挥作用。两栈都通过独立回读后，缺少控制库回执时返回 `ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED` 并释放本次操作占用，继续第 2 步。
 
 更新旧平台时，计划列出退役的 8443 监听器、跨栈出口和网络变化。先停止旧开通并核对在途任务，迁走仍依赖旧管理监听器的租户规则。工具检查导入方和监听器规则，遇到仍启用的旧开通、外部导入或活跃旧规则会报告阻塞。符合退役条件时，先更新 Cell 移除导入，再更新平台。旧 Trust Store 及其材料按实际依赖和独占归属单列处置。
 
-**第 2 步准备控制库。** 用实际栈 ID 将 `target.json` 切到 `update`，填入 `control`。控制库操作者从获批私网来源运行以下命令。`TECHLONG_PLATFORM_RDS_CA_FILE` 指向本轮区域 CA，`TECHLONG_PLATFORM_CONTROL_ADMIN_RDS_URL` 从私有进程环境读取目标管理员连接，要求 `sslmode=verify-full`。Web 和 Stripe 运行账号的 Secret 预先固定到实际版本，初始化时使用独立的 24–128 位字母、数字、下划线或连字符密码。`TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN` 由操作者私下生成 32 个随机字节并转换成 64 个小写十六进制字符。首次初始化用它为合成订单创建四小时验收会话，数据库只保存哈希。Web 验收在私有环境变量 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE` 中使用同一会话的 `saas_session=<token>`。
-
-新增控制库固定版本引用后先按当前管理员运行两条准备命令。先预览已列出的运行策略差异，再执行该计划。仅原运行策略有差异时由工具更新独占 Web 执行角色，基础资源继续复用。随后生成控制库配置。
+**第 2 步准备控制库。** 第 1 步返回 `ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED`、`stageCompleted=true`、`deploymentCompleted=false` 后，从相同材料目录生成只读控制面预览。工具从原部署计划及成功回执绑定两座实际栈，独立复核 38+1 项（或该环境实际计划资源）、RDS 私网端点、存储加密与托管管理员 Secret，以及 Web 执行角色和权限边界。按预览确认后只创建缺失的控制库运行身份 Secret，生成独立随机密码、固定版本和精确的 Web 执行权限。运行 Secret 名称绑定本次 RDS 物理资源 ID，避开此前退役数据库使用的同名环境。两个标准 Secret 新增固定月费 USD 0.80；两个均复用时新增 USD 0，API 请求及已有运行费另计。
 
 ```powershell
-npm.cmd run foundation:prepare -- "$Materials" --profile "$DeployProfile"
-npm.cmd run foundation:prepare -- "$Materials" --profile "$DeployProfile" --apply
-$ControlConfig = Join-Path $Materials 'deploy-control.json'
-$ControlPlan = Join-Path $Materials 'control.plan.json'
-npm.cmd run foundation:config -- "$Materials" --out "$ControlConfig"
-node --experimental-strip-types "$Ops/prepare-platform-control.mjs" plan --config "$ControlConfig" --profile "$DeployProfile" --out "$ControlPlan"
-$ControlResult = node --experimental-strip-types "$Ops/prepare-platform-control.mjs" apply --config "$ControlConfig" --profile "$DeployProfile" --plan "$ControlPlan" --approve $ApprovedControl --evidence "$Evidence" | ConvertFrom-Json
-if ($ControlResult.ok) {
-    $ControlResult.controlReceipt | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath (Join-Path $Materials 'control-readiness.json') -Encoding utf8NoBOM
-}
+npm.cmd run foundation:control -- "$Materials" --profile "$DeployProfile"
+npm.cmd run foundation:control -- "$Materials" --profile "$DeployProfile" --apply
 ```
+
+预览保存在 `foundation-control.plan.json`，可传入 `--apply --approve <摘要>` 明确指定原批准计划；默认 `--apply` 使用同目录已保存的准确预览。重复执行按固定 ARN、版本、归属、独立回读和 journal 继续。基础设施原计划及历史材料在 `evidence/foundation-control-original-*.json` 保留，当前 `target.json` 自动切换 `update`，回填实际 StackId、控制库端点与固定版本。当前 `deploy.json`、`deploy-control.json` 与目标配置一致。`foundation-control.receipt.json` 记录控制面完成情况和凭据引用。密码仅在程序内生成并通过同 Profile 的 SDK 会话创建 Secret，程序不会把数据库 URL、Secret 正文和验收 Cookie 放入材料或日志。当前整套删除预览能够读取更新后的材料及历史建栈证明，控制库运行 Secret 按既有保守规则列为保留项，独占退役范围仍需另审。
+
+**第 2 步的私网初始化。** 控制面返回 `FOUNDATION_CONTROL_READY` 或 `FOUNDATION_CONTROL_ALREADY_READY` 后，在本机执行以下命令。预览生成 `foundation-init.plan.json`，核对实际栈、DynamoDB 协调表、VPC、应用子网、ECS 集群、RDS 和固定 Secret 版本。数据库内容此时显示 `AWAITING_PRIVATE_READ_ONLY_CATALOG`。审核后执行 `--apply`，也可以加 `--approve <预览摘要>` 明确绑定批准。材料改变、计划过期或物理对象不符会拦截新的任务。
+
+```powershell
+npm.cmd run foundation:init -- "$Materials" --profile "$DeployProfile"
+npm.cmd run foundation:init -- "$Materials" --profile "$DeployProfile" --apply
+```
+
+```mermaid
+flowchart LR
+  P[本机 PowerShell] -->|预览、批准、运行与核销| E[现有 ECS 集群的一次性 Fargate 任务]
+  P <-->|本次分片与脱敏回执| D[现有 DynamoDB 协调表]
+  E <-->|限定到本次记录| D
+  E -->|读取固定版本| S[Secrets Manager]
+  E -->|VPC 私网 TCP 5432，TLS verify-full| R[私有 RDS 控制库]
+```
+
+任务复用平台私有 ECR 的现有镜像，只启动独立部署程序。已有 `release.image` 时沿用其摘要；没有显式绑定时，从不可变仓库选取符合发布标签规则的镜像并在预览固定摘要。需要人工指定时，在预览命令加 `--image <同一私有仓库的完整摘要URI>`。执行阶段使用已保存的镜像。临时任务使用 0.25 vCPU、0.5 GiB，应用公网子网中的临时 IPv4 仅供出站。专用安全组无入站，出站为 HTTPS 和到目标 RDS 组的 TCP 5432，RDS 入站只临时引用该专用组。执行角色只拉取指定仓库，任务角色只访问本次 DynamoDB 项和计划中的固定版本 Secret。复用现有协调表和网关端点传送执行包及脱敏证据。
+
+本机需要已安装的仓库依赖、AWS CLI 和同一已登录的部署管理员 Profile。该 Profile 需要预览所列元数据读权限，以及执行时的临时 ECS、IAM、EC2 安全组和 DynamoDB 写入、回读与清理权限。任务用专用角色访问私密值，部署管理员凭据留在本机。预览审核通过后执行批次，操作全程使用该材料目录及同一 Profile。
+
+任务先只读核对数据库和账本，再调用原初始化程序，提交后从新连接回读。RDS 托管管理员密码、运行身份和 CA 由任务在内存读取，继续完整验证 TLS 证书和主机名。首次生成的合成验收会话有效期四小时，库中只保存哈希。回执保存可用于从固定 Web Secret 恢复验收令牌的公开 nonce。
+
+`databaseInitialized` 表示数据库初始化或已初始化状态是否确认。`databaseReady` 表示独立回读和目标绑定是否通过。程序回读通过就保存 `control-readiness.json`，其中 `initialization.webDeploymentAllowed` 标记是否可用于发布。`cleanupComplete` 单独报告临时资源的实际释放进度。第 3 步以 `webDeploymentAllowed=true` 为准。
+
+临时任务正常退出且安全组、入站规则、ENI、公网 IPv4、IAM 角色和临时材料均已核销时，只剩同一任务定义处于 `DELETE_IN_PROGRESS` 会返回 `CONTROL_READY_TASK_DEFINITION_DELETE_PENDING` 和 `webDeploymentAllowed=true`。部署协调锁此时已释放。使用同一材料目录进行 Web 部署预览或执行时，工具自动只读复核该任务定义，释放后更新 journal 和最新执行回执。也可用原初始化 `--apply` 复核，已确认的任务和 SQL 不会重跑。任务定义全数核销时返回 `CONTROL_READY_INDEPENDENTLY_VERIFIED` 和 `cleanupComplete=true`。 [ECS 任务定义状态](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-definition-state.html)
+
+失败、超时、结果不明或仍有安全资源待核销时，Web 保持阻塞。工具先撤销本次 RDS 入站，再核销任务、托管网络接口、角色和传输记录。任务启动回包丢失时按本次任务绑定回查。数据库可能已提交但回执丢失时，原计划最多允许一个只读恢复任务。两个任务各自以十分钟为上限。保留同目录 journal、`control.plan.json` 和原始 `evidence/foundation-init-<摘要>-result.json`，后续状态写入 `-current.json`。
+
+旧版若已显示 `databaseInitialized=true`，仅因任务定义删除等待而未生成就绪回执，按原计划执行 `--apply --approve <原摘要>`。工具对照原 journal、SQL 计划和原始回执，复核实际 RDS 身份及剩余资源后补出就绪回执。这个恢复路径沿用已完成的初始化，即使原计划的新写入时限已过也可以继续核销。命令行会另行显示可直接复制到 PowerShell 的命令。
+
+按加拿大中部 Linux/x86、任务公网 IPv4 和 Fargate 最低计费时长估算，运行 2 分钟约 USD 0.00062，1 分钟失败约 USD 0.00031，单任务 10 分钟约 USD 0.00310，当次另启只读任务且两个均运行 10 分钟约 USD 0.00620。镜像传输、DynamoDB、Secret、KMS 请求及服务实际计费时长另计。清理完成后本功能新增固定月费 USD 0。真实镜像拉取、任务角色生效、DNS/TLS、数据库和 AWS 托管资源释放待现场验证。[Fargate 定价](https://aws.amazon.com/fargate/pricing/) · [区域费率](https://cloudcostdb.com/aws/containers/fargate/) · [公网 IPv4 计费](https://aws.amazon.com/vpc/pricing/)
+
+**已有私网执行环境的旧入口。** 已获批的私网来源继续支持 `prepare-platform-control.mjs plan/apply`。为该命令单独生成其批准格式的计划，例如 `control-direct.plan.json`。
+
+```powershell
+$ControlConfig = Join-Path $Materials 'deploy-control.json'
+$ControlPlan = Join-Path $Materials 'control-direct.plan.json'
+$ControlPreview = node --experimental-strip-types "$Ops/prepare-platform-control.mjs" plan --config "$ControlConfig" --profile "$DeployProfile" --out "$ControlPlan" | ConvertFrom-Json
+$ControlPreview | ConvertTo-Json -Depth 30
+# 审核已保存的实际数据库初始化计划后执行。
+node --experimental-strip-types "$Ops/prepare-platform-control.mjs" apply --config "$ControlConfig" --profile "$DeployProfile" --plan "$ControlPlan" --approve $ControlPreview.sha256 --evidence "$Evidence"
+```
+
+`foundation:control` 的 `databaseConnectivity=NOT_CHECKED` 和 `databaseInitializationStatus=PENDING` 表示等待 SQL 阶段。已有匹配的初始化就绪回执时显示 `PREVIOUS_RECEIPT_VERIFIED`。私网连接超时、认证及 TLS 错误分别报告 `CONTROL_DATABASE_PRIVATE_CONNECTION_FAILED`、`CONTROL_DATABASE_AUTHENTICATION_FAILED` 和 `CONTROL_DATABASE_TLS_FAILED`。本机出现私网超时时，使用同一材料目录和 Profile 运行 `foundation:init`。旧手工配置仍可使用原环境变量 `TECHLONG_PLATFORM_RDS_CA_FILE`、`TECHLONG_PLATFORM_CONTROL_ADMIN_RDS_URL`、`TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN` 和 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE`，对应历史回执保留。
 
 初始化路径先核对空库和数据库 OID，再以一个事务应用仓库基线、登记 14 条迁移账本、建立分角色权限和一笔合成订单。提交后换连接复核账本和角色，再分别用固定版本凭据登录。该初始化完成后的就绪回执可独立回读。已有符合范围的就绪回执可直接放到材料目录。已具备 `0001–0013` 账本和迁移角色的环境可先使用 [5.3 的 `0014` 入口](#53-准备私有控制库就绪回执)，给两条命令都加 `--target "$Materials/target.json"`，并使用同一份区域 CA。Web 和 Stripe 用独立数据库身份。新环境的 Sandbox 专用结账及开通由各自业务验收授权。
 
 业务基线在事务内以 `public` 为默认建表 schema，系统目录继续优先用于查询。独立回读核对业务表的实际 schema，并核对当前环境的账号、区域、Cell、租户域名和平台域名。第二环境初始化后的旧 Sandbox 基线记录为 `inactive`，原基线文件及既有迁移校验和保留。
 
-**第 3、4 步发布并验收 Web。** 补 `release` 字段及 `control-readiness.json`。每次改材料时，使用新的 `--out` 文件保留原配置和批准。发布计划回读固定版本、模拟运行角色权限并核对域名。`apply` 回读 ECS 运行摘要、目标组和 DNS，再走实际域名访问健康、登录和合成订单。已就绪的同版返回 `ALREADY_READY`。
+**第 3、4 步发布并验收 Web。** 正常初始化完成后，同目录已有 `control-readiness.json` 和 `foundation-web-release.receipt.json`。初始化计划固定实际镜像摘要，使用同一私有 ECR 摘要上的 `sha-<40位提交>-<运行号>` 标签确认完整源码提交。存在显式指定的 `target.json` 发布版本时，优先核验它。缺失镜像、标签无来源或多个不同提交绑定同一摘要时停止。`latest` 不参与选择。
+
+旧版已经完成初始化且缺少发布回执时，用原材料、Profile 和初始化批准重跑同一 `--apply`。它核对原计划、journal、SQL 证据及数据库就绪回执，再对已固定摘要补读目标 ECR 仓库与镜像元数据。补件单独保存，原批准、原执行回执和数据库操作沿用已完成的记录。发布回执存在且仍匹配时复用。
+
+```powershell
+# 仅用于已成功完成的旧版初始化。沿用当时的 $InitApproval。
+npm.cmd run foundation:init -- "$Materials" --profile "$DeployProfile" --apply --approve $InitApproval
+```
+
+生成 `deploy-web.json` 时工具离线加入两个发布字段，`awsRequests=0`。如果旧文件仅缺少这两个字段，工具备份原文件并补齐同一配置。改用其他已核验的发布版本或变更其他配置时，使用新的 `--out` 路径。使用其他自定义 Web 配置文件名时可加 `--web`。默认的 `deploy.json` 基础设施生成流程沿用。发布计划回读固定版本、模拟运行角色权限并核对域名。审批后 `apply` 回读 ECS 运行摘要、目标组和 DNS，再检查网站健康、登录和合成订单。已就绪的同版返回 `ALREADY_READY`。
 
 ```powershell
 $WebConfig = Join-Path $Materials 'deploy-web.json'
@@ -327,7 +387,7 @@ node .github/scripts/ecr-branch-release.mjs render platform "$Materials/target.j
 
 在获批配置时，将输出中的 `ECR_RELEASE_ENVIRONMENT` 设置为仓库变量，将 `ECR_RELEASE_TARGET` 与 `ECR_RELEASE_ROLE_ARN` 设置到对应的受保护 GitHub environment。`ECR_RELEASE_BRANCH` 默认 `main`。为该 environment 保留分支限制和本人手工批准。发布入口先核对分支、目标和审批，再用同一组值设置 IAM 会话允许账号、角色、区域和仓库 ARN。既有发布环境切到新入口前需补齐这组变量。
 
-**验收 Cookie 到期后续发。** 沿用同一环境、控制库配置和原合成订单。会话过期后从获批的私网来源预览续发。执行前在私有环境变量 `TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN` 提供新生成的 64 位小写十六进制令牌。续发操作只更新原验收会话，有效期四小时。
+**验收 Cookie 到期后续发。** 沿用同一环境、控制库配置和原合成订单。会话过期后从获批的私网来源预览续发。自动准备的配置生成新的公开 nonce，并在运行期恢复准确令牌；续发操作只更新原验收会话，有效期四小时。历史手工配置继续使用原私有令牌环境变量。
 
 ```powershell
 $RenewalPlan = Join-Path $Materials 'acceptance-session.plan.json'
@@ -335,21 +395,24 @@ node --experimental-strip-types "$Ops/prepare-platform-control.mjs" renew-sessio
 node --experimental-strip-types "$Ops/prepare-platform-control.mjs" renew-session apply --config "$ControlConfig" --profile "$DeployProfile" --plan "$RenewalPlan" --approve $ApprovedRenewal --evidence "$Evidence"
 ```
 
-将新令牌通过私有环境变量 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE` 传给同版本部署验收，格式为 `saas_session=<新令牌>`。验收成功返回 `ALREADY_READY`。令牌和 Cookie 留在进程环境，计划和证据只记录作用域、订单和到期时间。
+自动准备的配置在续发后更新 `control-readiness.json`，通过 `foundation:config --out <新的Web配置>` 读取新回执后，按同版本部署命令验收。历史手工配置仍可通过进程私有 `TECHLONG_PLATFORM_ACCEPTANCE_COOKIE` 传递新令牌。验收成功返回 `ALREADY_READY`。计划及证据保存作用域、订单、公开 nonce 和到期元数据。
 
-**整套删除。** 在同一环境的 `target.json` 添加 `deletion`。整套删除沿用同一部署管理员 Profile，历史 `deletion.principalArn` 仍可保留供单租户及失败开通专用退役流程；整套删除使用目标的 principalArn 并单独绑定新的删除审批。`freeze` 绑定全部入口规则、服务、其他写入来源以及 `controlDatabase` 的实例标识、资源 ID、主机、库名和只读角色。`databases` 逐库确认归属、备份去留及移交。通过 `stacks`、`assets`、`containers` 和 `regions` 补充租户栈及栈外资源的准确范围和依赖证据。删除计划回读本环境归属标记及物理 ID，列出外部共享资源和相关对象。配置提供的运行 Secret 默认列为保留，可在已确认独占归属后单列处置。环境共用的 VPC、互联网网关、路由表、Gateway 端点、DNS 区、证书、信任存储、KMS、ECR 和协调表由原所有者持有。带平台独占准备回执的 VPC 和网关须通过实时关联和依赖核查，先清理下游栈和子网等资源，再解除并删除网关，最后删除 VPC。`TECHLONG_PLATFORM_RDS_CA_FILE` 和 `TECHLONG_PLATFORM_DELETE_CONTROL_RDS_URL` 供私网排空及最后回读使用。
-
-独占网络预览需要 EC2 网络依赖读取、`route53:ListHostedZonesByVPC`、`rds:DescribeDBSubnetGroups` 和针对现有子网的 `ram:ListResources`。依赖不明时停止。执行使用已核对网络的 `ec2:DetachInternetGateway`、`ec2:DeleteInternetGateway` 和 `ec2:DeleteVpc`，执行前再次核对归属与引用。共享 VPC 连同关联的互联网网关保留。
+**原 Web 发布因合成订单回读失败而持锁。** 若协调条目为 `PENDING`，批准摘要匹配原 Web 计划，且原回执在 `ACCEPTANCE` 报告 `PLATFORM_PERMANENT_CONTROL_RECORD_READBACK`，用原配置、计划和回执目录恢复验收。
 
 ```powershell
-$DeleteConfig = Join-Path $Materials 'deploy-delete.json'
-$DeletePlan = Join-Path $Materials 'delete.plan.json'
-npm.cmd run foundation:config -- "$Materials" --out "$DeleteConfig"
-node --experimental-strip-types "$Ops/delete-platform.mjs" plan --config "$DeleteConfig" --profile "$DeployProfile" --out "$DeletePlan"
-node --experimental-strip-types "$Ops/delete-platform.mjs" apply --config "$DeleteConfig" --profile "$DeployProfile" --plan "$DeletePlan" --approve $ApprovedDelete --evidence "$Evidence"
+node --experimental-strip-types "$Ops/deploy.mjs" recover-acceptance --config "$WebConfig" --profile "$DeployProfile" --plan "$WebPlan" --approve $ApprovedWeb --evidence "$Evidence"
 ```
 
-逐项查看 `independentInventory`、`retained`、`remaining` 和 `blockers`。保留材料目录里的准备回执并用上面的短命令生成删除配置。回执中的独占 Hosted Zone、证书、Trust Store 和本次创建的验证记录由删除预览复核实际标签、归属和引用后纳入范围。共享资源保留；无法完整枚举消费者的 RDS CA Secret 单列为保留。`DELETION_VERIFIED` 需要再次确认获批目标的状态和外部共享资源。部署失败的处理由部署工具回读本次结果与原 Web，独立删除入口只接受自己的计划。 [离线验收源文件](../tests/platform-deployment-portability.test.mjs)
+恢复入口先核对现有栈、已发布镜像、运行任务和域名，再用一次性 Fargate 在私网续发原合成订单的四小时验收会话。它只更新该会话，有提交疑问时通过原任务回执和只读任务核对。原 Web 计划、配置、控制库就绪回执及原发布回执保留。运行核对、网站健康、登录与合成订单回读全部通过且恢复回执已保存后，工具释放原锁。看到 `WEB_ACCEPTANCE_RECOVERED` 和 `lockReleased=true` 后，可以重新运行第 5.5 节的导入预览。回读或清理失败时保留原协调条目和恢复记录，使用同一命令接续。
+
+**平台基础设施删除。** 使用部署时的同一个材料目录和 Profile，按第 3 节预览、确认和执行。
+
+```powershell
+npm.cmd run foundation:delete -- "$Materials" --profile "$DeployProfile"
+npm.cmd run foundation:delete -- "$Materials" --profile "$DeployProfile" --apply
+```
+
+计划由准确创建证据及 AWS 物理 ID 自动派生，租户依赖必须完成 SaaS 退役后再继续。审批摘要与执行日志保存在材料目录内的 `delete-runs/`。独立回读存在待释放、未核实及保留收费项目时按实际状态报告。真实执行需要当次授权。历史 DeleteConfig 命令及删除实证仍供追溯。
 
 | 改动文件 | 职责 |
 |---|---|
@@ -546,7 +609,40 @@ curl.exe -sS -o NUL -w '%{http_code}\n' "$WebOrigin/api/workspaces/$WorkspaceId/
 
 ### 5.5 上线后恢复 Neon 测试数据
 
-旧测试数据是 Web 上线后的独立导入。本次已提交并回读 38 条测试记录和 1 条管理员凭据。再做一批需要当次盘点、加密包及批准。原执行工具和步骤见 [测试数据导入记录](#platform-test-data-import-history)。T4.3 正式逐库切换保持暂停。
+从仓库根目录运行 `foundation:import-data`。使用已登录的部署管理员 Profile 及同一材料目录内的 `target.json`、`deploy-control.json`、`control-readiness.json`、`foundation-control.receipt.json` 和原初始化计划及执行记录。源库连接优先取进程环境 `TECHLONG_CONTROL_IMPORT_SOURCE_URL`，其次是仓库 `.env.local` 的 `DATABASE_URL`。运行前确认该地址对应本次允许导入的 Neon 测试库。优先使用具备所需表读取权限的 Neon 账号。RDS 管理员 Secret 和区域 CA 由工具从原环境读取并校验版本。
+
+先预览。首次预览会短时启动 Fargate，读取两库目录和数据，在本机保存 `control-data-import.plan.json`。如果前一批扫描已正常退出但结果回读中断，重跑同一预览命令会核对并复用仍适用的结果。策略变更后重新生成计划，原预览和回执保留在 `evidence/`。核对目标和逐表的源记录、目标现有记录、预计新增、复用、重复、冲突及排除原因。预览对两库均为只读。看到 `CONTROL_IMPORT_PLAN` 且 `blockers` 为空后再执行第二条命令。
+
+```powershell
+npm.cmd run foundation:import-data -- .\aws_deploy_materials\ --profile techlong-sandbox-user
+```
+
+```powershell
+npm.cmd run foundation:import-data -- .\aws_deploy_materials\ --profile techlong-sandbox-user --apply
+```
+
+`--apply` 绑定同目录保存的计划与 AWS 身份。工具复用控制库初始化的固定 ECR 镜像、一次性任务、传输和清理机制。Neon 通过固定公网 IPv4 接入，SNI 和证书校验均使用原域名。客户端必须加密且证书链和主机名验证通过，连接池后端 `pg_stat_ssl` 可为 `false`，工具将其单独记录。RDS 通过 VPC 私网访问，客户端、固定区域 CA、主机名和 PostgreSQL 后端 TLS 均须通过。每次连接还核对登录身份、数据库名、OID 和事务状态。Neon 始终使用只读事务，目标一次事务导入，提交后以新连接按表核对数量和内容摘要。
+
+| 数据 | 处理规则 |
+|---|---|
+| 用户、产品、模板及模板版本、套餐、工作区、成员、订阅、付费记录、购买订单 | 已映射的十张表按主键每 1,000 行分页，覆盖全部行。用户按普通用户导入，新导入的产品与套餐停用，未终结订单转为已取消，保留其余历史账务状态与外键关系。 |
+| 初始化产品、标准模板及 v1 发布版本 | 源和目标均匹配三条固定业务身份及关联时复用 RDS 已有行。保持产品和模板为 `active`，版本为 `published`，保留配置、驱动、工作流版本及时间戳。计划固定三条目标行的摘要，事务内及提交后的独立连接均核对摘要。 |
+| 旧部署控制和 T4.1 隔离演练 | 仅排除 `deployment_control_v6` 已确认的 3 张表及 `t41_neon_b7400f56b97e406b85f0af60791a09b6` 已确认的 40 张表。`excludedTables` 逐表列出原因及计数，查询范围为表目录及行数。新增未知表仍阻塞。 |
+| 密码、会话、邀请、支付方引用、支付链接、运行配置 | 保留目标现状。导入行的支付方引用和可能携带密钥的配置清空或降为手动模式。导入的普通用户需通过现有账号流程设置密码。 |
+| 租户实例、部署记录、历史任务、支付结账和 Webhook 事件、迁移账本 | 逐表计数并列出排除原因。保留目标的初始化记录、合成验收数据及现有业务行。数据导入只写约定的业务表。 |
+| 未识别表或字段、未审查的触发器、主键或业务唯一键冲突 | 预览汇总为阻塞。先确认数据映射或处理冲突，再生成新预览。相同 ID 且内容相同的行计为重复并保留。 |
+
+`sourceRows`、`insertRows`、`reusedRows`、`duplicateRows` 和 `conflictRows` 为纳入导入的业务表汇总，每张复用表带有 `reuseReason`。验收数据根据控制库就绪回执中的工作区、订单、付款记录及目标库关联识别，并在独立回读中核对。当前历史计划的 46 项阻塞须重跑预览，实际结果以当次数据核对为准。
+
+`previewStatus`、`importStatus` 和 `cleanupStatus` 分别报告预览、数据库导入和资源状态。`databaseFailure` 保留原数据库失败阶段及 TLS、库名、角色、OID、事务状态，`pending` 单独列出待清理资源和 AWS 错误。`canRepreview=true` 表示可以安全开始新预览。正式执行提交结果不明时，工具先独立回读，并保留原批次。
+
+预览中断或清理等待时重跑第一条命令。工具归档原 journal，先撤销临时 RDS 入站、确认原 ECS 任务停止，再核销 ENI、安全组、IAM、传输记录和临时 Secret。安全组删除回包丢失时按准确 ID 独立查证。仍存在的安全组只有通过账号、VPC、批次标签及 ENI 核对才重试。ECS 托管 ENI 由服务释放。只有在旧批次的必要资源已清理并释放协调锁后，才启动新预览。确认任务定义已进入异步删除时，保留待核销记录并允许继续。正式执行中断时重跑带 `--apply` 的原命令。按 `next` 字段复制 PowerShell 命令。历史导入记录仍可在 [测试数据导入记录](#platform-test-data-import-history) 查看。已有获准私网来源可用 `npm.cmd run foundation:import-data -- --local-help` 查看原直连入口。T4.3 正式逐库切换保持暂停。
+
+任务退出码为 `0` 时仍须读到 DynamoDB 的 `sql-plan` 和 `result`，核对任务、批次、目标和计划摘要。核验通过后先保存结果，再清理传输记录并释放锁。输出 `reusedScanResult=true` 时使用原批次及原扫描程序摘要生成预览，恢复阶段没有新增任务或数据库连接。回读失败时保留原记录，`resultRecoveryStatus` 区分可重试的回读错误和已确认不可用的结果。`rescanRequired=true` 表示这份结果无法生成有效计划，工具保留原证据等待处理。导入启动的 AWS CLI 子进程统一用 UTF-8，无需修改 PowerShell 或 Windows 的编码设置。
+
+导入工具的 DynamoDB `GetItem` 使用结构化 JSON 明确表示记录不存在。预览阶段缺少 `sql-intent` 属于正常结果。清理传输记录及释放协调锁后，工具通过一致性读取核对对应记录已不存在。缺少 `sql-plan` 或 `result` 时会指出缺失项并停止。AWS CLI 空输出、无效 JSON 和 AWS 请求失败仍需处理，直接重跑同一条预览命令可接续回读原批次。
+
+加拿大中部按 Linux x86 Fargate 0.25 vCPU、0.5 GiB 和临时公网 IPv4 估算。预览与导入各运行两分钟时合计约 USD 0.00124，各运行十分钟时合计约 USD 0.00620。若另需一次十分钟独立回读，三次任务合计约 USD 0.00930。Fargate 有最低一分钟计费，镜像下载和停止释放时间也影响账单。临时 Secret 存放、Secrets Manager 与 DynamoDB 请求、数据传输和适用的 KMS 用量另计。核销全部临时资源后，本功能新增固定月费为 USD 0。[Fargate 计价](https://aws.amazon.com/fargate/pricing/)、[加拿大中部参考单价](https://cloudcostdb.com/aws/containers/fargate/)、[公网 IPv4 计价](https://aws.amazon.com/vpc/pricing/)、[Secrets Manager 计价](https://aws.amazon.com/secretsmanager/pricing/)。
 
 ## 6. 本次部署的临时脚本与实际命令
 

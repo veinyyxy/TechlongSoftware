@@ -41,7 +41,7 @@ const same = (a, b) => a === b || (a !== undefined && b !== undefined && hash(a)
 const addressPlan = ({ vpcCidr, zones, publicSubnets, databaseSubnets, reservedCidrs }) =>
   ({ vpcCidr, zones, publicSubnets, databaseSubnets, ...(reservedCidrs !== undefined && { reservedCidrs }) })
 
-async function replace(file, bytes) {
+export async function replace(file, bytes) {
   const temporary = file + '.' + randomUUID() + '.tmp'
   const handle = await open(temporary, 'wx', 0o600)
   try {
@@ -57,9 +57,9 @@ async function replace(file, bytes) {
   }
 }
 
-const replaceJson = (file, value) => replace(file, JSON.stringify(value, null, 2) + '\n')
+export const replaceJson = (file, value) => replace(file, JSON.stringify(value, null, 2) + '\n')
 
-async function lock(directory) {
+export async function lock(directory) {
   const file = join(directory, 'foundation-prepare.lock')
   const data = { pid: process.pid, token: randomUUID() }
   try {

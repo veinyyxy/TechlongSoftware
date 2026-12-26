@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { hash, outputMap, references } from '../temporary-idle/environment-cfn.mjs'
 import { planBucketDeleteGuard } from './platform-delete-assets.mjs'
+import { managedInterfaceIdentity, matchesManagedInterfaceIdentity } from './platform-delete-prepared-network.mjs'
 
 const digest = /^[a-f0-9]{64}$/
 const regionPattern = /^[a-z]{2}(?:-[a-z]+)+-\d+$/
@@ -367,7 +368,7 @@ export function createDeleteInventory({ config, scope, request }) {
   const settings = config.deletion ?? {}
   const scoped = settings.inventory === 'scoped'
   check(settings.inventory === undefined || scoped, 'INVALID_DELETE_INVENTORY_MODE')
-  check(!scoped || present(settings.platformStackId), 'SCOPED_DELETE_PLATFORM_STACK_ID_REQUIRED')
+  check(!scoped || settings.materialScope === true || present(settings.platformStackId), 'SCOPED_DELETE_PLATFORM_STACK_ID_REQUIRED')
   const hints = scoped ? [] : searchHints(settings, scope)
   const stackClaims = new Map((settings.stacks ?? []).map(row => [row.stackId, row]))
   const assets = new Map((settings.assets ?? []).map(row => [key(row), row]))
@@ -486,7 +487,7 @@ export function createDeleteInventory({ config, scope, request }) {
       objects.set(id, row)
       return row
     }
-    rootStack = await read('root-stack', async () => {
+    rootStack = settings.materialScope && !settings.platformStackId ? undefined : await read('root-stack', async () => {
       const id = settings.platformStackId
       const subject = id ?? scope.stackName
       if (id) check(regionOf(id) === scope.region && stackName(id) === scope.stackName && stackIdPattern.exec(id)?.[2] === scope.account,
@@ -500,7 +501,7 @@ export function createDeleteInventory({ config, scope, request }) {
         (!id || id === row.StackId), 'PLATFORM_STACK_ID_MISMATCH')
       return row
     })
-    if (!settings.platformStackId && !rootStack && !previousObjects.length) block('root-stack', 'PLATFORM_STACK_NOT_BOUND')
+    if (!settings.materialScope && !settings.platformStackId && !rootStack && !previousObjects.length) block('root-stack', 'PLATFORM_STACK_NOT_BOUND')
     const platformStackId = rootStack?.StackId ?? settings.platformStackId ??
       previousObjects.find(row => row.kind === 'stack' && stackName(row.physicalId) === scope.stackName)?.physicalId
     const enabled = scoped ? [] : await read('enabled-regions', async () => {
@@ -574,17 +575,21 @@ export function createDeleteInventory({ config, scope, request }) {
         const { Stacks } = await request('cloudformation', 'describe-stacks', { StackName: id }, region)
         check(Stacks?.length === 1 && Stacks[0].StackId === id, 'STACK_DESCRIBE_BINDING')
         stack.live = Stacks[0]
-        check(['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'].includes(stack.live.StackStatus),
+        const partial = settings.materialScope && ['CREATE_FAILED', 'ROLLBACK_COMPLETE', 'ROLLBACK_FAILED', 'DELETE_FAILED'].includes(stack.live.StackStatus)
+        check(partial || ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'].includes(stack.live.StackStatus),
           'STACK_NOT_STABLE_FOR_INVENTORY')
         const result = await request('cloudformation', 'get-template', { StackName: id, TemplateStage: 'Original' }, region)
         stack.template = typeof result.TemplateBody === 'string' ? JSON.parse(result.TemplateBody) : result.TemplateBody
         check(stack.template?.Resources && typeof stack.template.Resources === 'object', 'STACK_ORIGINAL_INVALID')
         const resources = await pages(request, 'cloudformation', 'list-stack-resources', { StackName: id }, 'StackResourceSummaries',
           { region, requireArray: true })
-        const active = resources.filter(row => row.ResourceStatus !== 'DELETE_COMPLETE')
+        check(!partial || resources.every(row => row.PhysicalResourceId || ['CREATE_FAILED', 'DELETE_COMPLETE'].includes(row.ResourceStatus)),
+          'PARTIAL_STACK_PHYSICAL_BINDING_UNCONFIRMED')
+        const active = resources.filter(row => row.ResourceStatus !== 'DELETE_COMPLETE' && (!partial || Boolean(row.PhysicalResourceId)))
         check(uniq(active.map(row => row.LogicalResourceId)).length === active.length && active.every(row =>
           present(row.PhysicalResourceId) && row.ResourceType === stack.template.Resources[row.LogicalResourceId]?.Type) &&
-          active.length === Object.keys(stack.template.Resources).length, 'STACK_TEMPLATE_RESOURCES_UNCONFIRMED')
+          (partial || active.length === Object.keys(stack.template.Resources).length), 'STACK_TEMPLATE_RESOURCES_UNCONFIRMED')
+        stack.materialPartial = partial
         stack.bindings = Object.fromEntries(active.map(row => [row.LogicalResourceId,
           { type: row.ResourceType, physicalId: row.PhysicalResourceId }]))
         const claim = stack.claim
@@ -817,7 +822,8 @@ export function createDeleteInventory({ config, scope, request }) {
         .map(item => [item.data.dbiResourceId, { dbi: item.data.dbiResourceId, arn: item.data.resourceArn }]))
       for (const { row } of linkedTargets('rds-instance')) {
         const target = (settings.databases ?? []).find(item => item.dbiResourceId === row.DbiResourceId &&
-          item.instanceIdentifier === row.DBInstanceIdentifier && item.host === row.Endpoint?.Address)
+          item.instanceIdentifier === row.DBInstanceIdentifier && (settings.developmentRdsDeletion === 'aws-only/v1'
+            ? item.resourceArn === row.DBInstanceArn : item.host === row.Endpoint?.Address))
         if (target) databases.set(row.DbiResourceId, { dbi: row.DbiResourceId, arn: row.DBInstanceArn })
       }
       for (const { dbi, arn } of databases.values()) for (const region of regions) {
@@ -1118,6 +1124,18 @@ export function createDeleteInventory({ config, scope, request }) {
     function databaseData(id, observedRow) {
       const row = observedRow?.row
       const names = databaseNames.get(row?.DbiResourceId)
+      if (settings.developmentRdsDeletion === 'aws-only/v1') {
+        if (!names || names.instanceIdentifier !== row.DBInstanceIdentifier || names.resourceArn !== row.DBInstanceArn ||
+          names.wholeInstance !== true || names.snapshotDisposition !== 'delete' || names.deleteAutomatedBackups !== true ||
+          names.evidenceSha256 !== hash([row.DBInstanceArn, row.DbiResourceId])) {
+          block(id, 'RDS_WHOLE_INSTANCE_OWNERSHIP_UNVERIFIED')
+          return {}
+        }
+        const disposition = { wholeInstance: true, snapshotDisposition: 'delete', deleteAutomatedBackups: true }
+        databaseResources.set(row.DbiResourceId, { instanceIdentifier: row.DBInstanceIdentifier, resourceArn: row.DBInstanceArn,
+          dbiResourceId: row.DbiResourceId, ...disposition })
+        return { ...disposition, databaseEvidenceSha256: names.evidenceSha256 }
+      }
       if (!names || names.instanceIdentifier !== row.DBInstanceIdentifier || names.host !== row.Endpoint?.Address ||
         !digest.test(names.evidenceSha256 ?? '') || !Array.isArray(names.databases) ||
         !names.databases.some(db => db.name === 'techlong_control' && db.owner === 'platform') ||
@@ -1184,7 +1202,7 @@ export function createDeleteInventory({ config, scope, request }) {
       const outputOnly = reviewedDetachments.get(id)
       if (settledDetachments.has(id)) continue
       const logicalIds = mixed ? stack.claim.logicalIds.filter(name => stack.bindings[name]) : Object.keys(stack.bindings)
-      if (!logicalIds.length && !outputOnly) continue
+      if (!logicalIds.length && !outputOnly && !settings.materialScope) continue
       const priorStack = previous.get(key({ kind: mixed ? 'stack-change' : 'stack', region: regionOf(id), physicalId: id }))
       const remaining = Object.entries(stack.template.Resources).filter(([name]) => !logicalIds.includes(name))
       if (mixed && remaining.some(([, resource]) => references(resource).some(name => logicalIds.includes(name)))) {
@@ -1220,12 +1238,16 @@ export function createDeleteInventory({ config, scope, request }) {
       let laterTemplate = stack.template
       let laterBindings = stack.bindings
       const rdsStageMembers = mixed ? [] : retainedInstances
+      const networkFirst = settings.developmentRdsDeletion === 'aws-only/v1' && !mixed && !stack.materialPartial &&
+        logicalIds.some(name => stack.bindings[name].type === 'AWS::ElasticLoadBalancingV2::LoadBalancer')
       let detach
-      if (rdsStageMembers.length) {
+      if (rdsStageMembers.length || networkFirst) {
+        if (stack.materialPartial) block(id, 'PARTIAL_STACK_RDS_REQUIRES_PROVIDER_RECOVERY')
         if (rdsStageMembers.some(name => stack.template.Resources[name].DeletionPolicy !== 'Retain')) {
           block(id, 'RDS_STACK_REMOVAL_REQUIRES_EXPLICIT_RETAIN')
         }
-        const candidateWorkload = logicalIds.filter(name => earlyWorkloads.has(resourceKinds[stack.bindings[name].type]) &&
+        const candidateWorkload = logicalIds.filter(name => (earlyWorkloads.has(resourceKinds[stack.bindings[name].type]) ||
+          networkFirst && ['load-balancer', 'listener'].includes(resourceKinds[stack.bindings[name].type])) &&
           !['Retain', 'RetainExceptOnCreate', 'Snapshot'].includes(stack.template.Resources[name].DeletionPolicy))
         const removals = uniq([...rdsStageMembers, ...candidateWorkload]).sort()
         laterTemplate = structuredClone(stack.template)
@@ -1251,7 +1273,8 @@ export function createDeleteInventory({ config, scope, request }) {
         detach = put({ kind: 'stack-change', region: regionOf(id), physicalId: id,
           ownership: 'shared-association', action: 'remove-from-stack',
           evidence: ['cfn-original:' + hash(stack.template), 'stack-physical-bindings:' + hash(stack.bindings),
-            'managed-rds-retain-before-direct-delete:' + hash(rdsStageMembers)],
+            'managed-rds-retain-before-direct-delete:' + hash(rdsStageMembers),
+            ...(networkFirst ? ['service-network-release-before-stack-exit'] : [])],
           consumers: importConsumerIds,
           data: { stackId: id, templateSha256: hash(stack.template), roleArn: stack.live.RoleARN ?? null,
             resourceBindings: stack.bindings, importConsumerIds, removeLogicalIds: removals,
@@ -1284,6 +1307,7 @@ export function createDeleteInventory({ config, scope, request }) {
           originalTemplateSha256: detach ? hash(stack.template) : undefined,
           targetTemplateSha256: mixed ? hash(mixedTarget) : undefined,
           predecessorStackChangeId: detach?.id,
+          ...(stack.materialPartial && { materialPartial: true }),
           ...(stack.claim?.disableTerminationProtection && { disableTerminationProtection: true }),
         },
       })
@@ -1342,6 +1366,12 @@ export function createDeleteInventory({ config, scope, request }) {
       const rds = spec.kind === 'rds-instance'
       const retained = ['Retain', 'RetainExceptOnCreate', 'Snapshot'].includes(spec.retentionPolicy)
       const data = alias ? { ...nativeData(spec.kind, alias.row), bucketRegion: bucketRegions.get(key(alias)) } : {}
+      const wholeInstance = rds && settings.developmentRdsDeletion === 'aws-only/v1'
+      if (wholeInstance) {
+        delete data.host
+        delete data.port
+        delete data.engineVersion
+      }
       if (!alias && ['ecs-cluster', 'ecs-service', 'listener-rule', 'iam-role', 'rds-instance', 'bucket', 'hosted-zone',
         'load-balancer', 'dns-record', 'distribution', 'origin-access-control', 'cloudfront-function'].includes(spec.kind)) {
         block(key(spec), 'STACK_PHYSICAL_SERVICE_READBACK_UNCONFIRMED')
@@ -1350,9 +1380,11 @@ export function createDeleteInventory({ config, scope, request }) {
       const member = put({ kind: spec.kind, region: spec.region, physicalId: spec.physicalId,
         ownership: 'exclusive', action: rds || (retained && !armEarlier) ? 'delete' : 'stack-member',
         evidence: ['stack-member:' + hash([spec.stackId, spec.logicalId, spec.physicalId]),
-          ...(alias ? ['physical-observation:' + identitySha256(spec.kind, spec.physicalId, alias.row)] : [])],
+          ...(alias ? ['physical-observation:' + (wholeInstance ? hash({ kind: spec.kind, physicalId: spec.physicalId, data: compact(data) }) :
+            identitySha256(spec.kind, spec.physicalId, alias.row))] : [])],
         after: removedEarlier ? [early.id] : [parent.id],
         data: { stackId: spec.stackId, logicalId: spec.logicalId, resourceType: spec.resourceType,
+          ...(stacks.get(spec.stackId)?.materialPartial && { materialPartial: true }),
           deletionPolicy: armEarlier ? 'Delete' : prior?.data.deletionPolicy ?? spec.retentionPolicy ??
             (['rds-instance', 'rds-cluster'].includes(spec.kind) ? undefined : 'Delete'), ...data,
           ...(rds ? databaseData(key(spec), alias) : {}) },
@@ -1412,7 +1444,7 @@ export function createDeleteInventory({ config, scope, request }) {
         continue
       }
       if (kind === 'rds-instance' && prior?.data.stackId && prior.data.dbiResourceId === row.DbiResourceId &&
-          prior.data.resourceArn === row.DBInstanceArn && prior.data.host === row.Endpoint?.Address) {
+          prior.data.resourceArn === row.DBInstanceArn && (prior.data.wholeInstance === true || prior.data.host === row.Endpoint?.Address)) {
         databaseData(id, item)
         put({ ...prior, observation: observation(kind, row) })
         const parent = dependencyStacks.get(prior.data.stackId)
@@ -1519,7 +1551,56 @@ export function createDeleteInventory({ config, scope, request }) {
         }
         continue
       }
-      if (kind === 'network-interface' && row.RequesterManaged &&
+      if (kind === 'network-interface' && settings.developmentRdsDeletion === 'aws-only/v1') {
+        const identity = managedInterfaceIdentity(row)
+        const owned = [...objects.values()].filter(candidate => candidate.ownership === 'exclusive' && candidate.action !== 'retain' && candidate.data?.stackId)
+        const groups = new Set(owned.filter(candidate => candidate.kind === 'security-group').map(candidate => candidate.physicalId))
+        const subnets = new Set(owned.filter(candidate => candidate.kind === 'subnet').map(candidate => candidate.physicalId))
+        const sameNetwork = (vpc, subnetIds, groupIds) => vpc === row.VpcId && subnetIds.includes(row.SubnetId) &&
+          identity.groupIds.length > 0 && identity.groupIds.every(id => groupIds.includes(id))
+        const live = [...observed.values()]
+        let service
+        if (prior?.data?.providerRelease && matchesManagedInterfaceIdentity(row, prior.data.providerRelease.identity)) {
+          put({ ...prior, after: prior.after.filter(id => objects.has(id)) })
+          service = objects.get(prior.data.providerRelease.serviceId)
+        } else if (identity.ownerId === scope.account && subnets.has(row.SubnetId) && identity.groupIds.length && identity.groupIds.every(id => groups.has(id))) {
+          const alb = live.find(candidate => candidate.kind === 'load-balancer' && row.RequesterManaged === true &&
+            row.Description === 'ELB ' + candidate.row.LoadBalancerArn.split(':loadbalancer/')[1] &&
+            sameNetwork(candidate.row.VpcId, (candidate.row.AvailabilityZones ?? []).map(zone => zone.SubnetId), candidate.row.SecurityGroups ?? []))
+          if (alb) service = owned.find(candidate => candidate.kind === 'load-balancer' && candidate.physicalId === alb.physicalId)
+          if (!service && row.RequesterManaged === true && /^RDSNetworkInterface$/.test(row.Description ?? '')) {
+            const candidates = await read(id + '/rds-consumers', () => pages(request, 'rds', 'describe-db-instances', {}, 'DBInstances',
+              { output: 'Marker', region, requireArray: true }))
+            const matches = candidates?.filter(db => sameNetwork(db.DBSubnetGroup?.VpcId,
+              (db.DBSubnetGroup?.Subnets ?? []).map(subnet => subnet.SubnetIdentifier),
+              (db.VpcSecurityGroups ?? []).map(group => group.VpcSecurityGroupId))) ?? []
+            if (matches.length === 1) service = owned.find(candidate => candidate.kind === 'rds-instance' &&
+              candidate.data.dbiResourceId === matches[0].DbiResourceId && candidate.data.resourceArn === matches[0].DBInstanceArn)
+          }
+          if (!service) {
+            const task = live.find(candidate => candidate.kind === 'ecs-task' && candidate.row.attachments?.some(attachment =>
+              attachment.type === 'ElasticNetworkInterface' && attachment.details?.some(detail => detail.name === 'networkInterfaceId' && detail.value === physicalId)))
+            if (task) service = owned.find(candidate => candidate.kind === 'ecs-service' &&
+              candidate.data.clusterArn === task.row.clusterArn && candidate.data.taskDefinitionArn === task.row.taskDefinitionArn &&
+              task.row.group === 'service:' + candidate.data.serviceName)
+          }
+          if (service) put({ kind, region, physicalId, ownership: 'exclusive', action: 'stack-member',
+            evidence: ['provider-service-interface:' + service.id, 'physical-interface:' + hash(identity)], after: [service.id],
+            data: { ...nativeData(kind, row), providerRelease: { serviceId: service.id, identity } } })
+        }
+        if (objects.has(id)) {
+          // RDS and Web resources can be removed before the remaining stack.
+          // Require their ENIs to disappear before CloudFormation deletes the subnets/groups.
+          const parent = service && dependencyStacks.get(service.data.stackId)
+          if (parent && (service.kind === 'rds-instance' || service.after.some(dependency => objects.get(dependency)?.kind === 'stack-change'))) parent.after.push(id)
+          continue
+        }
+        if (prior || subnets.has(row.SubnetId) || identity.groupIds.some(group => groups.has(group))) {
+          block(id, 'EXTERNAL_OR_UNVERIFIED_NETWORK_INTERFACE')
+          continue
+        }
+      }
+      if (kind === 'network-interface' && settings.developmentRdsDeletion !== 'aws-only/v1' && row.RequesterManaged &&
         (linkedPhysicalIds('vpc').has(row.VpcId) || row.Groups?.some(group => linkedPhysicalIds('security-group').has(group.GroupId)))) {
         const relatedGroups = [...objects.values()].filter(item => item.kind === 'security-group' &&
           row.Groups?.some(group => group.GroupId === item.physicalId))

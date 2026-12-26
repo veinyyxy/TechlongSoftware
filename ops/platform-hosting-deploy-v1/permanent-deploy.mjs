@@ -2,6 +2,8 @@ import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { errorCode, readAwsIdentity, requireState, runPlatformCli } from './permanent-cli.mjs'
 import { readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
 import { checkFoundationPreparationReceipt } from './foundation-prepare-receipt.mjs'
+import { checkManagedControlPreparation, managedAcceptanceToken } from './control-preparation-runtime.mjs'
+import { reconcileControlInit } from './prepare-foundation-init.mjs'
 
 async function createDeploymentAdapter({ config, scope, request, transport }) {
   const { createPermanentCloud } = await import('./permanent-cloud.mjs')
@@ -13,6 +15,9 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
   const inputs = target ? { network: target.network, databases: target.rds, roles: target.roles,
     ...targetReleaseInputs(config.target, target) } : config.inputs
   if (target) validateControlReceiptTarget(config.controlReceipt, target, inputs.control)
+  const initialization = config.controlReceipt?.initialization
+  requireState(!initialization || initialization.webDeploymentAllowed === true, 'CONTROL_INIT_WEB_DEPLOYMENT_BLOCKED')
+  const managed = target && checkManagedControlPreparation(config, target)
   const prepared = config.foundationPreparation && checkFoundationPreparationReceipt(config.foundationPreparation, target)
   const cloud = createPermanentCloud({ scope, inputs, target, request, sleep: transport?.sleep, foundationPreparation: prepared })
   return {
@@ -24,7 +29,9 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
       if (binding) await verifyControlSecretPins({ request, scope, control: args.control, target, enableOpening: Boolean(target?.firstOpen) })
       return binding
     },
-    verifyWebsite: params => verifyPlatformWebsite(params, { fetch: transport?.fetch, sessionCookie: transport?.sessionCookie,
+    verifyWebsite: async (params, nonce) => verifyPlatformWebsite(params, { fetch: transport?.fetch,
+      sessionCookie: managed && config.controlReceipt?.acceptanceNonce ? 'saas_session=' + await managedAcceptanceToken(request, target, inputs.control, managed,
+        nonce ?? config.controlReceipt.acceptanceNonce) : transport?.sessionCookie,
       configuredOrigin: target && 'https://' + target.edge.domain }),
   }
 }
@@ -103,7 +110,8 @@ async function applyDeployment({ adapter }, approved, effects) {
     }),
   })
   const result = (ok, outcome, fields = {}) => ({
-    ok, outcome, stage, writes, automaticCleanup: false, ...fields,
+    ok, outcome, stage, writes, automaticCleanup: false,
+    ...(adapter.completedStages && { completedStages: adapter.completedStages() }), ...fields,
   })
   try {
     await applyStage(approved.foundation)
@@ -116,7 +124,9 @@ async function applyDeployment({ adapter }, approved, effects) {
     binding = await adapter.bindControl(environmentReadback.environment)
     if (!approved.web) {
       return result(false, binding ? 'ENVIRONMENT_READY_NEW_WEB_PLAN_REQUIRED' : 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED', {
-        environment: environmentReadback.environment, hold: false,
+        environment: environmentReadback.environment, hold: false, stageCompleted: true, deploymentCompleted: false,
+        message: binding ? '平台基础设施及控制库就绪，等待 Web 发布计划。' : '平台基础设施部署成功，等待控制数据库初始化。',
+        nextStep: binding ? 'deploy.mjs plan' : 'foundation:control',
       })
     }
     requireState(binding && hash(binding) === hash(approved.binding), 'APPROVED_CONTROL_READINESS_CHANGED')
@@ -162,17 +172,61 @@ async function applyDeployment({ adapter }, approved, effects) {
       }
     } catch (readbackError) {
       return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }),
+        ...(error.stackDiagnostic && { stack: error.stackDiagnostic }),
         readbackCode: errorCode(readbackError),
+        ...(readbackError.stackDiagnostic && { readbackStack: readbackError.stackDiagnostic }),
         hold: writes > 0 || errorCode(error) === 'WRITE_ALREADY_ATTEMPTED_INSPECT' || undefined })
     }
-    return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }), observed,
+    return result(false, 'RESULT_UNCONFIRMED', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }),
+      ...(error.stackDiagnostic && { stack: error.stackDiagnostic }), observed,
       hold: writes > 0 || errorCode(error) === 'WRITE_ALREADY_ATTEMPTED_INSPECT' || observed?.unsettled === true || undefined })
   }
 }
 
+async function resumeAcceptance(context) {
+  const { adapter, expected } = context
+  const { recoverWebAcceptance } = await import('./web-acceptance-recovery.mjs')
+  const approved = expected.details
+  return recoverWebAcceptance(context, {
+    observe: async () => {
+      const prerequisites = await adapter.preflight()
+      requireState(!prerequisites.blockers.length && hash(prerequisites.evidence) === hash(approved.prerequisites?.evidence),
+        'APPROVED_PREREQUISITES_CHANGED')
+      const foundation = await adapter.prepareEnvironment()
+      const cell = foundation.stacks.find(stage => stage.side === 'cell')
+      const plannedCell = approved.foundation.stacks.find(stage => stage.side === 'cell')
+      requireState(foundation.action === 'noop' && cell && plannedCell && hash(cell) === hash(plannedCell),
+        'WEB_ACCEPTANCE_RECOVERY_FOUNDATION_CHANGED')
+      const observed = await adapter.inspect()
+      requireState(observed.environment?.ready && sameDatabase(observed.environment, approved.environment) &&
+        sameRelease(observed.release, approved.web), 'WEB_ACCEPTANCE_RECOVERY_RELEASE_CHANGED')
+      const binding = await adapter.bindControl(observed.environment)
+      requireState(binding && hash(binding) === hash(approved.binding), 'APPROVED_CONTROL_READINESS_CHANGED')
+      const current = await adapter.prepareWeb({ environment: observed.environment, receipt: binding })
+      requireState(current.action === 'noop' && current.targetSha256 && current.targetSha256 === approved.web.targetSha256 &&
+        sameRelease(current, approved.web), 'WEB_ACCEPTANCE_RECOVERY_RELEASE_CHANGED')
+      const runtime = await adapter.verifyWeb({ stage: approved.web, ...observed })
+      requireState(runtime?.verified === true, 'WEB_RUNTIME_NOT_VERIFIED')
+      return { observed, binding, runtime }
+    },
+    verify: async ({ observed, binding, runtime }, nonce) => {
+      const website = await adapter.verifyWebsite({ domain: observed.release.domain, record: binding.record }, nonce)
+      requireState(website?.verified === true, 'WEB_OR_CONTROL_READBACK_FAILED')
+      return { runtime, website }
+    },
+  })
+}
+
 export function permanentDeployMain(argv = process.argv.slice(2)) {
+  const recovery = argv[0] === 'recover-acceptance'
   return runPlatformCli({
-    operation: 'deploy', argv, createAdapter: createDeploymentAdapter, plan: planDeployment, apply: applyDeployment,
+    operation: 'deploy', argv: recovery ? ['apply', ...argv.slice(1)] : argv,
+    createAdapter: createDeploymentAdapter, plan: planDeployment, apply: applyDeployment,
+    ...(recovery && { recoverAcceptance: resumeAcceptance }),
     preflightApproved: confirmDeploymentPlan,
+    afterIdentity: async ({ config, ...context }) => {
+      const controlInitCleanup = await reconcileControlInit({ ...context, receipt: config.controlReceipt })
+      return controlInitCleanup && { controlInitCleanup }
+    },
   })
 }

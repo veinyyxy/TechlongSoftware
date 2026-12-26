@@ -4,7 +4,7 @@
 
 ## 1. 操作者需要提供什么
 
-建议保留“一个材料目录”的短命令。每个环境维护一份可读配置，首次安装后继续用于更新和删除。
+每个环境维护一个材料目录。首次安装的 `target.json`、`deploy.json`、准备和部署回执继续用于更新及平台基础设施删除。删除使用 `npm.cmd run foundation:delete -- <材料目录> --profile <Profile>` 默认只读预览，确认同一摘要后追加 `--apply`。物理归属由删除入口内部发现。该删除工具供开发测试环境止费，已批准 RDS 整实例及内部全部数据直接通过 AWS API 删除；SaaS 的独立租户资源先走自身退役，外部依赖仍阻塞平台删除。 [现行删除入口](saas-platform-aws-deploy-and-delete.md#3-删除平台基础设施)
 
 | 来源 | 内容 |
 |---|---|
@@ -13,6 +13,8 @@
 | 每次发布提供 | 本版镜像摘要、固定版本 Secret 引用和目标控制库就绪回执。环境配置中只保存引用，密码由运行身份按已有机制取得。 |
 
 首次安装可从不存在的材料目录开始。`foundation:prepare` 将 STS 身份、DynamoDB、私有 ECR、Web 执行角色及运行权限边界、RDS 加密密钥、VPC、网关、两区四子网、目标域名、ACM 公共证书和区域 RDS CA 绑定到同一计划。已有目标的明确绑定优先。执行后备份及回填，`foundation:config` 离线生成配置，`deploy.mjs plan` 核实资源及实际 RoleId，`apply` 按获批计划执行。数据库就绪、镜像发布及真实租户开通维持各自授权。删除以准确准备回执和依赖证据区分独占与共享资源，协调表、加密密钥和角色的最终退役仍有依赖核查与时序待补。 [短命令和人工材料](saas-platform-aws-deploy-and-delete.md#第-0-步准备域名证书和区域-ca)
+
+基础设施部署成功后，以原材料目录和同一 Profile 执行 `foundation:control` 预览及 `--apply`，按已审计划自动接通控制库固定凭据、目标栈 ID 和执行权限。原始配置及基础设施计划备份保留，当前 `target.json` 与 `deploy.json` 一同更新，生成 `deploy-control.json`。随后从私网来源调用 `prepare-platform-control.mjs plan/apply`，自动读取区域 CA、RDS 托管管理员凭据并管理四小时验收会话。两套不同账号和区域使用相同绑定逻辑，实际 SQL 配置独立核验。新增固定费用按缺失标准 Secret 每个 USD 0.40/月计。[操作命令](saas-platform-aws-deploy-and-delete.md#50-目标配置部署和删除) · [验收回执](saas-first-open-ecs-migration-plan.md#foundation-control-automation)
 
 资源复用以账号、区域、平台域名、租户域名和实际归属为依据。空材料目录可恢复具有一致证据的历史环境标识和名称；实际栈 ID、角色、VPC、子网及数据库绑定用于已有环境的更新。旧资源标签不足或候选冲突时预览显示具体受阻对象，需要操作者明确选择。托管区优先复用已委派且能够管理目标域名的父区；ACM 优先使用覆盖两项域名的有效区域公共证书；区域 CA 必须匹配官方 SHA-256、公开证书内容及精确 Secret 版本。共享资源依原有删除保护处理。
 
@@ -37,7 +39,7 @@ RDS 新环境默认采用 `aws-managed-default`，首先只读查询 `alias/aws/
 | 可用区与 VPC | 早期模板固定加拿大中部两个可用区。生成器曾要求主路由表已有默认公网路由，并要求所查 S3、DynamoDB Gateway 端点均不存在。 | 首次规划从目标区域选两个标准可用区，优先沿用已核验 VPC。自动创建时优先选择无冲突的 RFC 1918 `/16`，必要时尝试 `/17` 至 `/24`，规划两个 `/26` 应用和两个 `/27` 数据库子网。已有环境由实际栈绑定固定网络。按专用应用路由表和数据库子网验证公网及私网边界，登记端点及新增关联的归属。 [网络模板](../ops/aws-sandbox/first-open-shared-dedicated-network.mjs) · [网络检查](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) |
 | 域名、TLS 与 Web 镜像 | 生成器核对固定 Sandbox DNS 区和通配符；Web 入口、发布器、验收器均引用固定公开地址。仅改 Route 53 会留下运行时错误。 | 同一目标配置驱动证书覆盖检查、平台和租户 ALB 路由、DNS、Web 公开地址及 HTTPS 验收。用同一镜像分别测试两套域名及错误 Host 的拒绝行为。[Web 入口](../ops/platform-hosting-v1/ingress.mjs) · [云端发布](../ops/platform-hosting-deploy-v1/permanent-cloud.mjs) · [网站验收](../ops/platform-hosting-deploy-v1/permanent-acceptance.mjs) |
 | ECR、IAM 与 Secret | Web 镜像 URI 校验固定旧账号、区域和仓库。模板中还有独立的 ARN、集群和服务名校验。 | 按目标仓库和摘要验证镜像。按目标角色、区域、Secret 版本及 KMS 密钥核对权限。若镜像仍由 GitHub Actions 直推，发布环境变量与 OIDC 角色要指向同一目标仓库。[镜像与模板](../ops/aws-sandbox/first-open-shared-install-candidate.mjs) · [发布回读](../ops/platform-hosting-deploy-v1/permanent-cloud.mjs) |
-| RDS 与控制库首次初始化 | 实例标识、区域、端点规则绑定 Sandbox；删除排空使用加拿大中部 CA 文件。首次初始化到生成完整就绪回执尚缺正式入口。 | 从目标栈输出绑定实例、端点和适用 CA，保持 TLS 主机名验证。补齐首次初始化、迁移、分角色 Secret、独立回读及回执生成；已有有效回执可继续 Web 发布。逻辑库名 `techlong_control`、迁移顺序、已验证的 PostgreSQL 版本可继续作为产品约定。[RDS 规则](../lib/deployments/execution/first-open-shared-rds.mjs) · [删除排空](../ops/platform-hosting-deploy-v1/platform-delete-drain.mjs) · [初始化现状](saas-platform-aws-deploy-and-delete.md#53-准备私有控制库就绪回执) |
+| RDS 与控制库首次初始化 | 实例标识、区域、端点规则绑定 Sandbox；历史删除排空曾使用加拿大中部 CA 文件。现行开发测试整套删除只使用 AWS API。首次初始化到生成完整就绪回执尚缺正式入口。 | 从目标栈输出绑定实例、端点和适用 CA，保持 TLS 主机名验证。补齐首次初始化、迁移、分角色 Secret、独立回读及回执生成；已有有效回执可继续 Web 发布。逻辑库名 `techlong_control`、迁移顺序、已验证的 PostgreSQL 版本可继续作为产品约定。[RDS 规则](../lib/deployments/execution/first-open-shared-rds.mjs) · [删除排空](../ops/platform-hosting-deploy-v1/platform-delete-drain.mjs) · [初始化现状](saas-platform-aws-deploy-and-delete.md#53-准备私有控制库就绪回执) |
 | 整套删除与资源所有权 | 新环境可能借用已有 VPC、DNS 区、桶或端点。环境前缀相同也不足以证明物理资源归属。 | 删除预览使用部署时的归属记录和现场清册，分别列出本平台独占资源、共享资源中本平台的对象或关联、归属未核实项。沿用独立删除入口和单独批准；部署失败时保持共享 RDS 及租户数据。[删除入口](../ops/platform-hosting-deploy-v1/delete-platform.mjs) · [删除清册](../ops/platform-hosting-deploy-v1/platform-delete-inventory.mjs) |
 
 ## 3. 如何判断改造完成

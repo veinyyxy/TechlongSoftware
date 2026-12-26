@@ -361,5 +361,5 @@ export function createFoundationBase({ target, request, write, approval, journal
     }
     return result
   }
-  return { discover, ensure, reviewed, permissions }
+  return { discover, ensure, reviewed, permissions, inspectWebExecutionRole: () => role('webExecution') }
 }

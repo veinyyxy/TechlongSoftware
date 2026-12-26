@@ -170,6 +170,95 @@
 
 ### 6.1 跟踪表：每次推进更新哪一行
 
+<a id="control-test-data-import-fargate"></a>
+#### 通过一次性 Fargate 导入 Neon 测试业务数据 · 离线验收通过
+
+- **现场首轮阻塞。** 用户运行导入预览返回 `PLATFORM_OPERATION_IN_PROGRESS_OR_UNRESOLVED`。本地导入 journal 的 `scan.state` 为空，未生成导入计划。用户定向只读回报 DynamoDB 协调条目为 `PENDING`，批准摘要为原 Web 计划 `075ffc5e7ee73ab91441e56a9f8e5f44fce24b708bb1b06eaaba6e053f2c359e`。原回执中 Web 栈为 `UPDATE_COMPLETE`，合成订单回读报 `PLATFORM_PERMANENT_CONTROL_RECORD_READBACK`，`hold=true`。
+- **验收阻塞原因。** 原初始化回执和当前 Web 配置仍绑定同一验收会话。Web 计划生成距初始化完成回执约四小时十九分钟，已超过会话有效期。普通续发需要独立计划，而待处理锁只接受原批准接续。
+- **原 Web 恢复入口已离线通过。** `deploy.mjs recover-acceptance` 使用原 `deploy-web.json`、`web.plan.json`、批准摘要及原验收失败回执，条件接续同一协调条目。核对已发布栈、镜像、运行任务和域名后，复用一次性 Fargate 只续发同一合成订单的四小时验收会话。SQL 提交结果不明时使用独立只读任务。网站独立回读失败时保留原锁，通过后先保存回执，再释放锁。只剩已确认异步删除的临时任务定义时可继续，后续独立核销。
+- **证据与下一步。** 正式命令入口用例及相关回归共 10 项通过、0 失败。离线模拟同一锁、一个会话事务、一次只读恢复、Web 零发布写入，并确认释放后原导入预览可接续。本轮未调用 AWS 或连接真实数据库，原材料和线上锁未修改。唯一下一步是在获准范围执行原 Web 恢复命令，看到 `WEB_ACCEPTANCE_RECOVERED` 且 `lockReleased=true` 后再运行导入预览。[离线证据](../outputs/web-acceptance-recovery/verification.md) · [操作手册](saas-platform-aws-deploy-and-delete.md)
+
+- **实际交付。** `foundation:import-data` 从既有材料绑定已初始化的两栈、私有 `techlong_control`、托管 Secret 和固定镜像。复用 `foundation:init` 的协调锁、任务、临时 IAM、定向安全组、传输及清理。预览用一次性任务只读盘点两库和依赖，应用绑定原计划。现行十张业务表按主键分页，已保护数据与未识别结构逐项列明。
+- **安全边界。** TLS 验证两端身份，Neon 始终只读，RDS 保持私网。写入以一次事务保留原数据及迁移账本，提交后用新连接逐表核对。结果不明最多补跑一次独立只读核对，保留状态并停写。数据库成功与任务定义异步核销分别记录。历史直连入口保留。
+- **证据和授权对照。** 两组正式入口导入用例及 37 项相关回归通过，失败 0。5,011 条用户数据分批导入，回包丢失后确认一次提交，原计划重放新增任务 0，全新预览识别 5,011 条重复且新增 0。错误目标、冲突、回滚和独立回读不明均已离线验证。真实 AWS、数据库连接、云资源变更、镜像构建发布及 GitHub 操作均为零。43 份现有部署材料的 SHA-256 前后一致。[验证证据](../outputs/control-data-import-fargate/verification.md)
+- **预览恢复后。** 用户在获准范围按第 5.5 节核对实际预览的源库、目标和逐表结果，材料齐备后用原计划执行。T4.3 正式切换继续暂停。[操作命令](saas-platform-aws-deploy-and-delete.md#55-上线后恢复-neon-测试数据)
+
+<a id="control-test-data-import-tool"></a>
+#### 历史交付：通用控制库测试数据直连导入工具 · 离线验收通过
+
+- 已实现 `foundation:import-data plan/apply`。复用历史控制库导入的业务投影和模板状态处理，并以当前材料、RDS 私网端点、数据库 OID、迁移账本、TLS 和计划摘要绑定目标。预览只读。写入采用一次事务及新连接独立回读，同 ID 同内容可重放，冲突回滚。历史授权和一次性材料不参与新批执行。
+- 新增测试 4 项及相关回归 3 项，共 7 项通过、0 失败，覆盖配置入口、脱敏输出、源端漂移、错误目标、冲突、回滚、回包丢失及重复导入。测试使用合成 PostgreSQL 替身，真实 AWS、数据库连接和数据写入均为零。[测试日志](../outputs/control-data-import/final.tap)
+- 当时的直连继续点是从获准私网位置生成只读计划。该入口仍供已有私网来源使用。正式短命令的现行继续点见上方一次性 Fargate 检查点。T4.3 继续暂停。[操作命令](saas-platform-aws-deploy-and-delete.md#55-上线后恢复-neon-测试数据)
+
+<a id="foundation-web-release"></a>
+#### 复用初始化镜像生成 Web 发布配置 · 离线验收通过
+
+- **实际起点。** 用户已完成控制库初始化，原批准 `4013e2aa91eefa634c03954e232834f7df9a8aba10cd3b3311ea6afe912a6435`、独立回读和 Web 门禁已用本机材料核对。原计划固定镜像摘要 `sha256:8c6af4823fc6663a68274dd4d69887820b874c5ae757e11e4f71ff2733a3b1ad`，缺旧版发布标签与源码提交。已生成的 `deploy-web.json` 与当前材料匹配，只缺发布字段。[本机核对](../outputs/foundation-web-release/local-inputs.json)。
+- **交付。** 新初始化在原 ECR 核验链固定镜像与发布标签。已完成的旧初始化沿原批准仅补查既有私有 ECR 的仓库及固定摘要。保存独立发布回执，通过离线 `foundation:config` 生成完整 Web 配置，可归档并补齐旧版缺字段的输出。显式指定版本可核验，错误范围、缺失标签或来源冲突停止。
+- **范围与证据。** 使用合成材料、本地 AWS/ECS/SQL 替身和正式 CLI，58 项通过、0 失败。首次及两套账号区域的已完成初始化路径可生成完整 Web 配置并通过发布预览。旧批准新增数据库连接、SQL 写入、ECS 任务及 Secret 创建均为零。39 份真实材料前后 SHA-256 一致。真实 AWS、数据库、ECS、部署、镜像和 GitHub 操作均为零，T4.3 继续暂停。 [证据和修改文件](../outputs/foundation-web-release/verification.md)。
+- **唯一下一步。** 用户用原材料、原 Profile 和该摘要执行 `foundation:init --apply --approve` 完成定向补证，随后用原 `foundation:config` 命令生成 Web 配置，再运行 `deploy.mjs plan`。Web 发布继续使用独立的部署计划批准。
+
+<a id="foundation-init-readiness"></a>
+#### 控制库就绪与 ECS 任务定义核销分离 · 离线验收通过
+
+- **预期目标与实际材料。** 原批准摘要 `4013e2aa91eefa634c03954e232834f7df9a8aba10cd3b3311ea6afe912a6435` 的本地 plan、journal、SQL 写入意图、`control.plan.json` 及原执行回执一致。任务退出码为 0，数据库 OID 同独立回执一致，原结果只剩 ECS 任务定义待释放。当前真实材料仍未生成 `control-readiness.json`，Web 发布镜像及源码提交尚未固定。[脱敏读证](../outputs/foundation-init-readiness/saved-readback.json)。
+- **完成项。** 独立数据库回读后生成就绪回执，单列数据库完成、就绪、清理和 Web 发布门禁。任务正常退出、安全资源已清理、原任务定义确认进入 `DELETE_IN_PROGRESS` 时释放部署协调锁并允许 Web 预览。后续部署命令自动只读复核并更新核销状态。原批准续跑先核对原回执及实际数据库绑定，保留原执行回执和 SQL 计划。
+- **范围与证据。** 61 项通过，0 失败。两套本地替身覆盖原批准恢复、无需等待任务定义的 Web 预览、角色未释放及错误对象拦截、后续自动核销、正常初始化和既有迁移。恢复合成旧回执时新增 SQL 连接、SQL 提交、RunTask 和 Secret 创建均为零。35 份真实材料前后摘要一致，真实 AWS、数据库、部署、删除、镜像和 GitHub 操作均为零。T4.3 继续暂停。[修改文件与回归证据](../outputs/foundation-init-readiness/verification.md)。
+- **唯一下一步。** 用户自行从原材料目录用 `techlong-sandbox-user` 执行 `foundation:init --apply --approve 4013e2aa91eefa634c03954e232834f7df9a8aba10cd3b3311ea6afe912a6435`。返回 `webDeploymentAllowed=true` 后，可固定 Web 发布镜像及对应源码提交并继续 Web 预览。ECS 实际最终释放仍按现场回读登记。
+
+<a id="foundation-init-private"></a>
+#### 控制库一次性私网初始化 · 离线验收通过
+
+- **预期目标与实际材料。** 用户已完成 `foundation:control --apply`。同目录 `deploy-control.json` 已绑定实际两栈和托管 RDS，旧入口从本机访问私网超时。保留旧入口供已有私网来源使用，新增 `foundation:init` 从本机预览和获批执行。
+- **完成项。** 预览固定账号、身份、物理资源、镜像、Secret 版本、执行包、迁移范围及清理边界。获批后创建一次性 Fargate 任务和两类专用 IAM 角色、任务定义、专用安全组及 RDS TCP 5432 临时规则。复用原 ECS、VPC、应用子网、ECR 和 DynamoDB 协调表。从固定版本 Secret 内存读证，以 TLS `verify-full` 复用原数据库准备和事务逻辑，先查目录再执行，提交后用独立连接回读。写任务最多一次，提交结果不明仅从一次额外只读任务恢复。清理独立回读通过后生成 `control-readiness.json`。任务超时、进程中断、托管 ENI 和任务定义延迟可沿原 `--apply` 续核销。
+- **证据和范围。** 正式入口及流程定向 24 项、配置控制面部署删除回归 82 项，合计 106 项通过、0 失败。两套账号和区域用本地 AWS/ECS/SQL 替身驱动 npm 正式入口。首次初始化提交一次，启动回包及结果丢失时额外只读回查一次，重放提交零次；已有库从原账本增量升级并保留验收订单和会话。漂移及非空未初始化库写入零。31 份真实材料和回执前后 SHA-256 一致。AWS 账户调用、真实数据库连接、部署和资源写入、GitHub 操作、业务镜像构建发布均为零。SaaS 和租户业务、历史迁移、删除工具沿用既有工作区内容。[测试与范围证据](../outputs/foundation-init-private/verification.md)。
+- **费用与剩余项。** 估算加拿大中部两分钟任务 USD 0.00062、单任务十分钟 USD 0.00310，最多两个各十分钟的任务 USD 0.00620，API 和实际用量另计，清理后新增固定月费 USD 0。真实 Fargate 镜像运行、角色有效性、RDS 私网 TLS 及 AWS 托管资源释放待现场。T4.3 继续暂停。
+- **唯一下一步。** 用户自行使用现有材料与 Profile 执行 `npm.cmd run foundation:init -- .\aws_deploy_materials\ --profile techlong-sandbox-user`，确认预览后另行执行 `--apply`。[部署操作手册](saas-platform-aws-deploy-and-delete.md)。
+
+<a id="foundation-control-automation"></a>
+#### 基础设施到控制库的自动准备 · 离线验收通过
+
+- **预期目标与实际材料。** 用户已真实完成原批准计划 `458a8ba797105746d1bf04ed4a172de52b655258fe27866671af57ddde87e933` 的平台 38 项和 Cell 1 项，回执 `458a8ba797105746d1bf04ed4a172de52b655258fe27866671af57ddde87e933-result-bec51943-e3b6-4cad-adb3-76c0f40a1486.json`。在本机准确解析回执、原配置、计划、两栈 ARN 和 RDS 物理 ID；当前真实 `target.json` 与旧 `deploy-control.json` 仍为 install。本轮未访问实际 AWS。[原材料绑定核对](../outputs/foundation-control-automation/actual-source-check.json)。
+- **完成项。** 新增正式 npm 入口 `foundation:control`，默认仅预览 AWS 控制面；`--apply` 绑定已保存计划。复用现有 CFN 创建证据、原协调意图、RDS/网络回读、独占运行角色和权限边界验证、固定 Secret 策略生成器及配置生成器。按实际 RDS 资源标识创建或复用 Web/Stripe 运行 Secret，从安全随机数独立生成密码，经同 Profile 的 SDK 在内存写入并固定准确版本；按归属处理既有角色，权限独立回读。原配置、准备与部署计划备份保留，原子更新 `target.json`、`deploy.json`、`deploy-control.json` 和准备回执，生成 `foundation-control.receipt.json`。已有控制库初始化入口自动读取固定区域 CA、RDS 托管管理员 Secret 和运行凭据并完整 TLS 校验，独立回读后保存 `control-readiness.json`。随机公开 nonce 和运行凭据在内存派生四小时验收令牌，续发复用原订单，计划和回执不含凭据。补齐准确文件、登录、权限、Secret、私网、认证和 TLS 错误分类及阶段状态。
+- **证据。** 两套账号/区域的正式 npm 合成验收 2 项、SDK 私密请求 3 项、可移植部署及控制库/删除回归 20 项、既有模块及整套删除回归 79 项，合计 **104 项通过、0 失败**；自动初始化和会话续发另一次重叠复验通过。模拟 Secret 创建回包丢失及第二项权限失败后沿原计划恢复，最终运行 Secret 各一份，Web 权限更新一次，复用新增零。模拟私网超时、认证及 TLS 错误单列；初始化一次、账本 14 条、独立回读及自动续发通过。原删栈材料加载成功，现行运行 Secret 保守处置仍列为保留项。[测试与范围核对](../outputs/foundation-control-automation/verification.md)。
+- **授权范围和费用。** 22 份真实材料及回执前后 SHA-256 一致，真实 AWS 调用、数据库连接、IAM 和云资源写入、GitHub 提交推送、镜像构建发布均为零。只改部署工具、测试、短命令及操作文档，删除工具、SaaS、租户及历史迁移未改。实际新增固定费用待真实预览，两个标准 Secret 新增 USD 0.80/月，全部复用新增 USD 0/月，API 请求另计。未引入常驻网络组件或客户管理 KMS。
+- **剩余项和唯一下一步。** 用户自行执行 `npm.cmd run foundation:control -- .\aws_deploy_materials\ --profile techlong-sandbox-user` 真实只读预览，审核后同命令加 `--apply`。控制面完成后从已有获批私网来源执行输出的 SQL 预览和原控制库初始化 `apply`。本轮未确认真实 RDS 私网连通或执行 SQL，真实操作由用户自行完成并回传证据。T4.3 保持暂停。
+
+<a id="permanent-install-changeset-recovery"></a>
+#### 平台已完成栈的同计划部署续跑修复 · 离线验收通过
+
+- **预期目标和实际现场。** 依据用户已经完成的云端独立核对，原批准平台栈 `techlong-sandbox-platform-hosting-v1` 38/38 项 `CREATE_COMPLETE`，Cell 尚未创建；原执行回执 `458a8ba797105746d1bf04ed4a172de52b655258fe27866671af57ddde87e933-result-1771e1cf-863d-42f3-a528-dcce5fc069d3.json` 记录 `RESULT_UNCONFIRMED`、writes=2、hold=true。原计划和配置摘要本地复核匹配，平台确定性执行令牌与实际报告匹配。本轮未重新读取现场 AWS。
+- **完成项。** `permanent-cloud.mjs` 优先按准确 ChangeSet ARN 查询。在 `CREATE_COMPLETE` 且确认 `ChangeSetNotFound` 时，沿原协调表的两条准确写入意图摘要，核实根栈创建完成事件和执行令牌，再核对原计划的栈身份、角色、标签、Original 摘要、完整资源及状态、输出、参数，沿用现有 RDS、网络、ALB、跨栈及媒体回读。不符合证据时停止，未执行的变更集必须通过原严格预检。`permanent-cli.mjs` 和 `permanent-deploy.mjs` 保留原意图、占用和批准机制，明确栈级诊断、已完成阶段和同计划续跑命令。
+- **离线证据。** 正式 `plan/apply` 合成专项 15 项、相关首次安装 3 项、既有部署核心回归 12 项、跨环境与更新回归 4 项，合计 **34 项通过、0 失败**。38+1 项场景中断恢复新增平台 CreateChangeSet=0、ExecuteChangeSet=0，Cell CreateChangeSet=1、ExecuteChangeSet=1，自动整套删除=0；两栈 39 项独立回读后返回 `ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED`、hold=false，原平台意图保留且操作占用释放。两栈已完成重复执行和 Cell 成功后回包丢失恢复均为零新增 CloudFormation 写入。原严格拒绝路径全部通过。[测试命令、回执和写入计数](../outputs/platform-deploy-changeset-recovery/verification.md) · [专项回归](../outputs/platform-deploy-changeset-recovery/final-recovery.tap) · [原计划摘要核对](../outputs/platform-deploy-changeset-recovery/original-plan-check.json)。
+- **授权范围对照。** 20 份真实材料和历史回执前后 SHA-256 完全一致。新增改动仅涉及部署工具、测试替身和操作文档。本轮真实 AWS 请求、数据库连接、云端操作锁变更、资源创建和删除、模板及计划修改、删除工具修改、SaaS 和租户业务修改、镜像构建发布、GitHub 提交推送均为零。T4.3 保持暂停。
+- **剩余项和唯一下一步。** 用户按原 `deploy.json`、`foundation.plan.json`、原批准摘要和原证据目录自行执行以下同一命令。实际续跑结果待用户回执。若现场证据与模拟一致，工具跳过平台、完成 Cell 并停在控制库准备阶段。无需生成新的部署计划。
+
+```powershell
+node --experimental-strip-types .\ops\platform-hosting-deploy-v1\deploy.mjs apply --config .\aws_deploy_materials\deploy.json --profile techlong-sandbox-user --plan .\aws_deploy_materials\foundation.plan.json --approve 458a8ba797105746d1bf04ed4a172de52b655258fe27866671af57ddde87e933 --evidence .\aws_deploy_materials\evidence\
+```
+
+<a id="development-delete-review-345"></a>
+#### 开发测试环境删除工具审核问题 3、4、5（离线验收通过）
+
+- 当前停止点：直接修正 AWS-only RDS、托管 ENI 等待及独立完整合成测试。真实 AWS、数据库连接、部署、业务代码及镜像操作均为零。T4.3 暂停。
+- 已验证检查点：同材料目录按整实例永久删除 Test RDS，实例标识与 ResourceId、ARN 和备份范围核对，SQL 访问次数零。原批准内先移除 ALB、监听器及 Web 服务和 RDS 栈引用，再按服务关联等待托管 ENI 自然释放，之后删除剩余专用网络。完整独立合成准备回执、两栈 39 项及外部共享资源同批验收通过，模拟中断后沿原摘要继续且 RDS 删除请求只有一次。 [39 项及准备资源覆盖实证](../outputs/development-delete-review-345/resource-coverage.md)。
+- **问题 3。** 新材料删除配置显式绑定 `aws-only/v1`，预览及整批确认显示实例内全部数据（含租户库）的永久丢失提示。以 AWS 身份、ARN、ResourceId 和创建证据核对实例，自动解除删除保护，`SkipFinalSnapshot=true`、`DeleteAutomatedBackups=true`，等待实际实例及备份核销。无 Endpoint 的合成实例亦通过，SQL 读取及连接钩子调用数为零。独立 SaaS 租户资源的原保护继续适用。
+- **问题 4。** 栈内原有保留分离变更集同时先撤 ALB、监听器及 Web 服务；用服务实际关联、VPC、子网、安全组、ENI 物理标识和真实消费者匹配构造等待项。RDS、ALB 与 Web 的已批准接口可跨源资源消失后继续回读，包括异步解绑过渡。待释放接口阻塞最终网络删除，自动轮询，云托管 ENI 直接删除/解绑次数零。外部或归属不明的接口阻塞。
+- **问题 5。** 删除专用测试从独立合成目标及原准备工具离线入口生成 `target.json`、`deploy.json`、准备计划/回执、部署模板计划及合成执行回执；无真实 `aws_deploy_materials/` 目录依赖。两栈 39/39，完整准备关联 13 项（10 项撤回/解除、3 项共享保留），全部合成计划 58 项中 52 已删除、3 已解除、3 已保留。Web 另验 ECS 托管接口；中断续跑、重复执行、外部 ENI 和其他环境保护均通过。CA Secret 恢复等待沿用既有策略，完整合成回执模拟服务端到期。
+- **测试与范围。** 专用完整最终回归 28/28，原部署及删除定向回归 178/178，合计 206 项、0 失败。正式命令入口合成执行数据库连接为零。19 份真实部署材料前后 SHA-256 一致，本轮实际 17 个删除相关源文件、专用测试/材料与文档文件改动。保留开工时已有未提交改动、问题 1/2 的处理、历史回执及 T4.3 状态。真实 AWS、数据库连接、云端写入、部署模板和业务代码修改、镜像构建发布、GitHub 提交推送均为零。 [完整专项回归](../outputs/development-delete-review-345/material-acceptance.txt) · [原定向回归](../outputs/development-delete-review-345/legacy-regression.txt) · [文件与范围核对](../outputs/development-delete-review-345/verification-scope.md)。
+- **唯一下一步。** 本轮离线工作已通过，真实只读预览及实际云端删除另行授权。继续暂停 T4.3。
+
+<a id="platform-foundation-delete-materials"></a>
+#### 平台基础设施删除工具职责收口（脚本已实现、离线验收通过）
+
+- 用户授权以现有部署材料、实际计划和删除工具为基础，完成平台资源撤回及租户依赖预检。本轮开工继续点为本地实现与离线验收，真实 AWS、数据库、发布、提交及部署/业务代码改动均在本轮范围外。T4.3 继续暂停。
+- **完成项和复用。** 保留原 CloudFormation 栈与 RDS 删除资源适配、S3/CloudFront 等资产适配、控制库排空、逐项独立核销及操作锁和单次写入意图。新增材料目录入口和短命令，自动绑定准备和部署的创建计划、回执、实际 Original、物理成员及归属；准确预览摘要、执行日志、最终回执均保存到材料目录的 `delete-runs/`。未初始化或部分初始化控制库读取系统目录与实际存在的业务表，已运行环境冻结入口和服务后再次核查。租户栈、数据库、任务、S3 版本和上传及共享设施外部引用进入阻塞流程。
+- **39 项覆盖及准备资源。** 实际 `foundation.plan.json` 平台 38 项、Cell 1 项全部在合成正式预览中定位，执行后 39/39 独立回读核销。Web 发布三项、实际运行任务、RDS 备份关联及准备阶段独占 Web 执行角色、内联策略和边界均有离线证据。有准确创建凭证的 CA Secret 可进入七天恢复期。角色 RoleId、边界默认文档/版本和消费者变化阻塞；请求成功回包丢失先回读，重复撤回写入为零。不同账号、区域及域名的合成环境与外部共用资源隔离已验。
+- **证据。** 新材料完整回归 25/25、最后 IAM/CA 与边界漂移 6/6（新增 1、重叠 5，共 26 个不同场景通过）；原部署相关回归首次 177/178，唯一失败为本机 OpenSSL 未在 PATH，使用已有 PortableGit OpenSSL 复验 1/1 通过，最终核心定向 135/135 通过。 [逐资源覆盖表与20项场景对照](../outputs/platform-delete-materials/resource-coverage.md) · [新材料最终回归](../outputs/platform-delete-materials/material-regression-final.txt) · [IAM/CA 最终复验](../outputs/platform-delete-materials/iam-secret-final.txt) · [原回归](../outputs/platform-delete-materials/legacy-regression.txt) · [OpenSSL补证](../outputs/platform-delete-materials/legacy-web-retry.txt) · [核心定向复验](../outputs/platform-delete-materials/final-core-regression.txt)。
+- **范围对照与剩余项。** 19 份真实材料在末次测试前后 SHA-256 一致，新增或修改均限删除专用 JS、测试、短命令及相关文档。正式部署入口和模板、SaaS 与租户业务代码零修改，AWS 请求、真实数据库连接和云端资源变化、镜像构建发布、GitHub 提交推送派发均为零。当前真实材料中 CA Secret、托管区和证书标为独占复用但缺原创建回执，保留并报告，前两项收费资源若存在按原基准合计 USD 0.90/月；共享 ECR、协调表、AWS 托管 KMS 以及无法确证的历史资源按实际归属保留。已有物理 RDS 处于创建中、失败或无法读取时阻塞到可核验状态。外部共用关联及客户 KMS/历史角色消费者缺证时保留，真实按量费用未知，不宣称停费。 [材料校验前](../outputs/platform-delete-materials/material-hashes-before-final.json) · [校验后](../outputs/platform-delete-materials/material-hashes-after-final.json)
+- **最终核对。** [实际改动文件、测试命令和授权范围核对](../outputs/platform-delete-materials/verification-scope.md)；执行手册与主线顶部状态逐字对齐，两栈 39 项合成物理成员终态逐项确认。
+- **唯一下一步。** 另行授权后使用真实材料目录与既有 Profile 运行只读预览，核对本次实际创建凭证、租户依赖、保留及待释放费用。真实破坏性操作以对应独立清单另批；T4.3 正式逐库切换继续暂停。
+
 <a id="platform-single-admin-deploy"></a>
 #### 单管理员 Profile 部署工具 · 本地实现及离线验收通过
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { hash, references } from '../../ops/temporary-idle/environment-cfn.mjs'
 import { checkIngress, ingressPolicy } from '../../ops/platform-hosting-v1/ingress.mjs'
 import { readPermanentTarget, sides } from '../../ops/platform-hosting-deploy-v1/permanent-target.mjs'
@@ -11,6 +12,9 @@ import { portableWebInjectedSecrets } from './platform-portable-web-secrets.mjs'
 import { portableTenantDigest, portableTenantManifest } from './platform-portable-tenant-release.mjs'
 import { pg16ReleaseConstraints } from './pg16-release-directory.mjs'
 import { migrationChecksum } from '../../scripts/migration-checksum.mjs'
+import { regionalCa } from './platform-foundation-prepare-aws.mjs'
+import { privateInitProvider } from './platform-control-init-provider.mjs'
+import { connectImportDatabase } from './platform-control-import-db.mjs'
 
 export const cookie = 'saas_session=' + '5'.repeat(64)
 export const at = '2026-01-01T12:00:00.000Z'
@@ -18,7 +22,57 @@ export const gatewayPolicy = { Version: '2012-10-17', Statement: [] }
 const providerError = (providerCode, providerDetail) => Object.assign(new Error(providerCode), { providerCode, providerDetail })
 const exactMissing = id => providerError('ValidationError', `Stack with id ${id} does not exist`)
 
-export async function createOfflineTransport({ config, scope, operation, stateFile = process.env.TECHLONG_PORTABILITY_TEST_STATE }) {
+export function createFoundationControlOfflineTransport({ config, scope }) {
+  return createOfflineTransport({ config, scope, operation: 'foundation-control' })
+}
+
+export function createFoundationInitOfflineTransport({ config, scope }) {
+  return createOfflineTransport({ config, scope, operation: 'foundation-init' })
+}
+
+export async function createFoundationImportOfflineTransport({ config, scope }) {
+  const transport = await createOfflineTransport({ config,scope,operation:'foundation-import' })
+  const state = JSON.parse(await readFile(process.env.TECHLONG_PORTABILITY_TEST_STATE,'utf8'))
+  const useCli = state.environments[scope.stackName].privateInit?.importCliFixture
+  const runCli = async (file,args,options) => {
+    assert.equal(file,'aws')
+    assert.equal(options.env.AWS_CLI_OUTPUT_ENCODING,'UTF-8')
+    assert.equal(options.env.AWS_CLI_FILE_ENCODING,'UTF-8')
+    assert.equal(options.encoding,'buffer')
+    assert.equal(options.env.TECHLONG_CONTROL_IMPORT_SOURCE_URL,undefined)
+    const value = args[args.indexOf('--cli-input-json')+1]
+    const input = JSON.parse(value.startsWith('file://') ? await readFile(value.slice(7),'utf8') : value)
+    if (args[0] === 'dynamodb' && args[1] === 'delete-item' && input.ConditionExpression === 'payload = :value') {
+      const journal = JSON.parse(await readFile(join(process.argv[2],'control-data-import.run.json'),'utf8'))
+      const key = input.Key.operationKey.S
+      const phase = Object.values(journal.phases).find(row=>row.state.package?.parts.includes(key) ||
+        Object.values(row.state.package?.out ?? {}).includes(key))
+      assert.ok(phase?.state.captured, 'transfer record must be persisted before delete')
+    }
+    try {
+      const result = await transport.request(args[0],args[1],input,args[args.indexOf('--region')+1])
+      if (args[0] === 'dynamodb' && args[1] === 'get-item') {
+        if (args.includes('--query')) {
+          assert.equal(args[args.indexOf('--query')+1],'{Item:Item}')
+          return { stdout:Buffer.from(JSON.stringify({ Item:result.Item ?? null }),'utf8') }
+        }
+        if (!result.Item) return { stdout:Buffer.alloc(0) }
+      }
+      return { stdout:Buffer.from(JSON.stringify(result),'utf8'), stderr:Buffer.alloc(0) }
+    } catch (error) {
+      if (error.message === 'OFFLINE_EMPTY_GET_ITEM_STDOUT') return { stdout:Buffer.alloc(0) }
+      const stderr = error.message === 'OFFLINE_CP1252' ? "'charmap' codec can't encode characters" :
+        error.message === 'OFFLINE_READ_TIMEOUT' ? 'Read timeout on endpoint URL' :
+        error.providerCode ? JSON.stringify({ Code:error.providerCode, Message:'fixture-private text' }) : 'offline child failure'
+      throw Object.assign(Error('offline AWS CLI'),{ code:255, stderr:Buffer.from(stderr) })
+    }
+  }
+  return { ...transport, resolve4:async host=>{assert.equal(host,'synthetic.neon.tech'); return ['8.8.4.4']},
+    ...(useCli && {runCli}),
+    createImportSecret: input=>transport.request('secretsmanager','create-secret',input) }
+}
+
+export async function createOfflineTransport({ config, scope, operation, acceptanceRecovery, stateFile = process.env.TECHLONG_PORTABILITY_TEST_STATE }) {
   const target = readPermanentTarget(config.target)
   const filename = stateFile
   const all = JSON.parse(await readFile(filename, 'utf8'))
@@ -60,6 +114,7 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
     FirstOpenSharedHttpsListenerArn: listener(443), HttpsListenerArn: listener(443),
     FirstOpenSharedControlListenerArn: listener(8443), ControlListenerArn: listener(8443), FirstOpenSharedWebTargetGroupArn: tg,
     FirstOpenSharedTenantFilesBucket: names.mediaBucket, FirstOpenSharedTenantMediaUrl: `https://d${dbi.toLowerCase().slice(3)}.cloudfront.net`,
+    FirstOpenSharedS3GatewayId: physical.FirstOpenSharedS3Gateway, FirstOpenSharedDynamoDbGatewayId: physical.FirstOpenSharedDynamoDbGateway,
     TenantDomainSuffix: edge.tenantDomain, Url: `https://${edge.domain}`, TaskSecurityGroupId: physical.FirstOpenSharedTenantSecurityGroup,
     FirstOpenTenantPublicSubnetIds: [physical.FirstOpenSharedApplicationSubnetA, physical.FirstOpenSharedApplicationSubnetB].join(','),
     SubnetIds: [physical.FirstOpenSharedApplicationSubnetA, physical.FirstOpenSharedApplicationSubnetB].join(','),
@@ -104,12 +159,13 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
   })
   const nativeKmsArn = readArn('kms', 'key/00000000-0000-4000-8000-000000000032')
   const effectiveKmsArn = rds.kmsKeyArn ?? nativeKmsArn
-  const db = () => ({ DBInstanceIdentifier: rds.identifier, DBInstanceArn: dbArn, DbiResourceId: dbi, DBInstanceStatus: 'available',
+  const db = () => ({ DBInstanceIdentifier: rds.identifier, DBInstanceArn: dbArn, DbiResourceId: current.fault === 'wrong-rds-id' ? 'db-FOREIGN' : dbi, DBInstanceStatus: 'available',
     Engine: 'postgres', EngineVersion: '16.14', Port: 5432, DBName: 'techlong_control', PubliclyAccessible: false,
     DeletionProtection: current.protected !== false, StorageEncrypted: true, KmsKeyId: effectiveKmsArn,
-    Endpoint: { Address: host, Port: 5432 }, DBSubnetGroup: { VpcId: network.vpcId,
+    Endpoint: { Address: host, Port: 5432 }, DBSubnetGroup: { VpcId: current.fault === 'wrong-rds-vpc' ? 'vpc-99999999' : network.vpcId,
       DBSubnetGroupName: physical.FirstOpenPostgresSubnetGroup },
-    VpcSecurityGroups: [{ VpcSecurityGroupId: physical.FirstOpenPostgresSecurityGroup, Status: 'active' }] })
+    VpcSecurityGroups: [{ VpcSecurityGroupId: physical.FirstOpenPostgresSecurityGroup, Status: 'active' }],
+    ...(current.controlFoundation && { MasterUsername: 'techlongadmin', MasterUserSecret: { SecretArn: current.controlFoundation.master.ARN, SecretStatus: 'active' } }) })
   const repo = { registryId: account, repositoryName: repository, repositoryArn: readArn('ecr', 'repository/' + repository), createdAt: at }
   const secrets = [rds.ca.pin, ...(firstOpen ? [firstOpen.controlPublicKey] : []), ...Object.values(firstOpen?.stripe ?? {}),
     ...(opening ? [opening.control.credentials, opening.bootstrapLogin, opening.bootstrapSeed,
@@ -164,15 +220,25 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       if (!row) throw exactMissing(input.StackName)
       return { Stacks: [{ StackName: names[side], StackId: current.fault === 'wrong-stack' && side === 'platform' ?
         stackIds[side].replace(/[^/]+$/, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') : stackIds[side], StackStatus: row.status,
-      RoleARN: row.role, Tags: row.tags, CreationTime: at, LastUpdatedTime: row.updated ?? at, Parameters: [],
+      RoleARN: row.role, ...(row.changeSetId && { ChangeSetId: row.changeSetId }), Tags: row.tags,
+      CreationTime: at, LastUpdatedTime: row.updated ?? at, Parameters: [],
       Outputs: Object.entries(row.template.Outputs).map(([OutputKey, value]) => ({ OutputKey,
-        OutputValue: side === 'cell' && OutputKey === 'ClusterName' ? names.cellCluster :
+        OutputValue: OutputKey === current.installEvidenceFaults?.[side]?.wrongOutput ? 'foreign-output' :
+          side === 'cell' && OutputKey === 'ClusterName' ? names.cellCluster :
           typeof value.Value === 'string' ? value.Value : outputPairs[OutputKey], ExportName: value.Export?.Name })),
       }] }
     }
     if (action === 'get-template') return { TemplateBody: (change ?? row).template }
-    if (action === 'list-stack-resources') return { StackResourceSummaries: Object.entries(row.template.Resources).map(([id, resource]) =>
-      ({ LogicalResourceId: id, ResourceType: resource.Type, PhysicalResourceId: bindings(id), ResourceStatus: 'CREATE_COMPLETE' })) }
+    if (action === 'list-stack-resources') {
+      const faults = current.installEvidenceFaults?.[side] ?? {}
+      const resources = Object.entries(row.template.Resources).filter(([id]) => id !== faults.missingResource).map(([id, resource]) =>
+        ({ LogicalResourceId: id, ResourceType: resource.Type, PhysicalResourceId: bindings(id),
+          ResourceStatus: id === faults.incompleteResource ? 'CREATE_IN_PROGRESS' : 'CREATE_COMPLETE' }))
+      if (faults.extraResource) resources.push({ LogicalResourceId: 'UnexpectedResource', ResourceType: 'AWS::S3::Bucket',
+        PhysicalResourceId: 'foreign-bucket', ResourceStatus: 'CREATE_COMPLETE' })
+      return { StackResourceSummaries: resources }
+    }
+    if (action === 'describe-stack-events') return { StackEvents: row.events ?? [] }
     if (action === 'describe-stack-resource') {
       const id = input.LogicalResourceId
       const resource = (row ?? current.deletedStacks?.[side])?.template.Resources[id]
@@ -186,12 +252,21 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       const response = changeResponse(side, input, row, template)
       current.changes ??= {}
       current.changes[response.ChangeSetId] = { template, response, role: input.RoleARN ?? row?.role, type: input.ChangeSetType }
-      if (!row) current.stacks[side] = { template, role: input.RoleARN, tags: input.Tags, status: 'REVIEW_IN_PROGRESS' }
+      if (!row) current.stacks[side] = { template, role: input.RoleARN, tags: input.Tags, status: 'REVIEW_IN_PROGRESS',
+        changeSetId: response.ChangeSetId }
       if (side === 'platform' && current.fault === 'install-lost-create-ack') throw providerError('OFFLINE_CHANGE_SET_ACK_LOST')
       return { Id: response.ChangeSetId, StackId: response.StackId }
     }
     if (action === 'describe-change-set') {
+      const fault = current.installEvidenceFaults?.[side] ?? {}
+      if (row?.status === 'CREATE_COMPLETE') {
+        if (fault.changeReadError) throw providerError(fault.changeReadError)
+        if (fault.nameMissing && !input.ChangeSetName.startsWith('arn:')) throw providerError('ChangeSetNotFound')
+        if (fault.gone) throw providerError('ChangeSetNotFound')
+      }
+      if (row?.status === 'REVIEW_IN_PROGRESS' && fault.pendingGone) throw providerError('ChangeSetNotFound')
       if (!change) throw providerError('ChangeSetNotFound')
+      if (row?.status === 'REVIEW_IN_PROGRESS' && fault.pendingIncomplete) return { ...change.response, Changes: change.response.Changes.slice(1) }
       return change.response
     }
     if (action === 'execute-change-set') {
@@ -202,11 +277,17 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       } else {
         if (hasWeb && web() && hash(web()) !== hash(hasWeb.Properties.ContainerDefinitions[0])) current.revision = (current.revision ?? 1) + 1
         current.stacks[side] = { template: change.template, role: change.role, tags: change.response.Tags,
-          status: change.type + '_COMPLETE', updated: new Date(Date.parse(at) + all.calls.length * 1000).toISOString() }
+          status: change.type + '_COMPLETE', updated: new Date(Date.parse(at) + all.calls.length * 1000).toISOString(),
+          changeSetId: change.response.ChangeSetId, events: change.type === 'CREATE' ? [{
+            EventId: names[side] + '-creation', StackId: stackIds[side], StackName: names[side], LogicalResourceId: names[side],
+            PhysicalResourceId: stackIds[side], ResourceType: 'AWS::CloudFormation::Stack', ResourceStatus: 'CREATE_COMPLETE',
+            ClientRequestToken: input.ClientRequestToken, Timestamp: at,
+          }] : row?.events }
         if (change.type === 'CREATE' && side === 'platform') current.dbPresent = true
       }
       change.response.ExecutionStatus = 'EXECUTE_COMPLETE'
-      if (side === 'platform' && change.type === 'CREATE' && current.fault === 'install-lost-execute-ack')
+      if (change.type === 'CREATE' && (side === 'platform' && current.fault === 'install-lost-execute-ack' ||
+          side === 'cell' && current.fault === 'install-lost-cell-execute-ack'))
         throw providerError('OFFLINE_CHANGE_SET_ACK_LOST')
       return {}
     }
@@ -222,7 +303,21 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
     assert.fail(action)
   }
 
+  const privateInit = (acceptanceRecovery || ['foundation-init','foundation-import'].includes(operation)) && privateInitProvider({ current, all, account, region, cluster: cluster(names.cluster),
+    vpc: network.vpcId, rdsGroup: physical.FirstOpenPostgresSecurityGroup, repository, now, connectControl,
+    connectImport: binding=>connectImportDatabase(binding,current), save: () => save(),
+    networkSubnets: () => subnetData().filter(row => row.MapPublicIpOnLaunch).map(row => row.SubnetId) })
   async function respond(service, action, input) {
+    if (acceptanceRecovery && service === 'ecs' && (action === 'describe-task-definition' && !input.taskDefinition.includes('techlong-control-init-') ||
+        action === 'describe-tasks' && !input.tasks.every(arn => current.privateInit.tasks[arn]))) return respondBase(service, action, input)
+    if (operation === 'deploy' && service === 'ecs' && current.privateInit &&
+        (action === 'list-task-definitions' && input.familyPrefix?.startsWith('techlong-control-init-') ||
+        action === 'describe-task-definition' && input.taskDefinition?.includes(':task-definition/techlong-control-init-')) && !acceptanceRecovery) {
+      return privateInitProvider({ current, all }).handle(service, action, input, respondBase)
+    }
+    return (privateInit && await privateInit.handle(service, action, input, respondBase)) || respondBase(service, action, input)
+  }
+  async function respondBase(service, action, input) {
     if (service === 'cloudformation') return cfn(action, input)
     if (service === 'sts') return { Account: current.fault === 'identity' ? '999999999999' : account,
       Arn: scope.principalArn, UserId: scope.principalId ?? 'AIDAEXAMPLEPLATFORM1' }
@@ -237,6 +332,7 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
         TableId: target.coordinationTableId, TableStatus: 'ACTIVE', KeySchema: [{ AttributeName: 'operationKey', KeyType: 'HASH' }] } }
       const items = all.locks
       const key = (input.Key ?? input.Item).operationKey.S
+      if (action === 'get-item') return { Item: items[key] }
       if (action === 'put-item') {
         const previous = items[key]
         if (previous && (previous.state?.S !== 'PENDING' || previous.approval.S !== input.Item.approval?.S)) {
@@ -391,6 +487,15 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       if (action === 'get-role-policy' && preparedRole && current.foundationBase?.policies?.[input.RoleName]?.[input.PolicyName]) {
         return { ...input, PolicyDocument: current.foundationBase.policies[input.RoleName][input.PolicyName] }
       }
+      if (current.controlFoundation && preparedRole && action === 'list-role-policies') return { PolicyNames: Object.keys(current.foundationBase.policies[input.RoleName] ?? {}), IsTruncated: false }
+      if (current.controlFoundation && preparedRole && action === 'list-attached-role-policies') return { AttachedPolicies: [], IsTruncated: false }
+      if (current.controlFoundation && preparedRole && action === 'put-role-policy') {
+        assert.equal(input.PolicyName, 'TechlongPlatformFoundation')
+        if (current.controlFoundation.failPolicy) throw providerError('AccessDeniedException')
+        current.foundationBase.policies[input.RoleName][input.PolicyName] = JSON.parse(input.PolicyDocument)
+        if (current.controlFoundation.losePolicyAck) throw providerError('OFFLINE_IAM_ACK_LOST')
+        return {}
+      }
       if (action === 'get-policy' && preparedBoundary) return { Policy: preparedBoundary.policy }
       if (action === 'list-policy-tags' && preparedBoundary) return { Tags: preparedBoundary.tags, IsTruncated: false }
       if (action === 'get-policy-version' && preparedBoundary) return { PolicyVersion: { VersionId: 'v1', Document: preparedBoundary.document } }
@@ -455,12 +560,44 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
       }
     }
     if (service === 'secretsmanager' && action === 'describe-secret') {
+      if (current.controlFoundation) {
+        const state = current.controlFoundation
+        const found = [state.master, ...Object.values(state.secrets)].find(row => [row.ARN, row.Name].includes(input.SecretId))
+        if (found) { const { value, ...metadata } = found; return metadata }
+        if (input.SecretId !== rds.ca.pin.arn && !secrets.some(pin => pin.arn === input.SecretId)) throw providerError('ResourceNotFoundException')
+      }
       const pin = secrets.find(pin => pin.arn === input.SecretId)
       assert.ok(pin, input.SecretId)
       return { ARN: pin.arn, KmsKeyId: pin.kmsKeyArn, VersionIdsToStages: current.fault === 'missing-version' ? {} : { [pin.versionId]: ['AWSCURRENT'] },
         ...(pin.arn === rds.ca.pin.arn && current.foundationBase && { Tags: current.foundationBase.caTags }) }
     }
+    if (service === 'secretsmanager' && current.controlFoundation && action === 'list-secrets') {
+      return { SecretList: Object.values(current.controlFoundation.secrets).map(({ value, ...metadata }) => metadata) }
+    }
+    if (service === 'secretsmanager' && current.controlFoundation && action === 'create-secret') {
+      const state = current.controlFoundation
+      if (state.secrets[input.Name]) throw providerError('ResourceExistsException')
+      if (state.failSecret === input.Name) throw providerError('AccessDeniedException')
+      const row = { Name: input.Name, ARN: readArn('secretsmanager', `secret:${input.Name}-fix001`),
+        VersionIdsToStages: { [input.ClientRequestToken]: ['AWSCURRENT'] }, Tags: input.Tags, value: input.SecretString }
+      state.secrets[input.Name] = row
+      if (state.loseSecretAck === input.Name) throw providerError('OFFLINE_SECRET_ACK_LOST')
+      return { ARN: row.ARN, VersionId: input.ClientRequestToken, Name: row.Name }
+    }
     if (service === 'secretsmanager' && action === 'get-secret-value') {
+      if (current.controlFoundation) {
+        const state = current.controlFoundation
+        const found = [state.master, ...Object.values(state.secrets)].find(row => row.ARN === input.SecretId)
+        if (found) {
+          assert.ok(found.VersionIdsToStages[input.VersionId])
+          return { ARN: found.ARN, VersionId: input.VersionId, SecretString: found.value }
+        }
+        if (input.SecretId === rds.ca.pin.arn) {
+          assert.equal(input.VersionId, rds.ca.pin.versionId)
+          const ca = operation === 'foundation-import' && current.importDb?.wrongCa ? 'synthetic wrong CA' : (await regionalCa(region)).toString('utf8')
+          return { ARN: input.SecretId, VersionId: input.VersionId, SecretString: JSON.stringify({ [rds.ca.pin.jsonKey]: ca }) }
+        }
+      }
       const pin = secrets.find(pin => pin.arn === input.SecretId && pin.versionId === input.VersionId)
       assert.ok(pin?.role)
       const password = 'synthetic-fixture-only-password-' + pin.versionId
@@ -613,7 +750,8 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
   function request(service, action, input = {}, requestRegion = region) {
     const result = pending.then(async () => {
       assert.ok(requestRegion === region || requestRegion === 'us-east-1' && ['cloudfront', 'route53', 's3api'].includes(service))
-      all.calls.push({ entry: operation, environment: scope.environment, operation: service + ':' + action, input })
+      const logged = Object.hasOwn(input, 'SecretString') ? { ...input, SecretString: '[synthetic secret redacted]' } : input
+      all.calls.push({ entry: operation, environment: scope.environment, operation: service + ':' + action, input: logged })
       try { return await respond(service, action, input) } catch (error) {
         if (error.code === 'ERR_ASSERTION') all.unexpected.push(error.message)
         throw error
@@ -635,12 +773,13 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
     if (url.pathname === '/login') return new Response('登录')
     const json = value => Response.json(value, { headers: { 'cache-control': 'no-store' } })
     if (url.pathname === '/api/health') return json({ data: { service: 'saas-platform', status: 'ok' } })
-    assert.equal(options.headers.cookie, sessionCookie)
+    if (!config.controlPreparation) assert.equal(options.headers.cookie, sessionCookie)
     const record = current.controlSim?.record ?? config.controlReceipt.record
     assert.equal(url.pathname, `/api/workspaces/${record.workspaceId}/purchase-orders/${record.orderId}`)
+    if (acceptanceRecovery && current.acceptanceReadbackDenied) return new Response(null, { status: 503 })
     if (current.controlSim) {
       const session = current.controlSim.session
-      if (!session || session.expiresAt <= now() || session.tokenHash !== sha256(sessionCookie.slice('saas_session='.length))) {
+      if (!session || session.expiresAt <= now() || session.tokenHash !== sha256(options.headers.cookie.slice('saas_session='.length))) {
         return Response.json({ success: false }, { status: 401, headers: { 'cache-control': 'no-store' } })
       }
     }
@@ -656,6 +795,7 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
   let readers = Promise.resolve()
   async function connectControl(binding) {
     assert.deepEqual([binding.host, binding.database], [host, 'techlong_control'])
+    if (current.controlFoundation?.databaseFailure) throw Object.assign(Error('synthetic private database failure'), { code: current.controlFoundation.databaseFailure })
     let tx, readOnly, explicitPath, mutatedReleaseDdl
     const role = binding.role
     all.databaseReads++
@@ -955,7 +1095,7 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
           const [id, user, tokenHash, expiresAt, issuedAt, previousExpiry] = args
           assert.equal(expiresAt - issuedAt, 4 * 60 * 60_000)
           assert.match(tokenHash, /^[a-f0-9]{64}$/)
-          assert.equal(tokenHash, sha256(acceptanceToken))
+          if (!binding.managed) assert.equal(tokenHash, sha256(acceptanceToken))
           assert.ok(!tx.session || (tx.session.expiresAt === previousExpiry && tx.session.tokenHash !== tokenHash))
           tx.session = { id, user, tokenHash, expiresAt, issuedAt }
           return { rows: [{ id }] }
@@ -966,7 +1106,11 @@ export async function createOfflineTransport({ config, scope, operation, stateFi
     }
   }
   return { request, fetch, readDatabase, connectControl, now, acceptanceToken, sessionCookie,
-    sleep: async () => { throw Error('UNEXPECTED_OFFLINE_POLL') } }
+    sleep: async ms => {
+      if (operation === 'foundation-init' || operation === 'foundation-import' || acceptanceRecovery) { current.clock = now() + ms; await save(); return }
+      if ([250, 500].includes(ms) && Object.values(current.installEvidenceFaults ?? {}).some(f => f.changeReadError === 'AWS_REQUEST_UNCONFIRMED')) return
+      throw Error('UNEXPECTED_OFFLINE_POLL')
+    } }
 }
 function modelControlReleaseAndGrants(tx, sql, fault) {
   const modelTables = tx.modelTables ??= []

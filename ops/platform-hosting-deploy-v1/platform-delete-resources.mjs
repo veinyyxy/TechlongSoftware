@@ -135,7 +135,8 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
     const info = await stack(target, stackId);
     if (!info || info.StackStatus === "DELETE_COMPLETE") return proof("absent", { stackId });
     if (pendingStack.has(info.StackStatus)) return proof("pending", { stackId, status: info.StackStatus });
-    if (!stableStack.has(info.StackStatus)) return proof("unknown", { stackId, status: info.StackStatus });
+    const partial = item.data?.materialPartial === true && ["CREATE_FAILED", "ROLLBACK_COMPLETE", "ROLLBACK_FAILED", "DELETE_FAILED"].includes(info.StackStatus);
+    if (!stableStack.has(info.StackStatus) && !partial) return proof("unknown", { stackId, status: info.StackStatus });
     const [original, rows] = await Promise.all([
       cfn(target, "get-template", { StackName: stackId, TemplateStage: "Original" }),
       pages(target, "cloudformation", "list-stack-resources", { StackName: stackId }, "StackResourceSummaries"),
@@ -145,7 +146,8 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
     const bindings = {};
     const historical = new Set(["DELETE_COMPLETE", "DELETE_SKIPPED"]);
     for (const row of rows) {
-      if (historical.has(row.ResourceStatus)) continue;
+      if (row.ResourceStatus === "DELETE_COMPLETE" || !partial && historical.has(row.ResourceStatus) ||
+        partial && row.ResourceStatus === "CREATE_FAILED" && !row.PhysicalResourceId) continue;
       need(row.LogicalResourceId && row.ResourceType && row.PhysicalResourceId && !Object.hasOwn(bindings, row.LogicalResourceId),
         "CLOUDFORMATION_BINDINGS");
       bindings[row.LogicalResourceId] = { type: row.ResourceType, physicalId: row.PhysicalResourceId };
@@ -162,6 +164,7 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
     const wanted = outputs.filter(key => current.template.Outputs?.[key]?.Export);
     for (const key of wanted) {
       const name = single(actualOutputs.filter(out => out.OutputKey === key))?.ExportName;
+      if (item.data?.materialPartial === true && !actualOutputs.some(out => out.OutputKey === key)) continue;
       need(typeof name === "string" && name.length > 0, "CLOUDFORMATION_EXPORT_UNBOUND");
       try {
         const importers = await pages(item, "cloudformation", "list-imports", { ExportName: name }, "Imports");
@@ -188,7 +191,7 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
     need(current.state === "present" && item.physicalId === stackId && stackId === current.stackId &&
       templateSha256 === current.templateSha256 && roleArn === current.roleArn &&
       passed(resourceBindings) && hash(resourceBindings) === hash(current.bindings) &&
-      arrayKeyHash(current.bindings) === arrayKeyHash(current.template.Resources), "STACK_APPROVED_BASELINE_CHANGED");
+      (item.data?.materialPartial === true || arrayKeyHash(current.bindings) === arrayKeyHash(current.template.Resources)), "STACK_APPROVED_BASELINE_CHANGED");
   }
 
   async function verifyStackDeletion(item, run, ancestors = new Set()) {
@@ -304,7 +307,7 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
         "SHARED_STACK_MEMBER_NOT_APPROVED");
       if (source.Type === "AWS::RDS::DBInstance") {
         const facts = await readInstance(matching[0]);
-        need(facts.state === "present" && facts.status === "available", "SHARED_STACK_RETAINED_RDS_BINDING");
+        need(facts.state === "present" && (matching[0].data.wholeInstance === true || facts.status === "available"), "SHARED_STACK_RETAINED_RDS_BINDING");
       }
     }
     for (const id of policies) {
@@ -437,8 +440,17 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
         !Object.hasOwn(owner.bindings, details.logicalId) && !Object.hasOwn(owner.template.Resources, details.logicalId),
       "RDS_CLOUDFORMATION_OWNER_STILL_PRESENT");
     }
+    const development = details.wholeInstance === true;
+    const deletable = facts => facts.status === "available" || development &&
+      ["failed", "incompatible-restore", "incompatible-network", "incompatible-parameters", "storage-full", "stopped"].includes(facts.status);
     let facts = await readInstance(item);
-    need(facts.state === "present" && facts.status === "available", "RDS_NOT_READY");
+    if (development) {
+      for (let poll = 0; facts.state === "present" && !deletable(facts) && poll < 120; poll++) {
+        await sleep(5000);
+        facts = await readInstance(item);
+      }
+    }
+    need(facts.state === "present" && deletable(facts), "RDS_NOT_READY");
     const retain = details.snapshotDisposition === "retain";
     need((retain || details.snapshotDisposition === "delete") && typeof details.deleteAutomatedBackups === "boolean" &&
       (!retain || /^[A-Za-z](?:[A-Za-z0-9-]{0,253}[A-Za-z0-9])?$/.test(details.finalSnapshotIdentifier ?? "") &&
@@ -458,11 +470,11 @@ export function createPlatformDeleteResources({ config, scope = config?.scope, r
       if (details.deleteAutomatedBackups) await verifyAutomaticBackupScope(item, run, facts);
       await write(item, run, "disable-deletion-protection", "rds", "modify-db-instance",
         { DBInstanceIdentifier: facts.identifier, DeletionProtection: false, ApplyImmediately: true });
-      const limit = now() + 90_000;
+      const limit = now() + (development ? 600_000 : 90_000);
       for (;;) {
         facts = await readInstance(item);
         need(facts.state === "present" && now() < limit, "RDS_PROTECTION_READBACK");
-        if (facts.status === "available" && !facts.deletionProtection) break;
+        if (deletable(facts) && !facts.deletionProtection) break;
         await sleep(Math.min(5000, limit - now()));
       }
     }

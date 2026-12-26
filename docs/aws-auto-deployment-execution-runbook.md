@@ -4,7 +4,27 @@
 
 ## 当前工作：部署工具与租户开通架构独立改造
 
-**现行检查点｜单管理员 Profile 部署工具，本地实现及离线验收通过。** 新安装省略平台/Cell CloudFormation 服务角色，整套删除沿用同一管理员并独立批准；历史实际栈角色及运行身份保持绑定。旧 v8 计划的 28 implicit-deny、24 missing-context 对应退役部署角色，v9 新安装不再模拟该角色。固定 RDS CA Secret 授权、默认托管密钥续跑、阻塞状态和准确错误回报已验证。核心回归 181 项、运行和单租户退役 13 项、定向复验 51 项，合计 245 次通过、0 失败（含重叠复验）。14 个真实材料文件摘要一致，实际 AWS、IAM、数据库、GitHub、镜像和部署均为零。唯一继续点为离线交付，真实 v9 预览待另行批准。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-single-admin-deploy)
+**当前检查点｜原 Web 验收恢复，离线验收通过。** `deploy.mjs recover-acceptance` 沿原计划和协调锁续发同一合成订单会话，独立回读后自动释放锁。10 项通过、0 失败，模拟 Web 发布写入为零。现场锁未变更。唯一下一步是在获准范围运行原恢复命令，成功释放锁后继续导入预览。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#control-test-data-import-fargate)
+
+**交付基线｜通过一次性 Fargate 导入 Neon 测试数据，离线验收通过。** `foundation:import-data` 复用控制库初始化的固定镜像、临时资源和清理机制，支持只读逐表预览、计划绑定、单事务导入及独立回读。39 项通过、0 失败，当轮 43 份真实部署材料摘要一致。真实导入使用通过审查的当次预览计划，T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#control-test-data-import-fargate)
+
+**历史交付｜通用控制库测试数据直连导入。** 原工具的只读计划、事务和新连接回读通过 7 项本地测试。原直连接口继续供获准私网来源使用。[第 6.1 节](saas-first-open-ecs-migration-plan.md#control-test-data-import-tool)
+
+**此前检查点｜复用初始化镜像生成 Web 发布配置，离线验收通过。** 用户的控制库独立回读和 Web 门禁已确认。新初始化记录 ECR 发布标签，旧初始化沿原批准对固定摘要补证，随后 `foundation:config` 离线补齐 Web 配置。58 项通过、0 失败，39 份真实材料摘要一致。当时的继续点是用户沿原批准 `4013e2aa91eefa634c03954e232834f7df9a8aba10cd3b3311ea6afe912a6435` 执行 `foundation:init --apply`。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-web-release)
+
+**此前检查点｜控制库就绪与 ECS 任务定义核销分离，离线验收通过。** 原初始化回执、SQL 计划、journal 和批准摘要已本地核对。数据库独立回读通过且任务正常退出，仅原任务定义处于 `DELETE_IN_PROGRESS` 时释放协调锁并允许 Web 预览。35 份真实材料摘要一致，真实 AWS 和数据库操作均为零。用户随后完成续跑，已生成控制库就绪回执。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-init-readiness)
+
+**此前检查点｜控制库一次性私网初始化，离线验收通过。** `foundation:init` 接续已完成的 `foundation:control --apply`，可从本机预览一次性 Fargate 私网初始化，执行后独立回读并核销临时资源。两套离线环境及相关回归 106 项通过、0 失败，31 份真实材料摘要一致。用户随后已执行初始化并获得独立数据库回读，旧版在 ECS 任务定义异步删除期间阻塞了 Web 交接。T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-init-private)
+
+**此前检查点｜基础设施到控制库的自动准备，离线验收通过。** 用户真实部署的两栈 39 项完成回执已在本地准确匹配。`foundation:control` 自动发现物理绑定、准备和复用运行 Secret、补齐独占 Web 执行权限、备份并回填配置。现有控制库入口自动取区域 CA 和托管管理员凭据、独立初始化及四小时会话续发。双环境正式入口及相关回归 104 项通过、0 失败，另有一次重叠复验通过。22 份真实材料前后 SHA-256 一致，真实 AWS、数据库、云写、删除工具、业务代码、镜像和 GitHub 操作均未发生。当时继续 `foundation:control` 的真实只读预览，用户随后已完成该步骤和控制面执行。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-control-automation)
+
+**此前检查点｜平台已完成栈的同计划部署续跑修复，离线验收通过。** 用户报告原批准平台 38 项创建完成、Cell 未创建。完整 ChangeSet ARN 及缺失变更集的原写入意图、根栈事件、Original、资源和环境回读已接通。正式入口合成复现续跑平台 Create/Execute 各 0、Cell 各 1、两栈 39 项独立回读、占用释放、自动删除 0；最终 34 项通过、0 失败。原配置、批准摘要和 20 份真实材料逐项校验一致；真实 AWS、数据库、资源变更、模板和删除工具修改、业务代码修改、镜像及 GitHub 操作均为零。唯一下一步为用户自行执行原 `deploy.mjs apply` 命令，现场结果待用户回执；T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#permanent-install-changeset-recovery)
+
+**此前检查点｜开发测试环境删除工具审核问题 3、4、5，离线验收通过。** AWS-only RDS 整实例永久删除、自动解除保护、跳过最终快照并删除自动备份；平台 ALB/RDS/ECS 托管 ENI 在同一摘要内等服务释放，再退役独占网络。独立生成完整准备及部署材料，39/39 项模板资源与已确认独占准备资源全部合成核销，外部资源保留。专用 28/28、原定向 178/178，失败 0；所有删除测试数据库连接为零。19 份真实材料校验一致，部署和业务代码未改，真实 AWS/数据库/资源写入、镜像及 GitHub 操作为零。唯一继续点为等待真实操作另行授权，T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#development-delete-review-345)
+
+**此前检查点｜平台基础设施删除工具职责收口，脚本已实现、离线验收通过。** 同材料目录的只读预览、准确摘要批准、创建来源证明、未初始化库与部分失败撤回、Web 排空、租户依赖阻塞及身份漂移门禁通过。两栈实际计划 39/39 项在合成正式入口完成独立核销；新增 26 个专用场景通过（完整 25 项加 IAM 边界补测，6 项定向复验全部通过），既有 178 项回归经本机 OpenSSL 补证通过、最终核心复验 135 项通过。真实材料中独占复用的 CA Secret、托管区及证书缺原创建回执，按规则保留；未知/待释放资源和费用仍须现场读证。19 份真实材料末次校验一致，AWS、真实数据库、部署、资源变更、镜像发布及 GitHub 操作均为零。唯一继续点为另行授权后真实材料只读删除预览，实际删除另批。T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-foundation-delete-materials)
+
+**此前检查点｜单管理员 Profile 部署工具，本地实现及离线验收通过。** 新安装省略平台/Cell CloudFormation 服务角色，整套删除沿用同一管理员并独立批准；历史实际栈角色及运行身份保持绑定。旧 v8 计划的 28 implicit-deny、24 missing-context 对应退役部署角色，v9 新安装不再模拟该角色。固定 RDS CA Secret 授权、默认托管密钥续跑、阻塞状态和准确错误回报已验证。核心回归 181 项、运行和单租户退役 13 项、定向复验 51 项，合计 245 次通过、0 失败（含重叠复验）。14 个真实材料文件摘要一致，实际 AWS、IAM、数据库、GitHub、镜像和部署均为零。唯一继续点为离线交付，真实 v9 预览待另行批准。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-single-admin-deploy)
 
 **此前检查点｜独立部署工具的基础资源复用与费用策略，本地实现及离线验收通过。** 历史绑定、受限信任、准确权限补件候选及托管 RDS 别名只读发现已修复。正式准备 57 项、部署删除 110 项、双环境正式入口 12 项通过，合计 179 项通过、0 失败；完整复用新增固定 USD 0/月，全新区和 CA 新增 USD 0.90/月。14 个真实材料文件逐项摘要一致，真实 AWS 请求（含只读预览）、IAM 变更、数据库、GitHub、镜像及部署均为零。唯一继续点为离线交付，真实 v8 预览待用户另行授权。T4.2 历史阶段已收尾，T4.3 正式切换继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#foundation-prepare-managed-reuse)
 

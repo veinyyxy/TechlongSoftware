@@ -1,4 +1,5 @@
 import { requireState } from './permanent-cli.mjs'
+import { hash } from '../temporary-idle/environment-cfn.mjs'
 
 const ownerTag = 'techlong:foundation-owner'
 const approvalTag = 'techlong:foundation-prepare-approval'
@@ -17,6 +18,23 @@ const childTypes = [
   ['network-interface', 'describe-network-interfaces', 'NetworkInterfaces', 'NetworkInterfaceId'],
   ['vpc-endpoint', 'describe-vpc-endpoints', 'VpcEndpoints', 'VpcEndpointId'],
 ]
+
+export function managedInterfaceIdentity(row) {
+  return { ownerId: row.OwnerId, vpcId: row.VpcId, subnetId: row.SubnetId,
+    groupIds: (row.Groups ?? []).map(group => group.GroupId).sort(), description: row.Description ?? '',
+    interfaceType: row.InterfaceType ?? '', requesterManaged: row.RequesterManaged === true, requesterId: row.RequesterId ?? '' }
+}
+
+export function matchesManagedInterfaceIdentity(row, expected) {
+  const current = managedInterfaceIdentity(row)
+  if (hash(current) === hash(expected)) return true
+  // A service can detach its ENI before EC2 removes the interface itself.
+  // Accept that transition only while no new attachment or group is present.
+  return row.Status === 'available' && !row.Attachment && !row.Association &&
+    current.ownerId === expected.ownerId && current.vpcId === expected.vpcId && current.subnetId === expected.subnetId &&
+    current.interfaceType === expected.interfaceType && current.groupIds.every(id => expected.groupIds.includes(id)) &&
+    (!current.description || current.description === expected.description) && (!current.requesterId || current.requesterId === expected.requesterId)
+}
 
 function tagged(row, key, value) {
   const tags = row.Tags?.filter(tag => tag.Key === key)
@@ -118,7 +136,8 @@ export function createPreparedNetworkDeletion({ resources, target, owner, reques
         if (kind === 'vpc-endpoint') return row.State !== 'deleted'
         return true
       })
-      return refs(users, kind, idKey)
+      return kind === 'network-interface' ? users.map(row => ({ ...refs([row], kind, idKey)[0],
+        subnetIds: [row.SubnetId], groupIds: (row.Groups ?? []).map(group => group.GroupId) })) : refs(users, kind, idKey)
     })
     const attached = async (kind, action, field, idKey, ignore) => {
       const rows = await list(action, { Filters: [{ Name: 'attachment.vpc-id', Values: [vpcId] }] }, field)

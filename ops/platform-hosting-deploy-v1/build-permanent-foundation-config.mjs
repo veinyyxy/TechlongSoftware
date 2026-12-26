@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { renderFirstOpenDedicatedNetwork } from "../aws-sandbox/first-open-shared-dedicated-network.mjs";
 import { hash } from "../temporary-idle/environment-cfn.mjs";
 import { readPermanentTarget, targetReleaseInputs } from "./permanent-target.mjs";
 import { checkFoundationPreparationReceipt, foundationPreparationReceipt } from "./foundation-prepare-receipt.mjs";
+import { checkFoundationInitPlan, checkWebReleaseReceipt, webReleaseFile } from "./platform-web-release.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -180,13 +181,14 @@ function checkedBasis(basis, basisSha256) {
 
 const isPortableTarget = target => target?.schema !== undefined || target?.mode !== undefined || target?.account !== undefined;
 
-export function buildPermanentFoundationConfig({ target, observations, handoff, basis, controlReceipt, foundationPreparation }, now = Date.now()) {
+export function buildPermanentFoundationConfig({ target, observations, handoff, basis, controlReceipt, foundationPreparation, controlPreparation }, now = Date.now()) {
   if (isPortableTarget(target)) {
     const reviewed = readPermanentTarget(target);
     targetReleaseInputs(target, reviewed);
     renderFirstOpenDedicatedNetwork({ ...reviewed.network, dnsSupport: true, dnsHostnames: true, existingSubnets: [] }, reviewed);
     return { target, scope: reviewed.scope, coordinationTableId: reviewed.coordinationTableId,
       ...(controlReceipt && { controlReceipt }),
+      ...(controlPreparation && { controlPreparation }),
       ...(foundationPreparation && { foundationPreparation: checkFoundationPreparationReceipt(foundationPreparation, reviewed) }) };
   }
   const reviewed = readTarget(target);
@@ -216,12 +218,13 @@ export function buildPermanentFoundationConfig({ target, observations, handoff, 
 
 const usage = [
   "npm.cmd run foundation:config -- <materials-directory>",
+  "npm.cmd run foundation:config -- <materials-directory> --out <deploy-web.json> [--web]",
   "npm.cmd run foundation:config -- <materials-directory> --read-scope",
   "node ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs --target <target.json> --read-scope",
   "node ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs --target <target.json> --observations <observations.json> --handoff <handoff.json> --platform-original <template.json> --cell-original <template.json> --out <deploy.json>",
 ];
 const options = {
-  "help": { type: "boolean" }, "read-scope": { type: "boolean" }, "target": { type: "string" },
+  "help": { type: "boolean" }, "read-scope": { type: "boolean" }, "web": { type: "boolean" }, "target": { type: "string" },
   "observations": { type: "string" }, "handoff": { type: "string" }, "platform-original": { type: "string" },
   "cell-original": { type: "string" }, "control-readiness": { type: "string" }, "out": { type: "string" },
 };
@@ -234,6 +237,50 @@ const materialFiles = {
   out: "deploy.json",
 };
 const readJson = async path => JSON.parse((await readFile(path, "utf8")).replace(/^\uFEFF/, ""));
+const optionalJson = path => readJson(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+const webIssue = (code, fields, reason, solution) => Object.assign(Error(code), {
+  issues: fields.map(field => ({ field, reason, solution })),
+});
+
+async function resolveWebRelease(directory, target, reviewed, readiness) {
+  if (!readiness || readiness.initialization && readiness.initialization.webDeploymentAllowed !== true) throw webIssue("PERMANENT_FOUNDATION_WEB_CONTROL_REQUIRED",
+    ["control-readiness.json"], "控制库就绪回执缺失，或初始化尚未允许 Web 发布。",
+    "用同一材料及原批准运行 foundation:init --apply，确认 webDeploymentAllowed=true 后重试。");
+  const [rawPlan, proof] = await Promise.all(["foundation-init.plan.json", webReleaseFile].map(name => optionalJson(resolve(directory, name))));
+  const fields = ["release.image", "release.sourceCommit"];
+  const remedy = "用原材料、Profile 和初始化批准执行 foundation:init --apply，补齐或复核发布回执，然后重试 foundation:config。";
+  if (!rawPlan || !proof || proof.approval !== rawPlan.approval) throw webIssue("PERMANENT_FOUNDATION_WEB_RELEASE_REQUIRED",
+    fields, "缺少与本次初始化计划匹配的 ECR 发布回执。", remedy);
+  const plan = checkFoundationInitPlan(rawPlan);
+  const { bindControlReceipt } = await import("./permanent-acceptance.mjs");
+  await bindControlReceipt({ receipt: readiness, scope: reviewed.scope, environment: plan.live.handoff.foundation.environment,
+    control: target.control, target: reviewed });
+  const release = checkWebReleaseReceipt(proof, plan, reviewed, readiness);
+  if (target.release && hash(target.release) !== hash(release)) throw webIssue("PERMANENT_FOUNDATION_WEB_RELEASE_SELECTION_CHANGED",
+    fields, "显式指定的版本与已核验的 ECR 发布回执不一致。", remedy);
+  return release;
+}
+
+async function writeWebConfig(path, config, directory) {
+  try { await writeFile(path, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 }); return; }
+  catch (error) { if (error.code !== "EEXIST") throw error; }
+  const contents = await readFile(path, "utf8");
+  const previous = JSON.parse(contents.replace(/^\uFEFF/, ""));
+  if (hash(previous) === hash(config)) return;
+  const { release, ...target } = config.target;
+  if (hash(previous) !== hash({ ...config, target }) && hash(previous) !== hash({ ...config, target: { ...target, release: null } }))
+    throw webIssue("OUTPUT_EXISTS", ["--out"], "已有配置包含其他变更或已绑定的发布版本。", "使用新的 --out 文件路径以保留原配置和批准。");
+  const evidence = resolve(directory, "evidence");
+  await mkdir(evidence, { recursive: true });
+  await writeFile(resolve(evidence, "web-config-before-release-" + sha256(contents) + ".json"), contents, { flag: "wx", mode: 0o600 })
+    .catch(error => { if (error.code !== "EEXIST") throw error; });
+  const { replaceJson, lock } = await import("./prepare-foundation.mjs");
+  const unlock = await lock(directory);
+  try {
+    requireFact(await readFile(path, "utf8") === contents, "WEB_OUTPUT_CHANGED");
+    await replaceJson(path, config);
+  } finally { await unlock(); }
+}
 
 async function main(args) {
   if (args.length === 1 && args[0] === "--help") return { usage, materialFiles, awsRequests: 0 };
@@ -245,7 +292,7 @@ async function main(args) {
   const [directory] = positionals;
   let paths = values;
   if (directory !== undefined) {
-    requireFact(directory.length > 0 && flags.every(flag => ["read-scope", "out"].includes(flag)), "ARGUMENTS");
+    requireFact(directory.length > 0 && flags.every(flag => ["read-scope", "out", "web"].includes(flag)), "ARGUMENTS");
     paths = Object.fromEntries(Object.entries(materialFiles).map(([key, name]) => [key, resolve(directory, name)]));
     if (values.out) paths.out = values.out;
   }
@@ -263,21 +310,32 @@ async function main(args) {
     });
   });
   if (isPortableTarget(target)) {
+    const web = values.web === true || Boolean(values.out && /^deploy-web(?:-[a-z0-9_-]+)?\.json$/i.test(basename(values.out)));
+    const materials = directory ?? dirname(resolve(paths.target));
+    requireFact(!web || !scopeOnly && values.out, "ARGUMENTS");
     requireFact(!scopeOnly || values.out === undefined, "ARGUMENTS");
     const reviewed = readPermanentTarget(target);
     if (scopeOnly) return { account: reviewed.scope.account, region: reviewed.scope.region, names: reviewed.names,
       prerequisitesCheckedBy: "deploy.mjs plan", awsRequests: 0 };
-    requireFact(paths.out && (directory !== undefined || flags.every(flag => ["target", "control-readiness", "out"].includes(flag))), "ARGUMENTS");
-    const receiptPath = paths["control-readiness"] ?? (directory === undefined ? null : resolve(directory, "control-readiness.json"));
+    requireFact(paths.out && (directory !== undefined || flags.every(flag => ["target", "control-readiness", "out", "web"].includes(flag))), "ARGUMENTS");
+    const receiptPath = paths["control-readiness"] ?? (directory === undefined && !web ? null : resolve(materials, "control-readiness.json"));
     const controlReceipt = receiptPath ? await readJson(receiptPath).catch(error => {
       if (error.code !== "ENOENT" || paths["control-readiness"]) throw error;
     }) : undefined;
-    const foundationPreparation = directory === undefined ? undefined : await readJson(resolve(directory, foundationPreparationReceipt)).catch(error => {
+    const foundationPreparation = directory === undefined && !web ? undefined : await readJson(resolve(materials, foundationPreparationReceipt)).catch(error => {
       if (error.code !== "ENOENT") throw error;
     });
-    const config = buildPermanentFoundationConfig({ target, controlReceipt, foundationPreparation });
-    await writeFile(paths.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: paths.out, awsRequests: 0 };
+    const preparation = directory === undefined && !web || !target.control ? undefined : await readJson(resolve(materials, "foundation-control.receipt.json")).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    const { controlPreparationBinding, checkManagedControlPreparation } = preparation ? await import('./control-preparation-runtime.mjs') : {};
+    const release = web ? await resolveWebRelease(materials, target, reviewed, controlReceipt) : undefined;
+    const config = buildPermanentFoundationConfig({ target: release ? { ...target, release } : target, controlReceipt, foundationPreparation,
+      ...(preparation && { controlPreparation: controlPreparationBinding(preparation) }) });
+    if (preparation) checkManagedControlPreparation(config, reviewed);
+    if (web) await writeWebConfig(paths.out, config, materials);
+    else await writeFile(paths.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: paths.out, awsRequests: 0, ...(release && { release }) };
   }
   requireFact(directory === undefined || !values.out, "ARGUMENTS");
   if (scopeOnly) {
@@ -300,7 +358,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     console.log(JSON.stringify(await main(process.argv.slice(2)), null, 2));
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
-    const code = /^(PERMANENT_FOUNDATION_|FIRST_OPEN_SHARED_INSTALL_|PLATFORM_TARGET_)[A-Z_]+$/.test(message) ? message :
+    const code = /^(PERMANENT_FOUNDATION_|FIRST_OPEN_SHARED_INSTALL_|PLATFORM_TARGET_|PLATFORM_WEB_RELEASE_|CONTROL_INIT_|PLATFORM_PERMANENT_CONTROL_)[A-Z_]+$/.test(message) || message === "OUTPUT_EXISTS" ? message :
       ({ ENOENT: "INPUT_OR_OUTPUT_PATH_MISSING", EEXIST: "OUTPUT_EXISTS", ERR_PARSE_ARGS_UNKNOWN_OPTION: "ARGUMENTS",
         ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL: "ARGUMENTS", ERR_PARSE_ARGS_INVALID_OPTION_VALUE: "ARGUMENTS" }[error?.code] ??
         (error instanceof SyntaxError ? "INVALID_JSON" : "BUILD_FAILED"));

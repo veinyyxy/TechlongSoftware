@@ -1,5 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { readRdsControlDatabaseTarget, rdsControlPoolOptions } from '../../db/postgres-rds.ts'
 import { STATEMENTS as WEB_ROLE_STATEMENTS } from '../platform-web-database-role-v1/contract.mjs'
@@ -11,7 +12,7 @@ import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { planFirstOpenRds0014, verifyFirstOpenRds0014Catalog } from '../../scripts/apply-reviewed-first-open-rds-0014.ts'
 import { migrationChecksum, normalizeMigrationSql } from '../../scripts/migration-checksum.mjs'
 import { CONTROL_RECEIPT_SCHEMA, controlReceiptScope, verifyControlSecretPins } from './permanent-acceptance.mjs'
-import { errorCode, isEntryPoint, printCli, readAwsIdentity, requireState, runPlatformCli } from './permanent-cli.mjs'
+import { describePlatformError, errorCode, isEntryPoint, printCli, readAwsIdentity, readPlatformJson, requireState, runPlatformCli, writeNew } from './permanent-cli.mjs'
 import { createPermanentCloud } from './permanent-cloud.mjs'
 import { bindPermanentFirstOpenEnvironment, permanentFirstOpenTenantParameters,
   verifyPermanentFirstOpenInputs } from './permanent-first-open-environment.mjs'
@@ -19,6 +20,8 @@ import { platformStripeMode, readPermanentTarget, targetReleaseInputs } from './
 import { permanentPurchaseDigest, readPermanentPurchaseCatalog } from './permanent-purchase.mjs'
 import { installPermanentReleaseDirectory, readPermanentReleaseDirectory, registerPermanentTenantRelease,
   releaseOwnerRole, verifyPermanentTenantRelease } from './permanent-release-catalog.mjs'
+import { checkManagedControlPreparation, managedAcceptanceToken, managedAdminUrl, readControlCa, readControlLogin } from './control-preparation-runtime.mjs'
+import { replaceJson } from './prepare-foundation.mjs'
 
 const database = 'techlong_control'
 const admin = 'techlongadmin'
@@ -76,6 +79,18 @@ const writeSessionSql = `INSERT INTO public.auth_sessions(id,user_id,token_hash,
 const iso = () => new Date().toISOString()
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 const quote = value => `"${value.replaceAll('"', '""')}"`
+
+async function controlResourceMigrations(target) {
+  const filenames = [...firstOpenResourceMigrations, ...(target.firstOpen?.enabled === true ? firstOpenLifecycleMigrations : [])]
+  return target.firstOpen ? Promise.all(filenames.map(async filename => ({ filename,
+    sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8') }))) : []
+}
+
+export async function controlApprovedLedger(target, host) {
+  const { plan } = await planFirstOpenRds0014({ host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' },
+    { region: target.scope.region, instanceId: target.rds.identifier, caSha256: target.rds.ca.sha256 })
+  return [...plan.priorLedger, plan.migration, ...(await controlResourceMigrations(target)).map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))]
+}
 
 function one(result, code) {
   requireState(result.rows?.length === 1, code)
@@ -407,12 +422,24 @@ async function readAcceptanceSession(client, target, record, tokenHash) {
   return { session, tokenMatches: row.tokenMatches === true }
 }
 
-async function createControlAdapter({ config, scope, request, transport }) {
+export async function inspectControlFoundation({ config, target, request }) {
+  const { scope } = target
+  const { control } = targetReleaseInputs(config.target, target)
+  const cloud = createPermanentCloud({ scope, target, inputs: { network: target.network, databases: target.rds, roles: target.roles }, request })
+  const { environment, release } = await cloud.inspect()
+  requireState(control && environment?.ready && (!control.host || environment.rds.host === control.host), 'CONTROL_FOUNDATION_REQUIRED')
+  await verifyControlSecretPins({ request, scope, control, target, enableOpening: Boolean(target.firstOpen) })
+  const firstOpenInputs = await verifyPermanentFirstOpenInputs(request, target)
+  return { environment, release: Boolean(release), firstOpenInputs: firstOpenInputs ?? null }
+}
+
+export async function createControlAdapter({ config, scope, request, transport, privateHandoff }) {
   const target = readPermanentTarget(config.target)
   const { control: controlInput } = targetReleaseInputs(config.target, target)
   requireState(controlInput && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'PLATFORM_CONTROL_TARGET_REQUIRED')
   const control = { ...controlInput }
-  const cloud = createPermanentCloud({ scope, target, inputs: { network: target.network, databases: target.rds, roles: target.roles }, request })
+  const managed = checkManagedControlPreparation(config, target)
+  requireState(!privateHandoff || managed, 'CONTROL_PREPARATION_RECEIPT_MISMATCH')
   const base = normalizeMigrationSql(await readFile(new URL('../../db/postgres-schema.sql', import.meta.url), 'utf8')).trim()
   requireState(base.startsWith('BEGIN;') && base.endsWith('COMMIT;'), 'CONTROL_BASELINE_TRANSACTION')
   const baseline = base.slice('BEGIN;'.length, -'COMMIT;'.length)
@@ -423,24 +450,28 @@ async function createControlAdapter({ config, scope, request, transport }) {
   const purchaseMode = platformStripeMode(target)
   const now = transport?.now ?? Date.now
   const portable = { region: scope.region, instanceId: target.rds.identifier, caSha256: target.rds.ca.sha256 }
-  let ca
+  let ca, adminUrl, actualEnvironment
   async function connect(url, login) {
-    if (transport) return transport.connectControl({ role: login, host: control.host, database })
-    ca ??= await readFile(process.env.TECHLONG_PLATFORM_RDS_CA_FILE, 'utf8')
+    if (transport && !managed) return transport.connectControl({ role: login, host: control.host, database })
+    ca ??= managed ? await readControlCa(request, target, Boolean(privateHandoff)) : await readFile(process.env.TECHLONG_PLATFORM_RDS_CA_FILE, 'utf8')
     checkRdsCaBytes(ca, { region: scope.region, expectedSha256: target.rds.ca.sha256 })
     const connection = readRdsControlDatabaseTarget({ AWS_REGION: scope.region, TECHLONG_SAAS_CONTROL_RDS_HOST: control.host,
       TECHLONG_SAAS_CONTROL_RDS_DATABASE: database, TECHLONG_SAAS_CONTROL_RDS_URL: url })
     requireState(connection.user === login, 'CONTROL_CONNECTION_ROLE')
+    if (transport) return transport.connectControl({ role: login, host: control.host, database, managed: true })
     const { Client } = createRequire(import.meta.url)('pg')
     const client = new Client({ ...rdsControlPoolOptions(connection, ca), application_name: 'techlong-platform-control-setup', query_timeout: 75_000 })
     await client.connect()
     return client
   }
-  const connectAdmin = () => connect(process.env.TECHLONG_PLATFORM_CONTROL_ADMIN_RDS_URL, admin)
-  const migrationNames = [...firstOpenResourceMigrations, ...(target.firstOpen?.enabled === true ? firstOpenLifecycleMigrations : [])]
-  const resourceMigrations = target.firstOpen ? await Promise.all(migrationNames.map(async filename => ({
-    filename, sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8'),
-  }))) : []
+  const connectAdmin = async () => {
+    if (managed) adminUrl ??= await managedAdminUrl(request, target, managed, actualEnvironment, privateHandoff?.master)
+    return connect(managed ? adminUrl : process.env.TECHLONG_PLATFORM_CONTROL_ADMIN_RDS_URL, admin)
+  }
+  const acceptanceToken = nonce => managed ? managedAcceptanceToken(request, target, control, managed, nonce) :
+    transport?.acceptanceToken ?? process.env.TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN
+  const acceptanceNonce = config.controlReceipt?.acceptanceNonce ?? managed?.acceptanceNonce
+  const resourceMigrations = await controlResourceMigrations(target)
   const later = resourceMigrations.map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))
   let migrationPlan
   async function assertNoUnresolvedLegacyExecution(client) {
@@ -466,11 +497,10 @@ async function createControlAdapter({ config, scope, request, transport }) {
     return { ...catalog, purchase: { ...purchase, sha256: permanentPurchaseDigest(target, binding) } }
   }
   async function inspectFoundation() {
-    const { environment, release } = await cloud.inspect()
+    const { environment, release, firstOpenInputs } = privateHandoff?.foundation ?? await inspectControlFoundation({ config, target, request })
     requireState(environment?.ready && (control.host === undefined || environment.rds.host === control.host), 'CONTROL_FOUNDATION_REQUIRED')
     control.host = environment.rds.host
-    await verifyControlSecretPins({ request, scope, control, target, enableOpening: Boolean(target.firstOpen) })
-    const firstOpenInputs = await verifyPermanentFirstOpenInputs(request, target)
+    actualEnvironment = environment
     const projection = { stackId: environment.stackId, cellStackId: environment.cellStackId, rds: environment.rds }
     if (firstOpenInputs) Object.assign(projection, { ready: environment.ready, ingress: environment.ingress, media: environment.media,
       bindings: { Cluster: environment.bindings.Cluster }, publicSubnets: environment.publicSubnets, firstOpenInputs })
@@ -482,7 +512,8 @@ async function createControlAdapter({ config, scope, request, transport }) {
     const bindings = { host: environment.rds.host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' }
     migrationPlan ??= (await planFirstOpenRds0014(bindings, portable)).plan
     const ledger = [...migrationPlan.priorLedger, migrationPlan.migration, ...later]
-    const verified = purchaseMode ? await verifyPermanentTenantRelease(request, target.firstOpen, now) : null
+    const verified = purchaseMode ? (privateHandoff ? privateHandoff.tenantRelease : await verifyPermanentTenantRelease(request, target.firstOpen, now)) : null
+    requireState(!purchaseMode || verified, 'CONTROL_TENANT_RELEASE_REVIEW_REQUIRED')
     const tenantRelease = verified?.release ?? null
     const catalog = await inTransaction(connectAdmin, true, client => inspectCatalog(client, true, environment, undefined, tenantRelease))
     requireState(!verified || now() < verified.validUntil || catalog.releaseDirectory?.record === 'verified',
@@ -508,21 +539,24 @@ async function createControlAdapter({ config, scope, request, transport }) {
     return { binding: { action: renewalAction, environment, registration, databaseOid: catalog.databaseOid, record }, session, tokenMatches }
   }
 
-  async function planRenewal() {
+  async function planRenewal(nonce) {
     const { binding, session } = await inspectRenewal()
     requireState(!session || session.expiresAt <= now(), 'CONTROL_ACCEPTANCE_SESSION_STILL_ACTIVE')
-    return { ...binding, previous: session, lifetimeSeconds: acceptanceTtlMs / 1000 }
+    requireState(nonce === undefined || managed && /^[a-f0-9]{64}$/.test(nonce) && nonce !== acceptanceNonce,
+      'CONTROL_ACCEPTANCE_NONCE_INVALID')
+    return { ...binding, previous: session, lifetimeSeconds: acceptanceTtlMs / 1000,
+      ...(managed && { acceptanceNonce: nonce ?? randomBytes(32).toString('hex') }) }
   }
 
-  function renewalTokenHash() {
-    const token = transport?.acceptanceToken ?? process.env.TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN
+  async function renewalTokenHash(nonce) {
+    const token = await acceptanceToken(nonce)
     requireState(/^[a-f0-9]{64}$/.test(token ?? ''), 'CONTROL_ACCEPTANCE_TOKEN_REQUIRED')
     return sha256(token)
   }
 
   async function confirmRenewal(approved) {
-    const tokenHash = renewalTokenHash()
-    const { previous, lifetimeSeconds, ...binding } = approved
+    const tokenHash = await renewalTokenHash(approved.acceptanceNonce)
+    const { previous, lifetimeSeconds, acceptanceNonce, ...binding } = approved
     const actual = await inspectRenewal(tokenHash)
     requireState(hash(actual.binding) === hash(binding) && lifetimeSeconds === acceptanceTtlMs / 1000,
       'APPROVED_CONTROL_TARGET_CHANGED')
@@ -539,7 +573,8 @@ async function createControlAdapter({ config, scope, request, transport }) {
   async function renew(approved, writeOnce) {
     const { tokenHash, renewed } = await confirmRenewal(approved)
     const result = (session, writes) => ({ ok: true, outcome: writes ? 'CONTROL_ACCEPTANCE_SESSION_RENEWED' : 'CONTROL_ACCEPTANCE_SESSION_ALREADY_RENEWED',
-      writes, workspaceId: record.workspaceId, orderId: record.orderId, expiresAt: new Date(session.expiresAt).toISOString() })
+      writes, workspaceId: record.workspaceId, orderId: record.orderId, expiresAt: new Date(session.expiresAt).toISOString(),
+      ...(managed && { acceptanceNonce: approved.acceptanceNonce }) })
     if (renewed) return result(renewed, 0)
     const { id, user } = acceptanceIdentity(target.owner)
     const expected = await writeOnce(renewalAction, approved, () => inTransaction(connectAdmin, false, async client => {
@@ -563,16 +598,8 @@ async function createControlAdapter({ config, scope, request, transport }) {
     return result(independent.session, 1)
   }
   async function urls() {
-    return Object.fromEntries(await Promise.all(Object.entries(control.logins).map(async ([name, pin]) => {
-      const secret = await request('secretsmanager', 'get-secret-value', { SecretId: pin.arn, VersionId: pin.versionId })
-      requireState(secret.ARN === pin.arn && secret.VersionId === pin.versionId && typeof secret.SecretString === 'string', 'CONTROL_SECRET_VALUE_BINDING')
-      let value
-      try { value = pin.jsonKey ? JSON.parse(secret.SecretString)[pin.jsonKey] : secret.SecretString } catch { throw Error('CONTROL_SECRET_PAYLOAD') }
-      const login = readRdsControlDatabaseTarget({ AWS_REGION: scope.region, TECHLONG_SAAS_CONTROL_RDS_HOST: control.host,
-        TECHLONG_SAAS_CONTROL_RDS_DATABASE: database, TECHLONG_SAAS_CONTROL_RDS_URL: value })
-      requireState(login.user === pin.role, 'CONTROL_CONNECTION_ROLE')
-      return [name, { url: value, login }]
-    })))
+    return Object.fromEntries(await Promise.all(Object.entries(control.logins).map(async ([name, pin]) =>
+      [name, await readControlLogin(request, scope, control, pin)])))
   }
   return { identity: () => readAwsIdentity(request), inspect, planRenewal, confirmRenewal, renew, async finish(approved, writeOnce) {
     const { databaseOid } = approved.catalog
@@ -590,7 +617,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
         'CONTROL_LOGIN_PASSWORD_COLLISION')
       if (actual.catalog.mode === 'initialize') {
         requireState(approved.catalog.mode === 'initialize', 'APPROVED_CONTROL_CATALOG_CHANGED')
-        const token = transport?.acceptanceToken ?? process.env.TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN
+        const token = await acceptanceToken(acceptanceNonce)
         requireState(/^[a-f0-9]{64}$/.test(token ?? ''), 'CONTROL_ACCEPTANCE_TOKEN_REQUIRED')
         const roleBindings = Object.values(control.logins)
         const roleSql = Object.keys(credentials).map(name => {
@@ -708,6 +735,16 @@ async function createControlAdapter({ config, scope, request, transport }) {
         (!actual.tenantRelease || independent.releaseDirectory.record === 'verified'), 'CONTROL_RELEASE_CATALOG_READBACK')
       requireState(!purchaseMode || independent.purchase?.state === 'verified' &&
         independent.purchase.sha256 === approved.catalog.purchase?.sha256, 'CONTROL_PURCHASE_CATALOG_READBACK')
+      let managedSession
+      if (managed) {
+        const tokenHash = sha256(await acceptanceToken(acceptanceNonce))
+        const { tokenMatches, session } = await inTransaction(connectAdmin, true, async client => {
+          await checkedIdentity(client, admin, true, databaseOid)
+          return readAcceptanceSession(client, target, record, tokenHash)
+        })
+        managedSession = tokenMatches && session && session.expiresAt - session.issuedAt === acceptanceTtlMs
+        requireState(approved.catalog.mode !== 'initialize' || managedSession, 'CONTROL_ACCEPTANCE_SESSION_READBACK')
+      }
       const connections = await Promise.all(Object.entries(credentials).map(([name, { url, login }]) =>
         inTransaction(() => connect(url, login.user), true, async client => {
           const identity = await checkedIdentity(client, login.user, true, databaseOid)
@@ -723,6 +760,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
       const tenantRelease = actual.tenantRelease && { id: actual.tenantRelease.id, sha256: hash(actual.tenantRelease) }
       const controlReceipt = { schema: CONTROL_RECEIPT_SCHEMA, scope: controlReceiptScope(scope), stackId: approved.environment.stackId,
         instance, database, logins: control.logins, record, migrationBinding, deploymentEnvironment, businessTables,
+        ...(managedSession && { acceptanceNonce }),
         ...(tenantRelease && { tenantRelease }),
         migration: { outcome: initializes ? 'applied' : 'already_applied', planSha256,
           migration: [migrationPlan.migration.filename, migrationPlan.migration.checksum] },
@@ -734,7 +772,7 @@ async function createControlAdapter({ config, scope, request, transport }) {
           migration0014ReadbackSha256: hash({ ...independent, ledger: actual.ledger }), secretBindingsSha256: hash(control.logins) } }
       return result(true, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', { controlReceipt })
     } catch (error) {
-      return result(false, 'CONTROL_SETUP_INCOMPLETE', { code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }) })
+      return result(false, 'CONTROL_SETUP_INCOMPLETE', describePlatformError(error))
     }
   } }
 }
@@ -754,13 +792,14 @@ function controlCatalogMatches(expected, actual) {
     (expected.mode === 'initialize' || hash(expectedCatalog) === hash(actualCatalog))
 }
 
-export function preparePlatformControlMain(argv = process.argv.slice(2)) {
-  if (argv[0] === 'renew-session') return runPlatformCli({ operation: 'control', argv: argv.slice(1), createAdapter: createControlAdapter,
+export async function preparePlatformControlMain(argv = process.argv.slice(2)) {
+  const renewal = argv[0] === 'renew-session'
+  const result = renewal ? await runPlatformCli({ operation: 'control', argv: argv.slice(1), createAdapter: createControlAdapter,
     plan: ({ adapter }) => adapter.planRenewal(),
     validateApproved: approved => requireState(approved?.action === renewalAction, 'APPROVED_CONTROL_ACTION_CHANGED'),
     preflightApproved: ({ adapter }, approved) => adapter.confirmRenewal(approved),
-    apply: ({ adapter }, approved, effects) => adapter.renew(approved, effects.writeOnce) })
-  return runPlatformCli({ operation: 'control', argv, createAdapter: createControlAdapter,
+    apply: ({ adapter }, approved, effects) => adapter.renew(approved, effects.writeOnce) }) :
+  await runPlatformCli({ operation: 'control', argv, createAdapter: createControlAdapter,
     plan: ({ adapter }) => adapter.inspect(),
     validateApproved: approved => requireState(approved?.action === undefined, 'APPROVED_CONTROL_ACTION_CHANGED'),
     async preflightApproved({ adapter }, approved) {
@@ -771,6 +810,23 @@ export function preparePlatformControlMain(argv = process.argv.slice(2)) {
         controlCatalogMatches(expected, catalog), 'APPROVED_CONTROL_TARGET_CHANGED')
     },
     apply: ({ adapter }, details, effects) => adapter.finish(details, effects.writeOnce) })
+  if (result.ok !== true || !argv.includes('--config')) return result
+  const configFile = resolve(argv[argv.indexOf('--config') + 1])
+  const config = await readPlatformJson(configFile)
+  if (!config.controlPreparation) return result
+  const path = join(dirname(configFile), 'control-readiness.json')
+  const prior = await readPlatformJson(path).catch(error => { if (error.message !== 'INPUT_OR_OUTPUT_PATH_MISSING') throw error })
+  if (prior) requireState(prior.schema === CONTROL_RECEIPT_SCHEMA && hash(prior.scope) === hash(controlReceiptScope(config.scope)) &&
+    hash(prior.logins) === hash(config.target.control.logins), 'CONTROL_READINESS_RECEIPT_CHANGED')
+  const receipt = renewal ? prior && { ...prior, acceptanceNonce: result.acceptanceNonce } :
+    { ...result.controlReceipt, ...(prior?.acceptanceNonce && { acceptanceNonce: prior.acceptanceNonce }) }
+  requireState(receipt, 'CONTROL_READINESS_RECEIPT_REQUIRED')
+  if (prior && hash(prior) !== hash(receipt)) {
+    const backup = join(dirname(configFile), 'evidence', `control-readiness-previous-${hash(prior)}.json`)
+    await writeNew(backup, prior).catch(error => { if (error.code !== 'EEXIST') throw error })
+  }
+  await replaceJson(path, receipt)
+  return { ...result, ...(!renewal && { controlReceipt: receipt }), controlReadinessFile: path }
 }
 
 if (isEntryPoint(import.meta.url)) await printCli(() => preparePlatformControlMain())

@@ -35,7 +35,7 @@ function policyDocument(source) {
   return JSON.parse(source.startsWith('{') ? source : decodeURIComponent(source));
 }
 
-async function nativeReadOnlyDrain(database, region, caSha256) {
+export async function nativeReadOnlyDrain(database, region, caSha256) {
   requireState(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'DELETION_DRAIN_TLS');
   const connection = readRdsControlDatabaseTarget({ AWS_REGION: region,
     TECHLONG_SAAS_CONTROL_RDS_HOST: database.host, TECHLONG_SAAS_CONTROL_RDS_DATABASE: database.database,
@@ -60,6 +60,29 @@ async function nativeReadOnlyDrain(database, region, caSha256) {
     requireState(identity.database === database.database && identity.login === database.readRole && identity.role === database.readRole &&
       identity.version === '160014' && identity.read_only === 'on' && identity.recovery === false && identity.port === 5432 &&
       identity.activity_visible === true && identity.tls === true, 'DELETION_DRAIN_DB_IDENTITY');
+    const catalog = (await client.query(`SELECT n.nspname AS schema, c.relname AS name
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema')
+        AND n.nspname NOT LIKE 'pg_toast%' ORDER BY n.nspname,c.relname`)).rows;
+    const exists = table => catalog.some(row => row.schema === 'public' && row.name === table);
+    const required = ['first_open_executions', 'deployment_jobs', 'payment_webhook_events', 'payment_checkout_sessions', 'subscription_purchase_orders'];
+    const complete = required.every(exists);
+    const emptyPartialTables = new Set();
+    if (!complete) {
+      for (const table of required.filter(exists)) {
+        const result = only((await client.query(`SELECT count(*)::text AS rows FROM public.${table}`)).rows,
+          'DELETION_DRAIN_PARTIAL_TABLE_READ');
+        requireState(/^\d+$/.test(result.rows), 'DELETION_DRAIN_PARTIAL_TABLE_READ');
+        if (result.rows === '0') emptyPartialTables.add(table);
+      }
+    }
+    const has = table => exists(table) && !emptyPartialTables.has(table);
+    const count = (table, condition = '') => has(table) ? `(SELECT count(*) FROM public.${table} ${condition})` : '0';
+    const childCount = count('first_open_executions', `WHERE dispatch_kind = 'web_child' AND dispatch_outcome = 'acknowledged' AND dispatch_child_exit_at IS NULL`);
+    const ambiguousCount = has('first_open_executions') && has('deployment_jobs') ? `(SELECT count(*) FROM public.first_open_executions e JOIN public.deployment_jobs j ON j.id = e.job_id
+        WHERE e.dispatch_started_at IS NOT NULL AND (e.dispatch_outcome IS NULL OR e.dispatch_outcome = 'unknown' OR
+          (e.dispatch_kind IS NULL AND e.dispatch_outcome = 'acknowledged' AND j.status NOT IN ('succeeded','canceled','dead_letter'))))`
+      : count('first_open_executions');
     // These are the dispatch-store's durable child launch and exit fields. Deliberately
     // distinguish an unknown launch from an acknowledged child that has not exited.
     const counts = only((await client.query(`WITH client AS (
@@ -67,22 +90,18 @@ async function nativeReadOnlyDrain(database, region, caSha256) {
         AND a.pid <> pg_catalog.pg_backend_pid() AND (a.usename = 'rdsadmin' AND a.datname = 'rdsadmin'
           AND (a.client_addr IS NULL OR a.client_addr <<= '127.0.0.0/8'::inet OR a.client_addr = '::1'::inet)) IS NOT TRUE
     ) SELECT
-      (SELECT count(*)::text FROM public.first_open_executions e
-        WHERE e.dispatch_kind = 'web_child' AND e.dispatch_outcome = 'acknowledged' AND e.dispatch_child_exit_at IS NULL) AS children,
-      (SELECT count(*)::text FROM public.first_open_executions e JOIN public.deployment_jobs j ON j.id = e.job_id
-        WHERE e.dispatch_started_at IS NOT NULL AND (e.dispatch_outcome IS NULL OR e.dispatch_outcome = 'unknown' OR
-          (e.dispatch_kind IS NULL AND e.dispatch_outcome = 'acknowledged' AND j.status NOT IN ('succeeded','canceled','dead_letter')))) AS ambiguous,
-      (SELECT count(*)::text FROM public.deployment_jobs WHERE status = 'running') AS running,
-      ((SELECT count(*) FROM public.payment_webhook_events WHERE processing_status = 'pending') +
-        (SELECT count(*) FROM public.payment_checkout_sessions WHERE status IN ('creating','open')
-          AND (expires_at IS NULL OR expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint)) +
-        (SELECT count(*) FROM public.subscription_purchase_orders WHERE status = 'checkout_pending'
-          AND (expires_at IS NULL OR expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint)))::text AS payments,
+      (${childCount})::text AS children,
+      (${ambiguousCount})::text AS ambiguous,
+      (${count('deployment_jobs', "WHERE status = 'running'")})::text AS running,
+      (${count('payment_webhook_events', "WHERE processing_status = 'pending'")} +
+        ${count('payment_checkout_sessions', "WHERE status IN ('creating','open') AND (expires_at IS NULL OR expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint)")} +
+        ${count('subscription_purchase_orders', "WHERE status = 'checkout_pending' AND (expires_at IS NULL OR expires_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint)")})::text AS payments,
       (SELECT count(*)::text FROM client WHERE state IS DISTINCT FROM 'idle') AS active,
       (SELECT count(*)::text FROM client) AS connected`)).rows, 'DELETION_DRAIN_DB_COUNTS');
     const { rows } = await client.query('SELECT datname AS name FROM pg_catalog.pg_database ORDER BY datname');
     await client.query('ROLLBACK');
-    return { ...counts, databaseNames: rows.map(row => row.name) };
+    return { ...counts, databaseNames: rows.map(row => row.name),
+      catalogTables: catalog.length, schemaState: complete ? 'initialized' : catalog.length === 0 ? 'empty' : 'partial' };
   } catch {
     throw new Error('DELETION_DRAIN_DB_READBACK');
   } finally {
@@ -404,7 +423,7 @@ export function createPlatformDeleteDrain({ config, scope, request, readDatabase
     let database = null;
     const dbs = records.filter(item => item.kind === names.databases && item.action !== 'retain');
     const pin = freeze.controlDatabase;
-    if (dbs.length > 0 || pin || actions.some(action => action.kind === 'service')) {
+    if (config.deletion.developmentRdsDeletion !== 'aws-only/v1' && (dbs.length > 0 || pin || actions.some(action => action.kind === 'service'))) {
       const row = dbs.find(item => item.physicalId === pin?.identifier || item.data?.identifier === pin?.identifier);
       const data = { ...row?.observation, ...row?.data };
       const approvedNames = data.databases?.filter(db => ['platform', 'tenant'].includes(db.owner)).map(db => db.name);

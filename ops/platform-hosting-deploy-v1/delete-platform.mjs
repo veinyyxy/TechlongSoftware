@@ -1,8 +1,9 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import {
-  errorCode, isEntryPoint, printCli, readAwsIdentity, requireState, runPlatformCli,
+  boundIdentity, errorCode, isEntryPoint, printCli, readAwsIdentity, requireState, runPlatformCli,
 } from './permanent-cli.mjs'
 import { configuredPlatformDeletion, OWNER_TAG, readPermanentTarget, targetOwnsStack } from './permanent-target.mjs'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 const actions = new Set(['delete', 'detach', 'retain', 'history', 'stack-member', 'remove-from-stack'])
 const ownership = new Set(['exclusive', 'shared-association', 'provider-history'])
@@ -17,26 +18,34 @@ function policyFor(config) {
   return mode === 'scoped' ? scopedPolicy : deletionPolicy
 }
 
-async function createDeletionAdapter({ config, scope, request, transport }) {
+async function createDeletionAdapter({ config, scope, request: cloudRequest, transport, materialJournal }) {
   const { createDeleteInventory } = await import('./platform-delete-inventory.mjs')
   const { createPlatformDeleteResources } = await import('./platform-delete-resources.mjs')
   const { createPlatformDeleteDrain } = await import('./platform-delete-drain.mjs')
   const { createPlatformDeleteAssets, supportsDeleteAsset } = await import('./platform-delete-assets.mjs')
   const { createPreparedFoundationDeletion } = await import('./platform-delete-prepared-foundation.mjs')
   const { inspectPermanentTenantStacks } = await import('./platform-delete-tenant-stacks.mjs')
-  const options = { config, scope, request, readDatabase: transport?.readDatabase, sleep: transport?.sleep, pause: transport?.sleep }
+  const material = config.materials ? await import('./platform-delete-materials.mjs') : null
+  const request = materialJournal ? material.journaledDeleteRequest(cloudRequest, materialJournal) : cloudRequest
+  if (material) boundIdentity(scope, await readAwsIdentity(request))
+  const discover = material && (previous => material.discoverMaterialDeletion(config, request, previous))
+  const initial = discover && await discover()
+  const runtimeConfig = initial ? { ...config, target: config.materials.target, foundationPreparation: config.materials.preparation,
+    deletion: initial.settings } : config
+  const options = { config: runtimeConfig, scope, request, readDatabase: transport?.readDatabase, sleep: transport?.sleep, pause: transport?.sleep }
   const resources = createPlatformDeleteResources(options)
   const assets = createPlatformDeleteAssets(options)
   const directKinds = new Set(['stack', 'stack-change', 'rds-instance', 'rds-snapshot', 'rds-automated-backup', 'rds-subnet-group', 'rds-parameter-group'])
   const supportsDirect = item => directKinds.has(item.kind) &&
     item.action === (item.kind === 'stack-change' ? 'remove-from-stack' : 'delete')
   const { inventory } = createDeleteInventory(options)
-  const target = config.target && readPermanentTarget(config.target)
-  requireState(!config.foundationPreparation || target, 'FOUNDATION_PREPARED_RECEIPT_SCOPE_MISMATCH')
-  const prepared = createPreparedFoundationDeletion({ receipt: config.foundationPreparation, target, request })
-  const protectedResource = target && configuredPlatformDeletion(config.target).isProtected
-  const shared = target && (await import('./permanent-target-cloud.mjs')).checkSharedDeletionResources
-  const inspectTenantStacks = target?.firstOpen && (() => inspectPermanentTenantStacks(request, target))
+  const target = initial?.target ?? (config.target && readPermanentTarget(config.target))
+  requireState(!runtimeConfig.foundationPreparation || target, 'FOUNDATION_PREPARED_RECEIPT_SCOPE_MISMATCH')
+  const prepared = createPreparedFoundationDeletion({ receipt: runtimeConfig.foundationPreparation, target, request,
+    creationEvidence: initial ? config.materials.created : undefined })
+  const protectedResource = !initial && target ? configuredPlatformDeletion(config.target).isProtected : undefined
+  const shared = !initial && target && (await import('./permanent-target-cloud.mjs')).checkSharedDeletionResources
+  const inspectTenantStacks = !initial && target?.firstOpen && (() => inspectPermanentTenantStacks(request, target))
   async function checkTargetOwnership() {
     let platformStack
     for (const claim of config.deletion.stacks) {
@@ -62,8 +71,11 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
   return {
     identity: () => readAwsIdentity(request),
     async inventory(query) {
-      const ownership = target ? await checkTargetOwnership() : null
-      const result = await inventory(prepared && query?.previousObjects ?
+      const fresh = discover && await discover(query?.previousObjects)
+      const ownership = shared ? await checkTargetOwnership() : null
+      if (fresh) runtimeConfig.deletion = fresh.settings
+      const readInventory = fresh ? createDeleteInventory(options).inventory : inventory
+      const result = await readInventory(prepared && query?.previousObjects ?
         { ...query, previousObjects: query.previousObjects.filter(item => !prepared.isPrepared(item)) } : query)
       if (ownership) {
         result.coverage.retainedShared = ownership.retainedShared
@@ -82,6 +94,15 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
         if (result.blockers.some(item => item.blocking !== false)) result.coverage.complete = false
       }
       if (prepared) await prepared.append(result, query?.previousObjects)
+      if (fresh) {
+        material.materialTenantGuard(result, fresh)
+        result.coverage.retainedMaterialReferences = material.materialRetainedReferences(config)
+        for (const row of result.objects) {
+          if (row.kind === 'listener-rule' && row.action !== 'retain') fresh.settings.freeze.routes.push({ ruleArn: row.physicalId })
+          if (row.kind === 'ecs-service' && row.action !== 'retain') fresh.settings.freeze.services.push({ serviceArn: row.physicalId,
+            clusterArn: row.data.clusterArn })
+        }
+      }
       for (const item of result.objects) {
         if (protectedResource?.(item.physicalId) && item.action !== 'retain' && !prepared?.isPrepared(item)) {
           result.blockers.push({ id: item.id, code: 'SHARED_RESOURCE_MUST_BE_RETAINED' })
@@ -92,7 +113,17 @@ async function createDeletionAdapter({ config, scope, request, transport }) {
       }
       return result
     },
-    ...(target && { checkTargetOwnership }),
+    ...(shared && { checkTargetOwnership }),
+    ...(material && { materialPreflight: true }),
+    ...(material && { async waitRelease(item, state, { waitInterface = false, submitted = false } = {}) {
+      const asynchronous = ['stack', 'stack-change', 'rds-instance', 'rds-automated-backup', 'rds-snapshot'].includes(item.kind)
+      for (let attempt = 0; attempt < 120 && (asynchronous && (state.state === 'pending' || submitted && state.state === 'present') ||
+        waitInterface && item.data?.providerRelease && state.state === 'present'); attempt++) {
+        await (transport?.sleep ?? sleep)(5000)
+        state = await observeObject(this, item)
+      }
+      return state
+    } }),
     ...(inspectTenantStacks && { inspectTenantStacks }),
     async observe(item) {
       if (prepared?.isPrepared(item)) return prepared.observe(item)
@@ -208,7 +239,7 @@ function independentOperator({ scope, config }) {
     Array.isArray(runtimePrincipalArns) &&
     runtimePrincipalArns.every(arn => typeof arn === 'string' && arn.startsWith(rolePrefix)),
   'DELETION_OPERATOR_CONFIGURATION_REQUIRED')
-  return (Boolean(config.target) || deployPrincipalArn !== scope.principalArn) && !runtimePrincipalArns.includes(scope.principalArn)
+  return (Boolean(config.target || config.materials) || deployPrincipalArn !== scope.principalArn) && !runtimePrincipalArns.includes(scope.principalArn)
 }
 
 async function planDeletion(context) {
@@ -387,9 +418,19 @@ async function applyDeletion(context, approved, effects) {
   state.stage = 'REMOVE_APPROVED_RESOURCES'
   for (const item of approved.objects) {
     if (nonWriting.has(item.action)) continue
-    const actual = await observeObject(adapter, item)
+    let actual = await observeObject(adapter, item)
+    if (adapter.waitRelease) actual = await adapter.waitRelease(item, actual)
     state.readback.set(item.id, actual)
     if (actual.state !== 'present') continue
+    if (adapter.waitRelease) {
+      for (const id of item.after) {
+        const dependency = approved.objects.find(row => row.id === id)
+        if (dependency?.data?.providerRelease && !terminal.has(state.readback.get(id)?.state)) {
+          const observed = await observeObject(adapter, dependency)
+          state.readback.set(id, await adapter.waitRelease(dependency, observed, { waitInterface: true }))
+        }
+      }
+    }
     if (!requiresDeletion || !item.after.every(id => terminal.has(state.readback.get(id)?.state))) {
       state.attempts.set(item.id, { status: 'PREREQUISITE_NOT_CLEARED' })
       continue
@@ -397,17 +438,20 @@ async function applyDeletion(context, approved, effects) {
     try {
       await adapter.remove(item, {
         approval: effects.approval, writeOnce: write, inventory: start.inventory, approvedInventory: approved,
-        verifyRetirementDatabase: adapter.verifyRetirementDatabase && (async target => {
+        verifyRetirementDatabase: !context.config.materials && adapter.verifyRetirementDatabase ? (async target => {
           const proof = await adapter.verifyRetirementDatabase(approved.drain, target)
           requireState(proof?.verified === true, 'RDS_FINAL_DRAIN_NOT_VERIFIED')
           state.retirementChecks.push({ id: target.id, ...proof })
-        }),
+        }) : undefined,
       })
       state.attempts.set(item.id, { status: 'SUBMITTED_OR_ALREADY_RECONCILED' })
     } catch (error) {
       state.attempts.set(item.id, { status: 'CHECK_BEFORE_RETRY', code: errorCode(error), ...(error.awsDiagnostic && { aws: error.awsDiagnostic }) })
     }
-    state.readback.set(item.id, await observeObject(adapter, item))
+    const result = await observeObject(adapter, item)
+    const submitted = state.attempts.get(item.id)?.status === 'SUBMITTED_OR_ALREADY_RECONCILED' ||
+      state.attempts.get(item.id)?.code === 'AWS_REQUEST_UNCONFIRMED'
+    state.readback.set(item.id, adapter.waitRelease ? await adapter.waitRelease(item, result, { submitted }) : result)
     // CloudFormation may delete the precise stack members preceding a later dependency.
     for (const member of approved.objects) {
       if (member.after.includes(item.id) && member.action === 'stack-member') {
@@ -443,10 +487,25 @@ export async function deletePlatformMain(argv = process.argv.slice(2), resourceO
     const { resourceRetirementMain } = await import('./resource-retirement.mjs')
     return resourceRetirementMain(argv.slice(1), resourceOptions)
   }
-  return runPlatformCli({
-    operation: 'delete', argv, createAdapter: createDeletionAdapter, plan: planDeletion, apply: applyDeletion,
+  const run = (args, options = {}) => runPlatformCli({
+    operation: 'delete', argv: args, createAdapter: context => createDeletionAdapter({ ...context, materialJournal: options.journalPath }),
+    plan: planDeletion, apply: applyDeletion,
     validateApproved: validateDeletionPlan,
-    async preflightApproved({ adapter }, approved) {
+    async preflightApproved({ adapter, scope }, approved) {
+      if (adapter.materialPreflight) {
+        // A resumed operation may find a service-side asynchronous delete still running.
+        for (const item of approved.objects) {
+          if (['stack', 'stack-change', 'rds-instance'].includes(item.kind)) {
+            const observed = await observeObject(adapter, item)
+            if (observed.state === 'pending') await adapter.waitRelease(item, observed)
+          }
+        }
+        const inventory = await adapter.inventory({ previousObjects: approved.objects })
+        const observations = await observeItems(adapter, approved.objects)
+        const issues = scopeIssues(captureObjects(inventory, scope), approved.objects, observations,
+          [...blockersFrom(inventory, approved.policy), ...unconfirmedTargets(approved.objects, observations)])
+        requireState(!issues.length, issues[0]?.code)
+      }
       if (adapter.inspectTenantStacks) {
         const { blockers } = await adapter.inspectTenantStacks()
         requireState(!blockers.length, blockers[0]?.code)
@@ -459,6 +518,37 @@ export async function deletePlatformMain(argv = process.argv.slice(2), resourceO
       }
     },
   })
+  if (argv.length === 1 && argv[0] === '--help') {
+    const legacy = await run(argv)
+    return { ...legacy, usage: [
+      'npm.cmd run foundation:delete -- <materials-directory> --profile <profile>',
+      'npm.cmd run foundation:delete -- <materials-directory> --profile <profile> --apply [--approve <sha256>]',
+      ...legacy.usage,
+    ] }
+  }
+  const first = ['plan', 'apply'].includes(argv[0]) ? argv[1] : argv[0]
+  if (first && !first.startsWith('--')) {
+    const { materialDeleteMain } = await import('./platform-delete-materials.mjs')
+    return materialDeleteMain(argv, run)
+  }
+  const configIndex = argv.indexOf('--config')
+  if (configIndex >= 0 && argv[configIndex + 1]) {
+    const { readFile } = await import('node:fs/promises')
+    const { basename, dirname, resolve } = await import('node:path')
+    const file = resolve(argv[configIndex + 1])
+    const raw = JSON.parse(await readFile(file, 'utf8'))
+    if (basename(file) === 'deploy.json' && raw.target && (raw.target.mode === 'install' || !argv.includes('--offline-adapter'))) {
+      const { materialDeleteMain } = await import('./platform-delete-materials.mjs')
+      const rest = argv.filter((value, index) => index !== configIndex && index !== configIndex + 1)
+      const mode = ['plan', 'apply'].includes(rest[0]) ? rest.shift() : 'plan'
+      return materialDeleteMain([mode, dirname(file), ...rest], run)
+    }
+    // Old hand-authored whole-platform scopes may include SaaS tenant assets.
+    // Keep their offline regression entry, but require material ownership
+    // discovery for real whole-platform retirement.
+    requireState(argv.includes('--offline-adapter'), 'DELETE_MATERIALS_DIRECTORY_REQUIRED')
+  }
+  return run(argv)
 }
 
 if (isEntryPoint(import.meta.url)) await printCli(() => deletePlatformMain())

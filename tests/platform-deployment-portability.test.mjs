@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
@@ -18,7 +18,8 @@ import { readFirstOpenEnvironment } from '../ops/platform-hosting-v1/first-open-
 import { sha256Hex } from '../lib/deployments/execution/hash.ts'
 import { validateConfigurationSchema } from '../lib/templates/validation.ts'
 import { createOfflineTransport, gatewayPolicy, modelControlBaselineTables } from './fixtures/platform-portable-aws.mjs'
-import { newMockState } from './fixtures/platform-foundation-prepare-aws.mjs'
+import { importDatabase, importHistoricalTables, importIncidentDatabase } from './fixtures/platform-control-import-db.mjs'
+import { newMockState, regionalCa } from './fixtures/platform-foundation-prepare-aws.mjs'
 import { pg16ReleaseConstraints } from './fixtures/pg16-release-directory.mjs'
 import { withPortableTenantRelease } from './fixtures/platform-portable-tenant-release.mjs'
 import { nativeControlTemplate } from './fixtures/separated-first-open-http.mjs'
@@ -123,8 +124,11 @@ async function scene(t) {
       assert.equal(expected, 0, stdout)
       return JSON.parse(stdout)
     } catch (error) {
+      if (expected === 77 && error.code === 77) return null
       if (error.code !== expected) {
-        const result = JSON.parse(error.stdout?.trim() || error.stderr?.trim() || 'null')
+        const output = error.stdout?.trim() || error.stderr?.trim() || 'null'
+        let result
+        try { result = JSON.parse(output) } catch { throw Error(file + ' ' + args[0] + ' exited ' + error.code + '\n' + output) }
         const facts = result?.manifest?.details ?? result
         throw new Error(`${file} ${args[0]} exited ${error.code} instead of ${expected}\n${JSON.stringify({
           code: facts?.code, outcome: facts?.outcome, blockers: facts?.blockers, remaining: facts?.remaining?.map(row =>
@@ -174,10 +178,10 @@ async function scene(t) {
     await save(deployment)
     return { file: built.output, target: config.target, receipt: config.foundationPreparation }
   }
-  const bootstrapMaterials = async () => {
+  const bootstrapMaterials = async ({ region = 'eu-west-1', domain = 'console.bootstrap.example.net', tenantDomain = 'bootstrap.example.net' } = {}) => {
     const folder = join(dir, 'four-input-materials')
-    const plan = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--region', 'eu-west-1',
-      '--domain', 'console.bootstrap.example.net', '--tenant-domain', 'bootstrap.example.net')
+    const plan = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--region', region,
+      '--domain', domain, '--tenant-domain', tenantDomain)
     assert.deepEqual(plan.issues, [])
     const ready = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--apply', '--approve', plan.approval)
     assert.equal(ready.outcome, 'FOUNDATION_PREPARE_READY')
@@ -236,7 +240,23 @@ async function scene(t) {
     state.environments[byName(key)].fault = fault
     await save(state)
   }
-  return { names, targets, byName, initial, read, save, materials, prepareMaterials, bootstrapMaterials, continueMaterials, plan, apply, fault, statePath }
+  const toolNpm = async (script, folder, args = [], expected = 0) => {
+    try {
+      const { stdout } = await exec(npm ? process.execPath : 'npm', [...(npm ? [npm] : []), 'run', '--silent', script, '--', folder,
+        '--offline-adapter', adapter, ...args], { cwd: root, windowsHide: true, env: { ...process.env, TECHLONG_PORTABILITY_TEST_STATE: statePath,
+        ...(script === 'foundation:import-data' && { TECHLONG_CONTROL_IMPORT_SOURCE_URL:'postgres://test_read:neon-fixture-secret@synthetic.neon.tech/neondb?sslmode=require' }) }, maxBuffer: 4 * 1024 * 1024 })
+      assert.equal(expected, 0, stdout)
+      return JSON.parse(stdout)
+    } catch (error) {
+      if (error.code !== expected) throw Error(`${script} exited ${error.code}: ${error.stdout || error.stderr || error.message}`)
+      if (expected === 77) return null
+      return JSON.parse(error.stdout?.trim() || error.stderr)
+    }
+  }
+  const controlNpm = (folder, args, expected) => toolNpm('foundation:control', folder, args, expected)
+  const initNpm = (folder, args, expected) => toolNpm('foundation:init', folder, args, expected)
+  const importNpm = (folder, args, expected) => toolNpm('foundation:import-data', folder, args, expected)
+  return { names, targets, byName, initial, read, save, materials, prepareMaterials, bootstrapMaterials, continueMaterials, plan, apply, fault, statePath, controlNpm, initNpm, importNpm, run, runNpm }
 }
 
 async function syntheticReceipt(raw, state) {
@@ -421,6 +441,1371 @@ test('the approved native RDS installation resumes after the default key appears
   assert.equal(creates.length, 2)
   assert.ok(creates.every(row => !Object.hasOwn(row.input, 'RoleARN')))
   assert.equal(cloud.calls.filter(row => row.operation === 'cloudformation:execute-change-set').length, 2)
+})
+
+test('approved 38+1 installation recovers purged change sets through exact original stack events and write intents', { timeout: 350_000 }, async t => {
+  const io = await scene(t)
+  const { file } = await io.bootstrapMaterials()
+  const approved = await io.plan(deploy, file)
+  assert.deepEqual(approved.manifest.details.foundation.stacks.map(stage => Object.keys(stage.target.Resources).length), [38, 1])
+  const beforeInstall = await io.read()
+  const environment = state => state.environments[io.byName('bootstrap')]
+  const cloudWrites = state => state.calls.filter(row => /^cloudformation:(create-change-set|execute-change-set|delete-stack)$/.test(row.operation))
+  const changes = (before, after) => cloudWrites(after).slice(cloudWrites(before).length)
+  const noDeletion = state => {
+    assert.equal(state.calls.filter(row => row.entry === 'delete' || row.operation === 'cloudformation:delete-stack').length, 0)
+  }
+  const assertOnlyCell = (before, after) => {
+    const rows = changes(before, after)
+    assert.deepEqual(rows.map(row => row.operation), ['cloudformation:create-change-set', 'cloudformation:execute-change-set'])
+    assert.equal(rows[0].input.StackName, approved.manifest.details.foundation.stacks[1].name)
+    assert.equal(rows[1].input.StackName, environment(after).stackIds.cell)
+    noDeletion(after)
+  }
+  const lockKey = 'platform#' + approved.manifest.scope.account + '#' + approved.manifest.scope.region + '#' + approved.manifest.scope.stackName
+  await io.fault('bootstrap', 'install-lost-execute-ack')
+  const interrupted = await io.apply(deploy, file, approved, 2)
+  assert.deepEqual([interrupted.outcome, interrupted.writes, interrupted.hold], ['RESULT_UNCONFIRMED', 2, true])
+  const platformFinished = await io.read()
+  assert.equal(environment(platformFinished).stacks.platform.status, 'CREATE_COMPLETE')
+  assert.equal(environment(platformFinished).stacks.cell, undefined)
+  assert.equal(platformFinished.locks[lockKey].state.S, 'PENDING')
+  const platformChangeId = environment(platformFinished).stacks.platform.changeSetId
+  const platformIntents = Object.entries(platformFinished.locks).filter(([key]) => key.startsWith(lockKey + '#intent#'))
+  assert.equal(platformIntents.length, 2)
+  const recoveredState = (faults = {}) => {
+    const state = structuredClone(platformFinished)
+    environment(state).fault = undefined
+    environment(state).installEvidenceFaults = { platform: faults }
+    return state
+  }
+  const nameMissing = recoveredState({ nameMissing: true })
+  await io.save(nameMissing)
+  const byArn = await io.apply(deploy, file, approved, 2)
+  assert.equal(byArn.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED')
+  assert.equal(byArn.writes, 2)
+  const arnState = await io.read()
+  const platformQueries = arnState.calls.slice(nameMissing.calls.length).filter(row =>
+    row.operation === 'cloudformation:describe-change-set' && row.input.StackName === environment(arnState).stackIds.platform)
+  assert.ok(platformQueries.length > 0 && platformQueries.every(row => row.input.ChangeSetName === platformChangeId))
+  assertOnlyCell(nameMissing, arnState)
+
+  const missing = recoveredState()
+  delete environment(missing).changes[platformChangeId]
+  await io.save(missing)
+  const resumed = await io.apply(deploy, file, approved, 2)
+  assert.equal(resumed.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED', JSON.stringify(resumed))
+  assert.equal(resumed.hold, false)
+  assert.equal(resumed.writes, 2)
+  assert.equal(resumed.completedStages?.find(item => item.side === 'platform').verification, 'STACK_EVENTS_AND_WRITE_INTENTS')
+  assert.deepEqual(resumed.completedStages.map(item => item.resources).sort((a,b) => a-b), [1,38])
+  const bothFinished = await io.read()
+  assertOnlyCell(missing, bothFinished)
+  assert.equal(bothFinished.locks[lockKey], undefined, 'successful recovery releases the original lock')
+  for (const [key, item] of platformIntents) assert.deepEqual(bothFinished.locks[key], item, 'original platform intent retained')
+  const cellChange = environment(bothFinished).stacks.cell.changeSetId
+  delete environment(bothFinished).changes[cellChange]
+  await io.save(bothFinished)
+  const replayed = await io.apply(deploy, file, approved, 2)
+  assert.equal(replayed.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED')
+  assert.equal(replayed.writes, 0)
+  assert.equal(replayed.hold, false)
+  assert.equal(changes(bothFinished, await io.read()).length, 0)
+  assert.equal((await io.read()).locks[lockKey], undefined)
+
+  const cellInterrupted = structuredClone(missing)
+  environment(cellInterrupted).fault = 'install-lost-cell-execute-ack'
+  await io.save(cellInterrupted)
+  const unfinished = await io.apply(deploy, file, approved, 2)
+  assert.deepEqual([unfinished.outcome, unfinished.writes, unfinished.hold], ['RESULT_UNCONFIRMED', 2, true])
+  const afterCell = await io.read()
+  assertOnlyCell(cellInterrupted, afterCell)
+  delete environment(afterCell).changes[environment(afterCell).stacks.cell.changeSetId]
+  environment(afterCell).fault = undefined
+  await io.save(afterCell)
+  const cellResumed = await io.apply(deploy, file, approved, 2)
+  assert.equal(cellResumed.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED')
+  assert.equal(cellResumed.writes, 0)
+  assert.equal(changes(afterCell, await io.read()).length, 0)
+  assert.equal((await io.read()).locks[lockKey], undefined)
+
+  const purgedImmediately = structuredClone(beforeInstall)
+  environment(purgedImmediately).installEvidenceFaults = { platform: { gone: true }, cell: { gone: true } }
+  await io.save(purgedImmediately)
+  const direct = await io.apply(deploy, file, approved, 2)
+  assert.equal(direct.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED')
+  assert.equal(direct.writes, 4)
+  assert.deepEqual(direct.completedStages.map(item => item.verification), ['STACK_EVENTS_AND_WRITE_INTENTS', 'STACK_EVENTS_AND_WRITE_INTENTS'])
+  t.diagnostic(JSON.stringify({ approvedSha256: approved.sha256, platformResources: 38, cellResources: 1,
+    resumedPlatformCreate: 0, resumedPlatformExecute: 0, resumedCellCreate: 1, resumedCellExecute: 1,
+    replayWrites: 0, cellRecoveryWrites: 0, lockReleased: true, automaticDeletion: 0 }))
+
+  const corruptions = [
+    ['foreign stack', state => { environment(state).stackIds.platform = environment(state).stackIds.platform.replace(/[^/]+$/, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') }, 'PLATFORM_PERMANENT_INSTALL_WRITE_INTENT_CHANGED'],
+    ['foreign change ARN', state => { environment(state).stacks.platform.changeSetId = platformChangeId.replace(/techlong-platform-[a-f0-9]{32}/, 'techlong-platform-' + 'a'.repeat(32)) }, 'PLATFORM_PERMANENT_INSTALL_CHANGE_SET_UNCONFIRMED'],
+    ['foreign change ID with same name', state => { environment(state).stacks.platform.changeSetId = platformChangeId.replace(/[^/]+$/, 'foreign-id') }, 'PLATFORM_PERMANENT_INSTALL_WRITE_INTENT_CHANGED'],
+    ['wrong token', state => { environment(state).stacks.platform.events[0].ClientRequestToken = 'foreign-execute' }, 'PLATFORM_PERMANENT_INSTALL_EXECUTION_TOKEN_UNCONFIRMED'],
+    ['changed Original', state => { environment(state).stacks.platform.template.Description = 'foreign original' }, 'PLATFORM_PERMANENT_APPROVED_INSTALL_READBACK_CHANGED'],
+    ['missing member', state => { environment(state).installEvidenceFaults.platform.missingResource = 'FirstOpenPostgresDatabase' }, 'PLATFORM_PERMANENT_APPROVED_INSTALL_RESOURCE_SET_CHANGED'],
+    ['extra member', state => { environment(state).installEvidenceFaults.platform.extraResource = true }, 'PLATFORM_PERMANENT_APPROVED_INSTALL_RESOURCE_SET_CHANGED'],
+    ['unfinished member', state => { environment(state).installEvidenceFaults.platform.incompleteResource = 'FirstOpenPostgresDatabase' }, 'PLATFORM_PERMANENT_STACK_RESOURCE_NOT_STABLE'],
+    ['wrong output binding', state => { environment(state).installEvidenceFaults.platform.wrongOutput = 'FirstOpenSharedS3GatewayId' }, 'PLATFORM_PERMANENT_APPROVED_INSTALL_OUTPUT_BINDING_CHANGED'],
+    ['missing write intent', state => { delete state.locks[platformIntents[1][0]] }, 'PLATFORM_PERMANENT_INSTALL_WRITE_INTENT_CHANGED'],
+    ['access denied', state => { environment(state).installEvidenceFaults.platform.changeReadError = 'AccessDeniedException' }, 'AccessDeniedException'],
+    ['network timeout', state => { environment(state).installEvidenceFaults.platform.changeReadError = 'AWS_REQUEST_UNCONFIRMED' }, 'AWS_REQUEST_UNCONFIRMED'],
+    ['creating', state => { environment(state).stacks.platform.status = 'CREATE_IN_PROGRESS' }, 'PLATFORM_PERMANENT_APPROVED_INSTALL_STACK_STATE'],
+    ['rollback', state => { environment(state).stacks.platform.status = 'ROLLBACK_COMPLETE' }, 'PLATFORM_PERMANENT_APPROVED_INSTALL_STACK_STATE'],
+  ]
+  for (const [label, corrupt, code] of corruptions) await t.test(label, async () => {
+    const state = structuredClone(missing)
+    corrupt(state)
+    await io.save(state)
+    const rejected = await io.apply(deploy, file, approved, 2)
+    assert.equal(rejected.code, code, JSON.stringify(rejected))
+    assert.equal(rejected.outcome, 'RESULT_UNCONFIRMED')
+    assert.equal(rejected.writes, 0)
+    assert.equal(rejected.stack.stackName, approved.manifest.details.foundation.stacks[0].name)
+    assert.ok(rejected.stack.changeSetName)
+    assert.ok(rejected.stack.api)
+    assert.equal(changes(state, await io.read()).length, 0)
+    noDeletion(await io.read())
+    if (['access denied', 'network timeout'].includes(label)) assert.equal(rejected.stack.awsErrorCode, code === 'AWS_REQUEST_UNCONFIRMED' ? code : 'AccessDeniedException')
+    if (label === 'rollback') assert.equal(rejected.originalPlanResumeAllowed, false)
+  })
+
+  await io.save(missing)
+  const wrongApproval = await io.apply(deploy, file, { ...approved, sha256: '0'.repeat(64) }, 2)
+  assert.equal(wrongApproval.code, 'APPROVED_PLAN_MISMATCH')
+  assert.equal((await io.read()).calls.length, missing.calls.length)
+
+  await io.save(beforeInstall)
+  await io.fault('bootstrap', 'install-lost-create-ack')
+  const pending = await io.apply(deploy, file, approved, 2)
+  assert.equal(pending.writes, 1)
+  const beforePending = await io.read()
+  environment(beforePending).fault = undefined
+  environment(beforePending).installEvidenceFaults = { platform: { pendingGone: true } }
+  await io.save(beforePending)
+  const refused = await io.apply(deploy, file, approved, 2)
+  assert.equal(refused.code, 'PLATFORM_PERMANENT_INSTALL_CHANGE_SET_UNCONFIRMED')
+  assert.equal(refused.stack.stackStatus, 'REVIEW_IN_PROGRESS')
+  assert.equal(refused.stack.awsErrorCode, 'ChangeSetNotFound')
+  assert.match(refused.resumeCommand, /deploy\.mjs apply/)
+  assert.equal(changes(beforePending, await io.read()).length, 0)
+  noDeletion(await io.read())
+  environment(beforePending).installEvidenceFaults = { platform: { pendingIncomplete: true } }
+  await io.save(beforePending)
+  const incomplete = await io.apply(deploy, file, approved, 2)
+  assert.equal(incomplete.code, 'PLATFORM_PERMANENT_CHANGE_SET_MISSING_REQUIRED_CHANGES')
+  assert.equal(incomplete.writes, 0)
+  assert.equal(changes(beforePending, await io.read()).length, 0)
+})
+
+async function controlHandoff(t, settings) {
+  const io = await scene(t)
+  const { file, target } = await io.bootstrapMaterials(settings)
+  const folder = dirname(file)
+  const foundation = await io.plan(deploy, file)
+  const ready = await io.apply(deploy, file, foundation, 2)
+  assert.equal(ready.outcome, 'ENVIRONMENT_READY_CONTROL_RECEIPT_REQUIRED')
+  assert.deepEqual([ready.stageCompleted, ready.deploymentCompleted, ready.nextStep], [true, false, 'foundation:control'])
+  assert.deepEqual(ready.completedStages.map(row => row.resources).sort((a,b) => a-b), [1,38])
+  await writeFile(join(folder, 'foundation.plan.json'), JSON.stringify(foundation.manifest))
+  await mkdir(join(folder, 'evidence'))
+  await writeFile(join(folder, 'evidence', basename(ready.evidence)), await readFile(ready.evidence))
+  const state = await io.read()
+  const environment = state.environments[io.byName('bootstrap')]
+  const masterArn = `arn:aws:secretsmanager:${target.region}:${target.account}:secret:rds!db-${environment.dbi}-abc001`
+  environment.controlFoundation = { secrets: {}, master: { ARN: masterArn, Name: 'rds!db-' + environment.dbi,
+    OwningService: 'rds', VersionIdsToStages: { [snapshotId(22)]: ['AWSCURRENT'] }, value: JSON.stringify({ username: 'techlongadmin', password: 'synthetic-master-credential-only-%@' }) } }
+  await io.save(state)
+  return { io, folder, target, state, environment, original: await readFile(file, 'utf8'), foundation }
+}
+
+test('foundation:control recovers the deployed 38+1 foundation, prepares fixed Secret pins and automatically hands off private initialization', { timeout: 350_000 }, async t => {
+  const { io, folder, target, state, environment, original, foundation } = await controlHandoff(t)
+  const configFile = join(folder, 'deploy-control.json')
+  const control = 'prepare-platform-control.mjs'
+  const missing = await io.plan(control, configFile, 2)
+  assert.equal(missing.code, 'CONTROL_CONFIG_NOT_FOUND')
+  assert.equal(missing.file, configFile)
+  assert.match(missing.solution, /foundation:control/)
+  const invalid = join(folder, 'invalid-control.json')
+  await writeFile(invalid, '{')
+  assert.equal((await io.plan(control, invalid, 2)).code, 'INVALID_JSON')
+  const empty = join(folder, 'missing-materials')
+  await mkdir(empty)
+  const absentMaterials = await io.controlNpm(empty, [], 2)
+  assert.equal(absentMaterials.issues.length, 5)
+  const preview = await io.controlNpm(folder)
+  assert.equal(preview.outcome, 'FOUNDATION_CONTROL_PLAN')
+  assert.equal(preview.source.approval, foundation.sha256)
+  assert.equal(preview.estimatedNewMonthlyBase, 0.8)
+  assert.deepEqual(Object.keys(preview.resources).sort(), ['stripe','web'])
+  assert.ok(Object.values(preview.resources).every(row => row.disposition === 'create'))
+  assert.equal(preview.master.arn, environment.controlFoundation.master.ARN)
+  const previewState = await io.read()
+  assert.equal(writes(previewState).length, writes(state).length)
+  assert.equal(previewState.calls.slice(state.calls.length).filter(row => row.operation === 'secretsmanager:get-secret-value').length, 0)
+  assert.equal(previewState.databaseReads, 0)
+  const staged = structuredClone(previewState)
+  const model = staged.environments[io.byName('bootstrap')].controlFoundation
+  model.loseSecretAck = preview.resources.web.name
+  model.failSecret = preview.resources.stripe.name
+  await io.save(staged)
+  const partial = await io.controlNpm(folder, ['--apply'], 2)
+  assert.equal(partial.code, 'AccessDeniedException')
+  const one = await io.read()
+  assert.equal(Object.keys(one.environments[io.byName('bootstrap')].controlFoundation.secrets).length, 1)
+  const retry = one.environments[io.byName('bootstrap')].controlFoundation
+  delete retry.failSecret
+  retry.losePolicyAck = true
+  await io.save(one)
+  const prepared = await io.controlNpm(folder, ['--apply'])
+  assert.equal(prepared.outcome, 'FOUNDATION_CONTROL_READY')
+  assert.equal(prepared.createdSecrets, 1)
+  assert.equal(prepared.policyWrites, 1)
+  assert.equal(prepared.databaseConnectivity, 'NOT_CHECKED')
+  const config = JSON.parse(await readFile(configFile, 'utf8'))
+  const raw = JSON.parse(await readFile(join(folder, 'target.json'), 'utf8'))
+  assert.equal(raw.mode, 'update')
+  assert.deepEqual(raw.stackIds, environment.stackIds)
+  assert.equal(raw.control.host, environment.host)
+  assert.deepEqual(config.target, raw)
+  assert.deepEqual(JSON.parse(await readFile(join(folder, 'deploy.json'), 'utf8')), config)
+  assert.equal(await readFile(join(folder, 'evidence', 'foundation-control-original-deploy.json'), 'utf8'), original)
+  assert.equal(config.controlPreparation.rds.resourceId, environment.dbi)
+  assert.match(config.controlPreparation.rds.kmsKeyArn, new RegExp(`^arn:aws:kms:${target.region}:${target.account}:key/`))
+  if (config.target.rds.kmsKeyArn) assert.equal(config.controlPreparation.rds.kmsKeyArn, config.target.rds.kmsKeyArn)
+  const created = await io.read()
+  const actual = created.environments[io.byName('bootstrap')]
+  assert.equal(Object.keys(actual.controlFoundation.secrets).length, 2)
+  assert.equal(created.calls.filter(row => row.operation === 'secretsmanager:create-secret' && row.input.Name === preview.resources.web.name).length, 1)
+  assert.equal(created.calls.filter(row => row.operation === 'iam:put-role-policy').length, 1)
+  const policy = actual.foundationBase.policies[target.roles.webExecution.split('/').at(-1)].TechlongPlatformFoundation
+  for (const pin of Object.values(raw.control.logins)) assert.ok(policy.Statement.some(row => [row.Action].flat().includes('secretsmanager:GetSecretValue') &&
+    [row.Resource].flat().includes(pin.arn) && row.Condition.StringEquals['secretsmanager:VersionId'] === pin.versionId))
+  assert.equal(policy.Statement.some(row => [row.Resource].flat().includes(environment.controlFoundation.master.ARN)), false)
+  const { loadDeleteMaterials } = await import('../ops/platform-hosting-deploy-v1/platform-delete-materials.mjs')
+  const deletion = await loadDeleteMaterials(folder)
+  assert.deepEqual(deletion.materials.target.stackIds, environment.stackIds)
+  assert.equal(new Set(deletion.materials.stages.map(stage => stage.approval + ':' + stage.side)).size, 2)
+  assert.equal(deletion.materials.stages.every(stage => stage.approval === foundation.sha256), true)
+  actual.controlFoundation.databaseFailure = 'ETIMEDOUT'
+  await io.save(created)
+  const unreachable = await io.plan(control, configFile, 2)
+  assert.equal(unreachable.code, 'CONTROL_DATABASE_PRIVATE_CONNECTION_FAILED')
+  const connected = await io.read()
+  connected.environments[io.byName('bootstrap')].controlFoundation.databaseFailure = '28P01'
+  await io.save(connected)
+  assert.equal((await io.plan(control, configFile, 2)).code, 'CONTROL_DATABASE_AUTHENTICATION_FAILED')
+  connected.environments[io.byName('bootstrap')].controlFoundation.databaseFailure = 'ERR_TLS_CERT_ALTNAME_INVALID'
+  await io.save(connected)
+  assert.equal((await io.plan(control, configFile, 2)).code, 'CONTROL_DATABASE_TLS_FAILED')
+  delete connected.environments[io.byName('bootstrap')].controlFoundation.databaseFailure
+  await io.save(connected)
+  const controlPlan = await io.plan(control, configFile)
+  assert.equal(controlPlan.manifest.details.catalog.mode, 'initialize')
+  const planArgs = ['plan', '--config', configFile, '--offline-adapter', adapter, '--out']
+  assert.equal((await io.run(control, [...planArgs, controlPlan.out], 2)).code, 'OUTPUT_EXISTS')
+  assert.equal((await io.run(control, [...planArgs, join(folder, 'absent-folder', 'control.plan.json')], 2)).code, 'OUTPUT_DIRECTORY_NOT_FOUND')
+  const initialized = await io.apply(control, configFile, controlPlan)
+  assert.equal(initialized.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', JSON.stringify(initialized))
+  assert.equal(initialized.controlReadinessFile, join(folder, 'control-readiness.json'))
+  const initializedState = await io.read()
+  assert.equal(initializedState.environments[io.byName('bootstrap')].controlSim.writes, 1)
+  const webValue = Object.values(actual.controlFoundation.secrets).find(secret => secret.ARN === raw.control.logins.web.arn).value
+  const webPassword = decodeURIComponent(new URL(JSON.parse(webValue).database_url).password)
+  const derived = createHmac('sha256', webPassword).update('techlong/control-acceptance/v1\0' + hash({ owner: readPermanentTarget(raw).owner,
+    nonce: config.controlPreparation.acceptanceNonce, instance: environment.dbi, webVersion: raw.control.logins.web.versionId })).digest('hex')
+  assert.equal(initializedState.environments[io.byName('bootstrap')].controlSim.session.tokenHash, createHash('sha256').update(derived).digest('hex'))
+  const built = await io.runNpm(folder, 'foundation:config', '--out', join(folder, 'web-stage.json'))
+  const generated = JSON.parse(await readFile(built.output, 'utf8'))
+  assert.equal(generated.controlPreparation.acceptanceNonce, config.controlPreparation.acceptanceNonce)
+  assert.equal(generated.controlReceipt.stackId, environment.stackIds.platform)
+  const priorWriteCount = writes(initializedState).length
+  assert.equal((await io.controlNpm(folder, ['--apply'])).createdSecrets, 0)
+  const reused = await io.controlNpm(folder)
+  assert.equal(reused.estimatedNewMonthlyBase, 0)
+  assert.equal(reused.databaseInitializationStatus, 'PREVIOUS_RECEIPT_VERIFIED')
+  assert.equal(reused.databaseConnectivity, 'NOT_CHECKED')
+  assert.ok(Object.values(reused.resources).every(row => row.disposition === 'reuse'))
+  assert.equal((await io.controlNpm(folder, ['--apply'])).createdSecrets, 0)
+  assert.equal(writes(await io.read()).length, priorWriteCount)
+  const expiredState = await io.read()
+  const expiredEnvironment = expiredState.environments[io.byName('bootstrap')]
+  expiredEnvironment.clock = expiredEnvironment.controlSim.session.expiresAt + 1000
+  await io.save(expiredState)
+  const renewalPlan = await io.plan([control, 'renew-session'], configFile)
+  assert.match(renewalPlan.manifest.details.acceptanceNonce, /^[a-f0-9]{64}$/)
+  const renewal = await io.apply([control, 'renew-session'], configFile, renewalPlan)
+  assert.equal(renewal.outcome, 'CONTROL_ACCEPTANCE_SESSION_RENEWED')
+  const renewedState = await io.read()
+  const renewedSession = renewedState.environments[io.byName('bootstrap')].controlSim.session
+  assert.equal(renewedSession.expiresAt - renewedSession.issuedAt, 4 * 60 * 60_000)
+  assert.notEqual(renewedSession.tokenHash, expiredEnvironment.controlSim.session.tokenHash)
+  const renewedReceipt = JSON.parse(await readFile(join(folder, 'control-readiness.json'), 'utf8'))
+  assert.equal(renewedReceipt.acceptanceNonce, renewalPlan.manifest.details.acceptanceNonce)
+  assert.deepEqual(renewedReceipt.record, initialized.controlReceipt.record)
+  const materialOutputs = await Promise.all(['target.json','deploy.json','deploy-control.json','foundation-control.plan.json','foundation-control.receipt.json','control-readiness.json'].map(name => readFile(join(folder,name),'utf8')))
+  for (const value of [...materialOutputs, JSON.stringify(preview), JSON.stringify(prepared), JSON.stringify(initialized)]) {
+    for (const secret of Object.values(actual.controlFoundation.secrets)) {
+      const secretValue = JSON.parse(secret.value).database_url
+      assert.ok(!value.includes(secretValue) && !value.includes(new URL(secretValue).password))
+    }
+    assert.ok(!value.includes('synthetic-master-credential-only') && !value.includes('saas_session=') && !value.includes(derived))
+  }
+  t.diagnostic(JSON.stringify({ foundation: readyCount(config), webSecretCreates: 1, stripeSecretCreates: 1, policyWrites: 1,
+    reusedFixedMonthly: reused.estimatedNewMonthlyBase, privateFailure: unreachable.code, databaseInitializationWrites: initialized.writes, logins: 2 }))
+})
+
+const readyCount = config => Object.keys(config.target.stackIds).length
+
+test('foundation:control supports a second account and rejects identity, version, and ownership conflicts before writes', { timeout: 200_000 }, async t => {
+  const { io, folder, target, environment } = await controlHandoff(t, { region: 'ca-central-1', domain: 'console.other.example.org', tenantDomain: 'other.example.org' })
+  const preview = await io.controlNpm(folder)
+  assert.equal(preview.scope.account, '402010193138')
+  assert.equal(preview.scope.region, 'ca-central-1')
+  const preflight = await io.read()
+  const targetFile = join(folder, 'target.json')
+  const originalTarget = await readFile(targetFile, 'utf8')
+  await writeFile(targetFile, JSON.stringify({ ...JSON.parse(originalTarget), region: 'eu-west-1' }))
+  assert.equal((await io.controlNpm(folder, ['--apply'], 2)).code, 'CONTROL_TARGET_SOURCE_MISMATCH')
+  await writeFile(targetFile, originalTarget)
+  const wrongStack = structuredClone(preflight)
+  wrongStack.environments[io.byName('bootstrap')].stackIds.platform = environment.stackIds.platform.replace(/[^/]+$/, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
+  await io.save(wrongStack)
+  assert.notEqual((await io.controlNpm(folder, ['--apply'], 2)).code, 'OPERATION_FAILED')
+  assert.equal(writes(await io.read()).length, writes(preflight).length)
+  const denied = structuredClone(preflight)
+  denied.environments[io.byName('bootstrap')].fault = 'identity'
+  await io.save(denied)
+  assert.equal((await io.controlNpm(folder, ['--apply'], 2)).code, 'PLATFORM_EXECUTION_IDENTITY_MISMATCH')
+  assert.equal(writes(await io.read()).length, writes(preflight).length)
+  await io.save(preflight)
+  const prepared = await io.controlNpm(folder, ['--apply'])
+  assert.equal(prepared.createdSecrets, 2)
+  assert.equal((await io.plan('prepare-platform-control.mjs', join(folder, 'deploy-control.json'))).manifest.details.catalog.mode, 'initialize')
+  const state = await io.read()
+  const secrets = state.environments[io.byName('bootstrap')].controlFoundation.secrets
+  const version = Object.values(secrets)[0]
+  version.VersionIdsToStages = { [snapshotId(99)]: ['AWSCURRENT'] }
+  await io.save(state)
+  const wrongVersion = await io.controlNpm(folder, [], 2)
+  assert.equal(wrongVersion.issues[0].code, 'CONTROL_SECRET_VERSION_MISMATCH')
+  assert.equal(writes(await io.read()).length, writes(state).length)
+  const recovered = await io.read()
+  const foreign = Object.values(recovered.environments[io.byName('bootstrap')].controlFoundation.secrets)[0]
+  foreign.Tags.find(row => row.Key === 'techlong:foundation-owner').Value = 'f'.repeat(64)
+  await io.save(recovered)
+  const wrongOwner = await io.controlNpm(folder, [], 2)
+  assert.equal(wrongOwner.issues[0].code, 'CONTROL_SECRET_OWNER_OR_PIN_CONFLICT')
+  assert.equal(writes(await io.read()).length, writes(recovered).length)
+  assert.equal(environment.stackIds.platform.includes(`:${target.region}:${target.account}:`), true)
+})
+
+async function privateInitScene(t, settings) {
+  const { io, folder, target } = await controlHandoff(t, settings)
+  await io.controlNpm(folder)
+  assert.equal((await io.controlNpm(folder, ['--apply'])).createdSecrets, 2)
+  const current = state => state.environments[io.byName('bootstrap')]
+  return { io, folder, target, current, config: join(folder, 'deploy-control.json') }
+}
+
+function verifyPrivateInitCleanup(state, environment) {
+  const temporary = environment.privateInit
+  for (const kind of ['roles','definitions','groups','rules']) assert.deepEqual(temporary[kind], {})
+  assert.ok(Object.values(temporary.tasks).every(task => task.lastStatus === 'STOPPED'))
+  assert.equal(Object.keys(state.locks).some(key => key.startsWith('control-init#') || key ===
+    Object.keys(state.locks).find(k => state.locks[k].state?.S === 'ACTIVE')), false)
+  assert.ok(!state.calls.some(call => /(?:delete-db-instance|delete-stack|delete-network-interface|detach-network-interface|create-service|create-cluster|create-nat-gateway)$/.test(call.operation)))
+}
+
+test('recover-acceptance resumes the exact pending Web plan without publishing Web again', { timeout: 330_000 }, async t => {
+  const { io, folder, target, current } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const readiness = join(folder, 'control-readiness.json')
+  const config = (await io.runNpm(folder, 'foundation:config', '--out', join(folder, 'deploy-web.json'))).output
+  const original = await io.read()
+  current(original).clock = current(original).controlSim.session.expiresAt + 1000
+  await io.save(original)
+  const approved = await io.plan(deploy, config)
+  const failed = await io.apply(deploy, config, approved, 2)
+  assert.equal(failed.stage, 'ACCEPTANCE')
+  assert.equal(failed.code, 'PLATFORM_PERMANENT_CONTROL_RECORD_READBACK')
+  assert.equal(failed.hold, true)
+  const evidence = dirname(failed.evidence)
+  const originals = await Promise.all([readiness, config, approved.out, failed.evidence].map(file => readFile(file, 'utf8')))
+  const key = `platform#${target.account}#${target.region}#${approved.manifest.scope.stackName}`
+  const resume = (status = 0, digest = approved.sha256) => io.run(deploy, ['recover-acceptance', '--config', config,
+    '--offline-adapter', adapter, '--plan', approved.out, '--approve', digest, '--evidence', evidence], status)
+  const pending = await io.read()
+  assert.equal(pending.locks[key].state.S, 'PENDING')
+  assert.equal(pending.locks[key].approval.S, approved.sha256)
+  const importJournal = join(folder, 'control-data-import.run.json')
+  assert.equal((await io.importNpm(folder, [], 2)).code, 'PLATFORM_OPERATION_IN_PROGRESS_OR_UNRESOLVED')
+  const blockedImport = JSON.parse(await readFile(importJournal, 'utf8'))
+  assert.deepEqual(blockedImport.phases.scan.state, {})
+  blockedImport.programSha256 = 'd'.repeat(64)
+  await writeFile(importJournal, JSON.stringify(blockedImport))
+  assert.equal((await resume(2, '1'.repeat(64))).code, 'APPROVED_PLAN_MISMATCH')
+  const drift = structuredClone(pending)
+  const container = current(drift).stacks.platform.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+  container.Image = container.Image.replace(/sha256:[a-f0-9]{64}$/, 'sha256:' + 'f'.repeat(64))
+  await io.save(drift)
+  assert.equal((await resume(2)).code, 'WEB_ACCEPTANCE_RECOVERY_RELEASE_CHANGED')
+  assert.equal(writes(await io.read()).length, writes(drift).length)
+  const other = structuredClone(pending)
+  other.locks[key].approval.S = '2'.repeat(64)
+  await io.save(other)
+  assert.equal((await resume(2)).code, 'WEB_ACCEPTANCE_RECOVERY_ORIGINAL_LOCK_REQUIRED')
+  assert.equal(writes(await io.read()).length, writes(other).length)
+  await io.save(pending)
+  const attempted = current(pending)
+  Object.assign(attempted.privateInit, { exitAfterRun: true, loseResult: true, definitionPending: true })
+  attempted.acceptanceReadbackDenied = true
+  await io.save(pending)
+  await resume(77)
+  const interrupted = await io.read()
+  assert.equal(interrupted.locks[key].state.S, 'ACTIVE')
+  assert.equal(current(interrupted).controlSim.writes, current(pending).controlSim.writes + 1)
+  const notVerified = await resume(2)
+  assert.equal(notVerified.code, 'PLATFORM_PERMANENT_CONTROL_RECORD_READBACK')
+  assert.equal(notVerified.lockReleased, false)
+  const held = await io.read()
+  assert.equal(held.locks[key].state.S, 'PENDING')
+  assert.equal(held.locks[key].approval.S, approved.sha256)
+  assert.equal(current(held).controlSim.writes, current(interrupted).controlSim.writes)
+  assert.deepEqual(current(held).controlSim.record, current(pending).controlSim.record)
+  delete current(held).acceptanceReadbackDenied
+  await io.save(held)
+  const done = await resume()
+  assert.equal(done.outcome, 'WEB_ACCEPTANCE_RECOVERED', JSON.stringify(done))
+  assert.equal(done.website.controlRecord, true)
+  assert.equal(done.webWrites, 0)
+  assert.equal(done.lockReleased, true)
+  assert.equal(done.cleanupComplete, false)
+  assert.ok(done.pending.length > 0 && done.pending.every(row => row.step === 'TASK_DEFINITION'))
+  assert.equal((await resume()).outcome, 'WEB_ACCEPTANCE_RECOVERED')
+  const recovered = await io.read()
+  assert.equal(recovered.locks[key], undefined)
+  const lateCalls = recovered.calls.slice(pending.calls.length)
+  assert.equal(lateCalls.filter(row => row.operation === 'ecs:run-task').length, 2)
+  assert.ok(!lateCalls.some(row => /^cloudformation:(create|execute|update|delete)-|^ecs:update-service$/.test(row.operation)))
+  assert.equal(current(recovered).controlSim.writes, current(interrupted).controlSim.writes)
+  assert.equal(current(recovered).controlSim.orderWrites, current(pending).controlSim.orderWrites)
+  assert.deepEqual(await Promise.all([readiness, config, approved.out, failed.evidence].map(file => readFile(file, 'utf8'))), originals)
+  const recoveredProof = await readFile(done.evidence, 'utf8')
+  assert.doesNotMatch(recoveredProof, /saas_session=|postgresql:\/\/|synthetic-master-credential-only/)
+  Object.assign(current(recovered).privateInit, { definitions: {}, definitionPending: false, loseResult: false })
+  await io.save(recovered)
+  assert.equal((await resume()).cleanupComplete, true)
+  const clean = await io.read()
+  verifyPrivateInitCleanup(clean, current(clean))
+  current(clean).importDb = importDatabase({ number: 2 })
+  await io.save(clean)
+  assert.equal((await io.importNpm(folder)).outcome, 'CONTROL_IMPORT_PLAN')
+  t.diagnostic('Same approval and lock; one session-only SQL commit; one read-only ambiguous-result recovery; failed HTTP retained lock; zero Web writes; import preview could acquire after acceptance.')
+})
+
+test('foundation:import-data restores stopped scan output through the UTF-8 CLI without new tasks', { timeout: 320_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder,['--apply'])
+  const ready = await io.read()
+  current(ready).importDb=importDatabase({number:4})
+  Object.assign(current(ready).privateInit,{ definitionPending:true, importCliFixture:true, importEmptyIntentOnce:true })
+  await io.save(ready)
+  const first=await io.importNpm(folder,[],2)
+  assert.equal(first.outcome,'CONTROL_IMPORT_CLEANUP_PENDING')
+  assert.equal(first.resultRecoveryStatus,'RETRY_READBACK')
+  assert.equal(first.rescanRequired,false)
+  const failure=first.pending.find(row=>row.step==='RESULT_READBACK')
+  assert.equal(failure.code,'CONTROL_IMPORT_AWS_JSON_INVALID')
+  assert.equal(failure.aws.operation,'dynamodb:get-item')
+  assert.equal(failure.aws.exitCode,0)
+  assert.equal(failure.aws.attempts,1)
+  assert.equal(failure.aws.transport,'EMPTY_STDOUT')
+  const file=join(folder,'control-data-import.run.json')
+  const legacy=JSON.parse(await readFile(file,'utf8'))
+  const phase=legacy.phases.scan
+  assert.equal(phase.state.exitCode,0)
+  assert.equal(phase.state.taskStopped,phase.state.run.id)
+  assert.equal(phase.state.secret.cleaned,true)
+  assert.equal(phase.state.captured,undefined)
+  assert.equal(legacy.previewApproval,undefined)
+  legacy.programSha256='a'.repeat(64)
+  // The previous CLI adapter did not record an output-specific transport code.
+  delete phase.pending.find(row=>row.step==='RESULT_READBACK').aws.transport
+  phase.state.pending=phase.pending
+  const original=JSON.stringify(legacy,null,2)
+  const retained=await io.read()
+  const ddb=phase.state.package.out
+  const keys=[...phase.state.package.parts,ddb['sql-plan'],ddb.result]
+  assert.ok(keys.every(key=>retained.locks[key]?.payload?.S))
+  assert.equal(retained.locks[ddb['sql-intent']],undefined)
+  assert.ok(retained.calls.slice(ready.calls.length).some(row=>row.operation==='dynamodb:get-item' && row.input.Key.operationKey.S===ddb['sql-intent']))
+  assert.equal(current(retained).privateInit.groups[phase.state.group.id],undefined)
+  const lock=Object.keys(retained.locks).find(key=>retained.locks[key].owner?.S===phase.owner)
+  assert.ok(lock)
+  const badResults=[
+    ['missing sql-plan',state=>delete state.locks[ddb['sql-plan']],'CONTROL_IMPORT_RESULT_MISSING'],
+    ['missing result',state=>delete state.locks[ddb.result],'CONTROL_IMPORT_RESULT_MISSING'],
+    ['invalid json',state=>{state.locks[ddb['sql-plan']].payload.S='{'} ,'CONTROL_IMPORT_RESULT_JSON_INVALID'],
+    ['wrong approval',state=>{const row=JSON.parse(state.locks[ddb.result].payload.S);row.approval='b'.repeat(64);state.locks[ddb.result].payload.S=JSON.stringify(row)},'CONTROL_IMPORT_RESULT_BINDING'],
+    ['wrong digest',state=>{const row=JSON.parse(state.locks[ddb.result].payload.S);row.value.approval='b'.repeat(64);state.locks[ddb.result].payload.S=JSON.stringify(row)},'CONTROL_IMPORT_RESULT_BINDING'],
+    ['over limit',state=>{state.locks[ddb.result].payload.S='中'.repeat(120001)},'CONTROL_IMPORT_RESULT_TOO_LARGE'],
+  ]
+  const assertNoNewResources=(state,before)=>{
+    const counts=Object.fromEntries(['ecs:run-task','secretsmanager:create-secret','iam:create-role','ec2:create-security-group']
+      .map(operation=>[operation,state.calls.slice(before.calls.length).filter(row=>row.operation===operation).length]))
+    assert.deepEqual(Object.values(counts),[0,0,0,0])
+    assert.equal(current(state).importDb.connections,current(before).importDb.connections)
+    assert.equal(state.databaseReads,before.databaseReads)
+    assert.equal(current(state).importDb.writes,0)
+    assert.equal(current(state).importDb.sourceWrites,0)
+    assert.equal(current(state).importDb.sqlCommits,0)
+    assert.deepEqual(current(state).controlSim,current(before).controlSim)
+    return { ...counts, databaseConnections:0, databaseWrites:0, databaseReinitializations:0 }
+  }
+  for (const [label,change,code] of badResults) await t.test(label,async()=>{
+    const state=structuredClone(retained)
+    change(state)
+    await io.save(state)
+    await writeFile(file,original)
+    const out=await io.importNpm(folder,[],2)
+    assert.equal(out.resultRecoveryStatus,'UNUSABLE')
+    assert.equal(out.rescanRequired,true)
+    assert.equal(out.canRepreview,false)
+    assert.equal(out.pending.find(row=>row.step==='RESULT_READBACK').code,code)
+    assert.doesNotMatch(out.next,/ --apply/)
+    const after=await io.read()
+    assertNoNewResources(after,state)
+    assert.ok(after.locks[lock])
+    assert.deepEqual(keys.map(key=>after.locks[key]),keys.map(key=>state.locks[key]))
+  })
+  const intact=structuredClone(retained)
+  const scan=JSON.parse(intact.locks[ddb['sql-plan']].payload.S)
+  const result=JSON.parse(intact.locks[ddb.result].payload.S)
+  const unicode='中文、日本語 — café العربية 😀 \\ " '.repeat(4200)
+  scan.value.inventory.specialData.encodingFixture=unicode
+  intact.locks[ddb['sql-plan']].payload.S=JSON.stringify(scan)
+  result.value.approval=hash(scan.value)
+  intact.locks[ddb.result].payload.S=JSON.stringify(result)
+  current(intact).privateInit.importReadFaults=['timeout','ProvisionedThroughputExceededException']
+  await io.save(intact)
+  await writeFile(file,original)
+  const restored=await io.importNpm(folder)
+  assert.equal(restored.outcome,'CONTROL_IMPORT_PLAN')
+  assert.equal(restored.batch,legacy.id)
+  assert.equal(restored.recoveredBatch.reusedScanResult,true)
+  assert.equal(restored.recoveredBatch.taskIdentityEvidence,'ECS_STOPPED')
+  assert.equal(restored.recoveredBatch.lockReleased,true)
+  assert.equal(restored.cleanupStatus,'TASK_DEFINITION_ASYNC')
+  assert.equal(restored.specialData.encodingFixture,unicode)
+  assert.equal(await readFile(restored.recoveredBatch.originalJournal,'utf8'),original)
+  const plan=JSON.parse(await readFile(restored.planFile,'utf8'))
+  assert.equal(hash(plan.manifest),restored.approval)
+  assert.equal(plan.manifest.programSha256,legacy.programSha256)
+  assert.notEqual(plan.manifest.applyProgramSha256,legacy.programSha256)
+  assert.deepEqual(plan.manifest.database,scan.value)
+  const after=await io.read()
+  const counts=assertNoNewResources(after,intact)
+  assert.equal(after.locks[lock],undefined)
+  assert.ok(keys.every(key=>after.locks[key]===undefined))
+  const recoveryCalls=after.calls.slice(intact.calls.length)
+  const readCalls=recoveryCalls.filter(row=>row.operation==='dynamodb:get-item' && row.input.Key.operationKey.S===ddb['sql-plan'])
+  assert.ok(readCalls.length>=3 && readCalls.every(row=>row.input.ConsistentRead))
+  assert.ok(recoveryCalls.some(row=>row.operation==='dynamodb:get-item' && row.input.Key.operationKey.S===ddb['sql-intent'] && row.input.ConsistentRead))
+  for (const key of [...keys,lock]) {
+    const deleted=recoveryCalls.findIndex(row=>row.operation==='dynamodb:delete-item' && row.input.Key.operationKey.S===key)
+    assert.ok(deleted>=0)
+    assert.ok(recoveryCalls.slice(deleted+1).some(row=>row.operation==='dynamodb:get-item' && row.input.Key.operationKey.S===key && row.input.ConsistentRead))
+  }
+  t.diagnostic(JSON.stringify({ recoveredBatch:legacy.id, ...counts, consistentPlanReads:readCalls.length,
+    resultPayloadBytes:Buffer.byteLength(intact.locks[ddb['sql-plan']].payload.S), absentSqlIntent:true,
+    independentDeletionReadbacks:keys.length+1, asyncDefinition:true, lockReleased:true }))
+  assert.equal((await io.importNpm(folder)).approval,restored.approval)
+  assertNoNewResources(await io.read(),after)
+  const applied=await io.importNpm(folder,['--apply'])
+  assert.equal(applied.outcome,'CONTROL_IMPORT_INDEPENDENTLY_VERIFIED')
+  assert.equal(current(await io.read()).importDb.sqlCommits,1)
+})
+
+test('foundation:import-data cleans the legacy failed scan before previewing with the fixed Neon TLS checks', { timeout: 320_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t,{region:'ca-central-1',domain:'console.import-cleanup.example.org',tenantDomain:'import-cleanup.example.org'})
+  await io.initNpm(folder)
+  await io.initNpm(folder,['--apply'])
+  const initialized = await io.read()
+  current(initialized).importDb = importDatabase({ number:2 })
+  current(initialized).importDb.tls.source.encrypted = false
+  Object.assign(current(initialized).privateInit, { definitionPending:true, groupDeleteFailures:['denied'] })
+  await io.save(initialized)
+  const failed = await io.importNpm(folder,[],2)
+  assert.equal(failed.outcome,'CONTROL_IMPORT_CLEANUP_PENDING')
+  assert.equal(failed.previewStatus,'FAILED')
+  assert.equal(failed.databaseFailure.code,'CONTROL_IMPORT_TLS_UNENCRYPTED')
+  assert.equal(failed.databaseFailure.side,'Neon')
+  assert.equal(failed.databaseFailure.clientEncrypted,false)
+  assert.equal(failed.cleanupStatus,'PENDING')
+  assert.doesNotMatch(failed.next,/ --apply/)
+  assert.equal(failed.pending[0].aws.providerCode,'UnauthorizedOperation')
+  assert.equal(failed.pending[0].aws.operation,'ec2:delete-security-group')
+  const file = join(folder,'control-data-import.run.json')
+  const old = JSON.parse(await readFile(file,'utf8'))
+  old.programSha256 = '0'.repeat(64)
+  delete old.deferredDefinitions
+  const phase = old.phases.scan
+  const sg = phase.state.group.id
+  assert.equal(failed.pending[0].aws.target.GroupId,sg)
+  assert.equal(phase.state.exitCode,2)
+  assert.equal(phase.state.taskStopped,phase.state.run.id)
+  assert.equal(phase.state.secret.cleaned,true)
+  assert.equal(phase.state.captured['sql-intent'],undefined)
+  assert.equal((await io.importNpm(folder,['--apply'],2)).code,'CONTROL_IMPORT_PREVIEW_REQUIRED')
+  Object.assign(phase.state.captured.result,{code:'CONTROL_IMPORT_CONNECTION_IDENTITY'})
+  delete phase.state.captured.result.database
+  phase.pending[0] = {step:'SECURITY_GROUP_ENI_PUBLIC_IPV4',code:'AWS_REQUEST_UNCONFIRMED',aws:{operation:'ec2:delete-security-group',target:{}}}
+  phase.state.pending = phase.pending
+  const legacy = JSON.stringify(old,null,2)
+  const pending = await io.read()
+  const tableLock = Object.entries(pending.locks).find(([key,row])=>key.startsWith('platform#') && row.owner?.S===phase.owner)?.[0]
+  assert.ok(tableLock)
+  assert.equal(pending.locks[tableLock].owner.S,phase.owner)
+  assert.equal(current(pending).importDb.sqlCommits,0)
+
+  const foreign = structuredClone(pending)
+  current(foreign).privateInit.groups[sg].OwnerId='000000000000'
+  await io.save(foreign)
+  await writeFile(file,legacy)
+  const rejected = await io.importNpm(folder,[],2)
+  assert.ok(rejected.pending.some(row=>row.code==='CONTROL_IMPORT_GROUP_OWNERSHIP'))
+  const foreignAfter = await io.read()
+  assert.ok(foreignAfter.locks[tableLock])
+  assert.ok(!foreignAfter.calls.slice(foreign.calls.length).some(row=>
+    ['ec2:delete-security-group','ecs:run-task'].includes(row.operation)))
+
+  for (const alreadyGone of [false,true]) {
+    const recoveredState = structuredClone(pending)
+    const provider = current(recoveredState).privateInit
+    const db = current(recoveredState).importDb
+    delete db.tls.source.encrypted
+    db.tls.source.backend = alreadyGone
+    provider.groupDeleteFailures = alreadyGone ? [] : ['dependency','lost-response']
+    if (alreadyGone) {
+      delete provider.groups[sg]
+      for (const [key,rule] of Object.entries(provider.rules)) if (rule.GroupId === sg) delete provider.rules[key]
+    }
+    await io.save(recoveredState)
+    await writeFile(file,legacy)
+    const fresh = await io.importNpm(folder)
+    assert.equal(fresh.outcome,'CONTROL_IMPORT_PLAN',JSON.stringify(fresh))
+    assert.equal(fresh.previewStatus,'SUCCESS')
+    assert.equal(fresh.cleanupStatus,'TASK_DEFINITION_ASYNC')
+    assert.match(fresh.next,/ --apply$/)
+    assert.equal(fresh.recoveredBatch.batch,old.id)
+    assert.equal(fresh.recoveredBatch.databaseFailure.code,'CONTROL_IMPORT_CONNECTION_IDENTITY')
+    assert.equal(fresh.recoveredBatch.originalCleanup[0].aws.target.GroupId,sg)
+    assert.equal(fresh.recoveredBatch.newTasksDuringCleanup,0)
+    assert.equal(fresh.recoveredBatch.lockReleased,true)
+    assert.equal(await readFile(fresh.recoveredBatch.originalJournal,'utf8'),legacy)
+    assert.equal(fresh.connections.source.databaseBackendTlsObserved,alreadyGone)
+    assert.equal(fresh.connections.source.serverIdentityVerified,true)
+    assert.equal(fresh.connections.target.databaseBackendTlsObserved,true)
+    const after = await io.read()
+    const calls = after.calls.slice(recoveredState.calls.length)
+    const launches = calls.filter(row=>row.operation==='ecs:run-task')
+    const release = calls.findIndex(row=>row.operation==='dynamodb:delete-item' && row.input.Key.operationKey.S===tableLock)
+    assert.equal(launches.length,1)
+    assert.notEqual(launches[0].input.startedBy,phase.state.run.definition.split('/').at(-1).split(':')[0])
+    assert.ok(release>=0 && release<calls.indexOf(launches[0]))
+    assert.equal(calls.filter(row=>row.operation==='ec2:delete-security-group' && row.input.GroupId===sg).length,alreadyGone?0:2)
+    assert.ok(calls.some(row=>row.operation==='ec2:describe-security-groups' && row.input.GroupIds?.[0]===sg))
+    assert.equal(calls.filter(row=>row.operation==='secretsmanager:create-secret').length,1)
+    assert.equal(after.locks[tableLock],undefined)
+    assert.equal(current(after).importDb.sqlCommits,0)
+    assert.deepEqual(current(after).controlSim,current(initialized).controlSim)
+  }
+  t.diagnostic('Legacy stopped batch archived byte-for-byte; lost DeleteSecurityGroup response, delayed managed ENI and already absent SG; old tasks=0, unlock precedes fresh preview, Neon backend TLS false and true accepted.')
+})
+
+test('foundation:import-data reports TLS and identity failures at the npm entry', { timeout: 300_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder,['--apply'])
+  const cases = [
+    ['source', { authorized:false }, 'CONTROL_IMPORT_TLS_CERTIFICATE', 'certificateAuthorized'],
+    ['source', { hostname:'other.neon.tech' }, 'CONTROL_IMPORT_TLS_HOSTNAME', 'serverIdentityVerified'],
+    ['source', { database:'foreign' }, 'CONTROL_IMPORT_NEON_DATABASE_NAME', 'databaseMatches'],
+    ['source', { login:'foreign' }, 'CONTROL_IMPORT_NEON_LOGIN', 'loginMatches'],
+    ['source', { readOnly:false }, 'CONTROL_IMPORT_NEON_TRANSACTION_READ_ONLY', 'readOnlyMatches'],
+    ['target', { backend:false }, 'CONTROL_IMPORT_RDS_BACKEND_TLS', 'databaseBackendTlsObserved'],
+    ['target', { hostname:'different.rds.amazonaws.com' }, 'CONTROL_IMPORT_TLS_HOSTNAME', 'serverIdentityVerified'],
+  ]
+  for (const [side, fault, code, field] of cases) await t.test(`${side} ${field}`, async () => {
+    const state=await io.read()
+    current(state).importDb=importDatabase({number:2})
+    Object.assign(current(state).importDb.tls[side],fault)
+    await io.save(state)
+    const result=await io.importNpm(folder,[],2)
+    assert.equal(result.databaseFailure.code,code,JSON.stringify(result))
+    assert.equal(result.databaseFailure.side,side==='source'?'Neon':'RDS')
+    assert.equal(result.databaseFailure[field],false)
+    assert.equal(result.previewStatus,'FAILED')
+    assert.equal(result.cleanupStatus,'COMPLETE')
+    assert.equal(result.canRepreview,true)
+    assert.doesNotMatch(result.next,/ --apply/)
+    assert.doesNotMatch(JSON.stringify(result),/neon-fixture-secret|postgresql?:\/\/|user0@example\.invalid/)
+    assert.equal(current(await io.read()).importDb.writes,0)
+  })
+  t.diagnostic('Seven CLI failures exposed the precise side and failed TLS or identity check; every case was read-only with its temporary resources released.')
+})
+
+test('foundation:import-data restores 38 incident rows and preserves RDS seed and acceptance data', { timeout: 280_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const ready = await io.read()
+  const receipt = JSON.parse(await readFile(join(folder,'control-readiness.json'),'utf8'))
+  current(ready).importDb = importIncidentDatabase(receipt.record)
+  const baseline = structuredClone(current(ready).importDb.target)
+  const init = structuredClone(current(ready).controlSim)
+  await io.save(ready)
+  const plan = await io.importNpm(folder)
+  assert.equal(plan.outcome,'CONTROL_IMPORT_PLAN',JSON.stringify(plan))
+  assert.deepEqual([plan.sourceRows,plan.insertRows,plan.reusedRows,plan.duplicateRows,plan.conflictRows,plan.excludedTables.length],[38,35,3,0,0,43])
+  assert.deepEqual(plan.blockers,[])
+  for (const [schema,tables] of Object.entries(importHistoricalTables)) for (const [name,count] of Object.entries(tables)) {
+    assert.ok(plan.excludedTables.some(row=>row.table===`${schema}.${name}` && row.sourceRows===count && row.reason))
+  }
+  const counts = Object.fromEntries(Object.entries(plan.tables).filter(([key])=>key.startsWith('public.') && !plan.tables[key].reason)
+    .map(([key,row])=>[key.slice(7),[row.sourceRows,row.insertRows,row.reusedRows]]))
+  assert.deepEqual(counts,{ users:[6,6,0],products:[1,0,1],app_instance_templates:[4,3,1],app_instance_template_versions:[3,2,1],
+    plans:[3,3,0],workspaces:[7,7,0],workspace_members:[7,7,0],subscriptions:[3,3,0],payment_records:[2,2,0],
+    subscription_purchase_orders:[2,2,0] })
+  for (const name of ['products','app_instance_templates','app_instance_template_versions']) {
+    assert.equal(plan.tables['public.'+name].reuseReason,'RDS_INITIALIZED_DEFAULT_CATALOG')
+    assert.equal(plan.reusedSha256[name],hash(baseline[name][0]))
+  }
+  const before = await io.read()
+  assert.equal(current(before).importDb.historicalCountReads,43)
+  current(before).importDb.loseCommit = true
+  await io.save(before)
+  const result = await io.importNpm(folder,['--apply'])
+  assert.equal(result.outcome,'CONTROL_IMPORT_INDEPENDENTLY_VERIFIED',JSON.stringify(result))
+  assert.deepEqual([result.insertRows,result.reusedRows,result.conflictRows],[35,3,0])
+  assert.deepEqual(result.readback.reusedSha256,plan.reusedSha256)
+  assert.equal(result.readback.acceptanceSha256,plan.acceptanceSha256)
+  const after = await io.read()
+  const done = current(after)
+  assert.equal(done.importDb.sqlCommits,1)
+  assert.equal(done.importDb.sourceWrites,0)
+  assert.ok(done.importDb.acceptanceReadbacksAfterCommit>=1)
+  assert.deepEqual(done.controlSim,init)
+  for (const [name,rows] of Object.entries(baseline)) assert.deepEqual(done.importDb.target[name].slice(0,rows.length),rows)
+  assert.equal(done.importDb.target.plans.find(row=>row.id==='plan-0').template_version_id,baseline.app_instance_template_versions[0].id)
+  assert.equal(done.importDb.target.deployment_jobs?.length ?? 0,0)
+  for (const name of ['control-data-import.plan.json','control-data-import.run.json']) {
+    assert.doesNotMatch(await readFile(join(folder,name),'utf8'),/fixture-must-not-emit|fixture@acceptance\.invalid|"theme":"classic"/)
+  }
+  verifyPrivateInitCleanup(after,done)
+  await io.importNpm(folder,['--apply'])
+  assert.equal(current(await io.read()).importDb.sqlCommits,1)
+  const repeat = await io.importNpm(folder)
+  assert.deepEqual([repeat.insertRows,repeat.duplicateRows,repeat.reusedRows],[0,35,3])
+  t.diagnostic(JSON.stringify({ tables:counts, reusedRecordsUnchanged:3, acceptanceRowsUnchanged:7, cloudTemporaryResourcesClean:true }))
+})
+
+test('foundation:import-data requires a new policy preview and rejects catalog and acceptance drift', { timeout: 360_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const receipt=JSON.parse(await readFile(join(folder,'control-readiness.json'),'utf8'))
+  const initial=await io.read()
+  const effects=[
+    ['wrong template product',db=>{db.source.app_instance_templates[0].product_id='another-product'},'public.app_instance_templates','TARGET_ROWS_CONFLICT'],
+    ['wrong version template',db=>{db.target.app_instance_template_versions[0].template_id='template-extra-1'},'public.app_instance_template_versions','TARGET_ROWS_CONFLICT'],
+    ['incompatible version',db=>{db.source.app_instance_template_versions[0].version=2},'public.app_instance_template_versions','TARGET_ROWS_CONFLICT'],
+    ['non-default ID collision',db=>{db.target.users.push({...db.source.users[0],name:'Existing different user'})},'public.users','TARGET_ROWS_CONFLICT'],
+    ['natural key collision',db=>{db.target.users.push({...db.source.users[0],id:'another-user'})},'public.users','TARGET_ROWS_CONFLICT'],
+    ['new table in historical schema',db=>{db.sourceHistory.t41_neon_b7400f56b97e406b85f0af60791a09b6.extra_business=1},
+      't41_neon_b7400f56b97e406b85f0af60791a09b6.extra_business','UNKNOWN_TABLE'],
+  ]
+  for (const [label,mutate,table,reason] of effects) await t.test(label,async()=>{
+    const state=await io.read()
+    const db=importIncidentDatabase(receipt.record)
+    mutate(db)
+    current(state).importDb=db
+    await io.save(state)
+    const blocked=await io.importNpm(folder,[],2)
+    assert.ok(blocked.blockers.some(row=>row.table===table && row.reason===reason),JSON.stringify(blocked.blockers))
+    const after=await io.read()
+    assert.equal(current(after).importDb.writes,0)
+    assert.deepEqual(current(after).importDb.target,db.target)
+    verifyPrivateInitCleanup(after,current(after))
+  })
+  const last=await io.read()
+  current(last).importDb=importIncidentDatabase(receipt.record)
+  await io.save(last)
+  const review=await io.importNpm(folder)
+  const planPath=join(folder,'control-data-import.plan.json'), journalPath=join(folder,'control-data-import.run.json')
+  const old=JSON.parse(await readFile(planPath,'utf8')), journal=JSON.parse(await readFile(journalPath,'utf8'))
+  const database=old.manifest.database
+  delete database.policyRevision
+  old.approval=hash(old.manifest)
+  journal.previewApproval=old.approval
+  journal.phases.scan.state.captured['sql-plan']=database
+  journal.phases.scan.state.captured.result.approval=hash(database)
+  const original=JSON.stringify(old,null,2)+'\n'
+  const oldEvidence=join(folder,'evidence',`control-data-import-${old.approval}-plan.json`)
+  await writeFile(planPath,original)
+  await writeFile(oldEvidence,original)
+  await writeFile(journalPath,JSON.stringify(journal))
+  const stale=await io.importNpm(folder,['--apply'],2)
+  assert.equal(stale.code,'CONTROL_IMPORT_PREVIEW_POLICY_CHANGED')
+  const refreshed=await io.importNpm(folder)
+  assert.notEqual(refreshed.batch,review.batch)
+  assert.equal(refreshed.insertRows,35)
+  assert.equal(await readFile(oldEvidence,'utf8'),original)
+  const changed=await io.read()
+  current(changed).importDb.target.app_instance_template_versions[0].default_configuration='{"theme":"warm"}'
+  await io.save(changed)
+  const drift=await io.importNpm(folder,['--apply'],2)
+  assert.equal(drift.code,'CONTROL_IMPORT_REUSED_CATALOG_CHANGED',JSON.stringify(drift))
+  const end=await io.read()
+  assert.equal(current(end).importDb.sqlCommits,0)
+  assert.equal(current(end).importDb.writes,0)
+  assert.deepEqual(current(end).controlSim,current(initial).controlSim)
+  verifyPrivateInitCleanup(end,current(end))
+  await io.importNpm(folder)
+  const acceptanceDrift=await io.read()
+  current(acceptanceDrift).importDb.target.workspaces[0].name='Changed outside import'
+  await io.save(acceptanceDrift)
+  const rejected=await io.importNpm(folder,['--apply'],2)
+  assert.equal(rejected.code,'CONTROL_IMPORT_ACCEPTANCE_CHANGED',JSON.stringify(rejected))
+  const verified=await io.read()
+  assert.equal(current(verified).importDb.writes,0)
+  assert.equal(current(verified).importDb.target.workspaces[0].name,'Changed outside import')
+  verifyPrivateInitCleanup(verified,current(verified))
+})
+
+test('foundation:import-data sends only an approved Neon snapshot projection through scoped temporary tasks', { timeout: 280_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const init = await io.read()
+  const db = current(init)
+  const setup = structuredClone(db.controlSim)
+  db.importDb = importDatabase()
+  db.privateInit.definitionPending = true
+  await io.save(init)
+  const plan = await io.importNpm(folder)
+  assert.equal(plan.outcome, 'CONTROL_IMPORT_PLAN',JSON.stringify(plan))
+  assert.equal(plan.tables['public.users'].sourceRows,5011)
+  assert.equal(plan.tables['public.users'].targetRows,1)
+  assert.equal(plan.tables['public.users'].insertRows,5011)
+  assert.equal(plan.tables['public.user_credentials'].reason,'PROTECTED_OPERATIONAL_DATA')
+  assert.equal(plan.tables['public.deployment_jobs'].insertRows,0)
+  assert.deepEqual(plan.blockers,[])
+  assert.equal(plan.cleanupComplete,false)
+  assert.deepEqual(plan.pending.map(row=>row.step),['TASK_DEFINITION'])
+  assert.equal(plan.connections.source.databaseBackendTlsObserved,false)
+  const before = await io.read()
+  assert.equal(current(before).importDb.writes,0)
+  assert.deepEqual(current(before).privateInit.importSecrets,{})
+  assert.equal(before.databaseReads,init.databaseReads)
+  current(before).importDb.loseCommit = true
+  current(before).privateInit.loseImportResult = true
+  await io.save(before)
+  const loaded = await io.importNpm(folder,['--apply'])
+  assert.equal(loaded.outcome,'CONTROL_IMPORT_INDEPENDENTLY_VERIFIED',JSON.stringify(loaded))
+  assert.equal(loaded.databaseVerified,true)
+  assert.equal(loaded.cleanupComplete,false)
+  assert.equal(loaded.tasks,3)
+  const after = await io.read()
+  const done = current(after)
+  assert.equal(done.importDb.sqlCommits,1)
+  assert.equal(done.importDb.sourceWrites,0)
+  assert.ok(done.importDb.pages >= 18)
+  assert.equal(done.importDb.target.users.length,5012)
+  assert.equal(done.importDb.target.users[0].id,'protected-fixture')
+  assert.equal(done.importDb.target.users[1].is_platform_admin,0)
+  assert.equal(done.importDb.target.subscription_purchase_orders[0].status,'canceled')
+  assert.equal(done.importDb.target.subscription_purchase_orders[0].provider,'manual')
+  assert.equal(done.importDb.target.subscription_purchase_orders[0].provider_session_id,null)
+  assert.equal(done.importDb.target.deployment_jobs?.length ?? 0,0)
+  assert.equal(done.importDb.target.user_credentials?.length ?? 0,0)
+  assert.deepEqual(done.controlSim,setup)
+  assert.equal(after.databaseReads,init.databaseReads)
+  assert.deepEqual(done.privateInit.importSecrets,{})
+  assert.ok(!Object.keys(after.locks).some(key=>key.startsWith('control-init#') || after.locks[key].state?.S==='ACTIVE'))
+  for (const name of ['control-data-import.plan.json','control-data-import.run.json']) {
+    const local=await readFile(join(folder,name),'utf8')
+    assert.ok(!local.includes('neon-fixture-secret')&&!local.includes('user0@example.invalid')&&!local.includes('postgres://'))
+  }
+  done.privateInit.definitions = {}
+  done.privateInit.definitionPending = false
+  await io.save(after)
+  assert.equal((await io.importNpm(folder,['--apply'])).cleanupComplete,true)
+  const repeated = await io.read()
+  assert.equal(current(repeated).importDb.sqlCommits,1)
+  assert.equal(current(repeated).importDb.writes,done.importDb.writes)
+  assert.equal(repeated.calls.filter(row=>row.operation==='ecs:run-task').length,after.calls.filter(row=>row.operation==='ecs:run-task').length)
+  verifyPrivateInitCleanup(repeated,current(repeated))
+  const fresh=await io.importNpm(folder)
+  assert.equal(fresh.tables['public.users'].insertRows,0)
+  assert.equal(fresh.tables['public.users'].duplicateRows,5011)
+  assert.equal((await io.importNpm(folder,['--apply'])).outcome,'CONTROL_IMPORT_ALREADY_PRESENT')
+  const sameData = await io.read()
+  assert.equal(current(sameData).importDb.writes,done.importDb.writes)
+  verifyPrivateInitCleanup(sameData,current(sameData))
+  t.diagnostic('5,011 users, 10 business tables; 1 SQL commit; lost SQL and task acknowledgement recovered by one strictly read-only task; same-plan repeat starts=0; new preview detects 5,011 duplicates and zero inserts')
+})
+
+test('foundation:import-data blocks drift and conflicts, rolls back and resumes a killed operator', { timeout: 300_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t,{region:'ca-central-1',domain:'data.fargate.example.org',tenantDomain:'fargate.example.org'})
+  await io.initNpm(folder)
+  await io.initNpm(folder,['--apply'])
+  const prepared = await io.read()
+  current(prepared).importDb = importDatabase({number:2})
+  await io.save(prepared)
+  for (const fault of ['identity','wrong-rds-vpc','wrong-rds-id']) {
+    await io.fault('bootstrap',fault)
+    const blocked=await io.importNpm(folder,[],2)
+    assert.equal(blocked.outcome,'CONTROL_IMPORT_STOPPED',JSON.stringify(blocked))
+    assert.equal(writes(await io.read()).length,writes(prepared).length)
+  }
+  await io.fault('bootstrap',undefined)
+  const wrongDatabase=await io.read()
+  current(wrongDatabase).importDb.wrongCa=true
+  await io.save(wrongDatabase)
+  const wrongCa=await io.importNpm(folder,[],2)
+  assert.equal(wrongCa.databaseFailure.side,'RDS')
+  assert.equal(wrongCa.databaseFailure.phase,'TARGET_CA')
+  const wrongCaState=await io.read()
+  delete current(wrongCaState).importDb.wrongCa
+  current(wrongCaState).importDb.wrongOid=true
+  await io.save(wrongCaState)
+  const wrongReceipt=await io.importNpm(folder,[],2)
+  assert.equal(wrongReceipt.code,'CONTROL_IMPORT_RDS_DATABASE_OID',JSON.stringify(wrongReceipt))
+  assert.equal(wrongReceipt.databaseFailure.databaseOidMatches,false)
+  assert.equal(wrongReceipt.cleanupComplete,true)
+  const changed=await io.read()
+  delete current(changed).importDb.wrongOid
+  Object.assign(current(changed).importDb,{unknown:true,unknownTrigger:true})
+  current(changed).importDb.target.users.push({id:'different',email:'user0@example.invalid'})
+  await io.save(changed)
+  const blocked=await io.importNpm(folder,[],2)
+  assert.equal(blocked.outcome,'CONTROL_IMPORT_PREVIEW_BLOCKED',JSON.stringify(blocked))
+  assert.equal(blocked.tables['public.users'].conflictRows,1)
+  assert.ok(blocked.blockers.some(row=>row.reason==='UNKNOWN_TABLE'))
+  assert.ok(blocked.blockers.some(row=>row.reason==='UNREVIEWED_TRIGGER'))
+  assert.equal((await io.importNpm(folder,['--apply'],2)).code,'CONTROL_IMPORT_PREVIEW_BLOCKED')
+  const tidy=await io.read()
+  delete current(tidy).importDb.unknown
+  delete current(tidy).importDb.unknownTrigger
+  current(tidy).importDb.target.users.pop()
+  await io.save(tidy)
+  await io.importNpm(folder)
+  const fail=await io.read()
+  current(fail).importDb.failTable='plans'
+  await io.save(fail)
+  const rollback=await io.importNpm(folder,['--apply'],2)
+  assert.equal(rollback.rollbackConfirmed,true,JSON.stringify(rollback))
+  const rolledBack = await io.read()
+  assert.equal(current(rolledBack).importDb.sqlCommits,0)
+  assert.equal(current(rolledBack).importDb.target.users.length,1)
+  delete current(rolledBack).importDb.failTable
+  await io.save(rolledBack)
+  await io.importNpm(folder)
+  const interrupted=await io.read()
+  current(interrupted).privateInit.exitAfterRun=true
+  current(interrupted).importDb.failReadsAfterCommit=2
+  await io.save(interrupted)
+  await io.importNpm(folder,['--apply'],77)
+  const unknown=await io.read()
+  assert.equal(current(unknown).importDb.sqlCommits,1)
+  const wrongCommand=await io.importNpm(folder,[],2)
+  assert.equal(wrongCommand.code,'CONTROL_IMPORT_PREVIOUS_BATCH_PENDING')
+  assert.match(wrongCommand.next,/ --apply$/)
+  const uncertain=await io.importNpm(folder,['--apply'],2)
+  assert.equal(uncertain.outcome,'CONTROL_IMPORT_COMMIT_UNCONFIRMED',JSON.stringify(uncertain))
+  assert.equal(uncertain.databaseVerified,false)
+  assert.equal(uncertain.cleanupComplete,true)
+  const final=await io.read()
+  assert.equal(current(final).importDb.sqlCommits,1)
+  assert.equal(current(final).importDb.writes,current(unknown).importDb.writes)
+  assert.equal(final.calls.filter(row=>row.operation==='ecs:run-task').length,unknown.calls.filter(row=>row.operation==='ecs:run-task').length+1)
+  verifyPrivateInitCleanup(final,current(final))
+  assert.equal((await io.importNpm(folder,['--apply'],2)).outcome,'CONTROL_IMPORT_COMMIT_UNCONFIRMED')
+  assert.equal((await io.read()).calls.filter(row=>row.operation==='ecs:run-task').length,final.calls.filter(row=>row.operation==='ecs:run-task').length)
+  t.diagnostic('Wrong account/VPC/RDS rejected before AWS writes; wrong database OID rejected before SQL writes; unknown tables, triggers and duplicate natural keys stop apply; failed INSERT rolls back; killed operator resumes without a second SQL write; failed readback remains unconfirmed')
+})
+
+test('foundation:init from PowerShell materials recovers a lost start and committed result with only read-only SQL recovery', { timeout: 200_000 }, async t => {
+  const { io, folder, target, current, config } = await privateInitScene(t)
+  const unavailable = await io.read()
+  current(unavailable).controlFoundation.databaseFailure = 'ETIMEDOUT'
+  await io.save(unavailable)
+  assert.equal((await io.plan('prepare-platform-control.mjs', config, 2)).code, 'CONTROL_DATABASE_PRIVATE_CONNECTION_FAILED')
+  const before = await io.read()
+  const plan = await io.initNpm(folder)
+  assert.equal(plan.outcome, 'CONTROL_INIT_PLAN')
+  assert.equal(plan.plan.databaseState, 'AWAITING_PRIVATE_READ_ONLY_CATALOG')
+  assert.equal(plan.plan.live.vpc, target.network.vpcId)
+  assert.equal(plan.plan.live.subnets.length, 2)
+  assert.equal(plan.plan.live.pins.length, 4)
+  assert.equal(plan.plan.cost.addedFixedMonthlyAfterCleanup, 0)
+  const preview = await io.read()
+  assert.equal(preview.databaseReads, before.databaseReads)
+  assert.equal(writes(preview).length, writes(before).length)
+  const env = current(preview)
+  delete env.controlFoundation.databaseFailure
+  Object.assign(env.privateInit, { loseRunAck: true, loseResult: true, eniDelay: 3 })
+  await io.save(preview)
+  const result = await io.initNpm(folder, ['--apply'])
+  assert.equal(result.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', JSON.stringify(result))
+  assert.equal(result.temporaryTaskAttempts, 2)
+  assert.equal(result.cleanupComplete, true)
+  assert.deepEqual(result.release, { image: plan.plan.live.image, sourceCommit: 'b'.repeat(40) })
+  assert.equal(result.releaseReadback, false)
+  const finished = await io.read()
+  const initialized = current(finished)
+  assert.equal(initialized.controlSim.writes, 1)
+  assert.equal(initialized.controlSim.ledger.length, 14)
+  assert.equal(finished.calls.filter(row => row.operation === 'ecs:run-task').length, 2)
+  verifyPrivateInitCleanup(finished, initialized)
+  const webPath = join(folder, 'deploy-web.json')
+  const generated = await io.runNpm(folder, 'foundation:config', '--out', webPath)
+  assert.equal(generated.awsRequests, 0)
+  assert.deepEqual(JSON.parse(await readFile(webPath, 'utf8')).target.release, result.release)
+  assert.ok((await io.plan(deploy, webPath)).manifest.details.web)
+  for (const file of ['foundation-init.plan.json','control.plan.json','control-readiness.json']) {
+    const contents = await readFile(join(folder, file), 'utf8')
+    assert.ok(!contents.includes('synthetic-master-credential-only') && !contents.includes('postgresql://') && !contents.includes('saas_session='))
+  }
+  const beforeRepeat = await io.read()
+  assert.equal((await io.initNpm(folder, ['--apply'])).outcome, result.outcome)
+  assert.equal(writes(await io.read()).length, writes(beforeRepeat).length)
+  await io.initNpm(folder)
+  assert.equal((await io.initNpm(folder, ['--apply'])).outcome, result.outcome)
+  const repeat = await io.read()
+  assert.equal(current(repeat).controlSim.writes, 1)
+  verifyPrivateInitCleanup(repeat, current(repeat))
+  t.diagnostic(JSON.stringify({ initializeCommits: 1, initialRunTaskCalls: 1, recoveryRunTaskCalls: 1, repeatCommits: 0, released: true }))
+})
+
+test('foundation:init rejects drift in a second region and recovers timeout, delayed deletion and operator exit', { timeout: 220_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t, { region: 'ca-central-1', domain: 'control.fargate.example.org', tenantDomain: 'fargate.example.org' })
+  const plan = await io.initNpm(folder)
+  assert.equal(plan.plan.scope.region, 'ca-central-1')
+  const safe = await io.read()
+  const wrong = structuredClone(safe)
+  current(wrong).fault = 'identity'
+  await io.save(wrong)
+  assert.equal((await io.initNpm(folder, ['--apply'], 2)).code, 'PLATFORM_EXECUTION_IDENTITY_MISMATCH')
+  assert.equal(writes(await io.read()).length, writes(safe).length)
+  const badSecret = structuredClone(safe)
+  Object.values(current(badSecret).controlFoundation.secrets)[0].VersionIdsToStages = {}
+  await io.save(badSecret)
+  const invalidSecret = await io.initNpm(folder, ['--apply'], 2)
+  assert.equal(invalidSecret.code, 'PLATFORM_PERMANENT_CONTROL_SECRET_READBACK', JSON.stringify(invalidSecret))
+  assert.equal(writes(await io.read()).length, writes(safe).length)
+  for (const fault of ['wrong-rds-vpc', 'wrong-rds-id']) {
+    const foreign = structuredClone(safe)
+    current(foreign).fault = fault
+    await io.save(foreign)
+    const rejected = await io.initNpm(folder, ['--apply'], 2)
+    assert.match(rejected.code, /^(CONTROL_INIT_RDS_SCOPE|PLATFORM_PERMANENT_RDS_)/)
+    assert.equal(writes(await io.read()).length, writes(safe).length)
+  }
+  Object.assign(current(safe).privateInit, { timeout: true, eniDelay: 2, definitionPending: true })
+  await io.save(safe)
+  const pending = await io.initNpm(folder, ['--apply'], 2)
+  assert.equal(pending.outcome, 'CONTROL_INIT_CLEANUP_PENDING', JSON.stringify(pending))
+  assert.equal(pending.failure.code, 'CONTROL_INIT_TASK_TIMEOUT')
+  assert.equal(pending.databaseReady, false)
+  assert.equal(pending.webDeploymentAllowed, false)
+  assert.deepEqual(pending.pending.map(row => row.step), ['TASK_DEFINITION'])
+  const stopped = await io.read()
+  const stalled = current(stopped).privateInit
+  assert.equal(Object.values(stalled.tasks)[0].lastStatus, 'STOPPED')
+  assert.deepEqual(stalled.groups, {})
+  assert.deepEqual(stalled.roles, {})
+  assert.equal(current(stopped).controlSim, undefined)
+  stalled.definitions = {}
+  stalled.timeout = false
+  stalled.definitionPending = false
+  await io.save(stopped)
+  assert.equal((await io.initNpm(folder, ['--apply'], 2)).outcome, 'CONTROL_INIT_FAILED_CLEANED')
+  await io.initNpm(folder)
+  const occupied = await io.read()
+  current(occupied).fault = 'nonempty'
+  await io.save(occupied)
+  const rejectedCatalog = await io.initNpm(folder, ['--apply'], 2)
+  assert.equal(rejectedCatalog.outcome, 'CONTROL_INIT_FAILED_CLEANED')
+  assert.equal(rejectedCatalog.code, 'CONTROL_EMPTY_CATALOG_REQUIRED')
+  const afterRejection = await io.read()
+  assert.equal(current(afterRejection).controlSim, undefined)
+  verifyPrivateInitCleanup(afterRejection, current(afterRejection))
+  delete current(afterRejection).fault
+  await io.save(afterRejection)
+  await io.initNpm(folder)
+  const ready = await io.read()
+  current(ready).privateInit.exitAfterRun = true
+  await io.save(ready)
+  await io.initNpm(folder, ['--apply'], 77)
+  const interrupted = await io.read()
+  const calls = interrupted.calls.filter(row => row.operation === 'ecs:run-task').length
+  const resumed = await io.initNpm(folder, ['--apply'])
+  assert.equal(resumed.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  const final = await io.read()
+  assert.equal(final.calls.filter(row => row.operation === 'ecs:run-task').length, calls)
+  assert.equal(current(final).controlSim.writes, 1)
+  verifyPrivateInitCleanup(final, current(final))
+  t.diagnostic(JSON.stringify({ targetDriftWrites: 0, outOfScopeCatalogWrites: 0, timeoutStopped: true,
+    asynchronousDefinitionDeletionResumed: true, recoveredWithoutRunTask: true }))
+})
+
+test('foundation:init releases Web only for confirmed task-definition deletion and resumes the legacy receipt with zero task or SQL writes', { timeout: 240_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  const { approval, plan } = await io.initNpm(folder)
+  const apply = ['--apply', '--approve', approval]
+  const saveJson = (name, value) => writeFile(join(folder, name), JSON.stringify(value))
+  const readJson = async name => JSON.parse(await readFile(join(folder, name), 'utf8'))
+  const target = await readJson('target.json')
+  target.release = { image: plan.live.image, sourceCommit: 'b'.repeat(40) }
+  await saveJson('target.json', target)
+  const webConfig = async name => (await io.runNpm(folder, 'foundation:config', '--out', join(folder, name))).output
+  const journalName = `foundation-init.${approval}.journal.json`
+  const evidenceName = join('evidence', `foundation-init-${approval}-result.json`)
+  const fixture = await io.read()
+  Object.assign(current(fixture).privateInit, { definitionPending: true, roleDeletionDenied: true })
+  await io.save(fixture)
+  const blocked = await io.initNpm(folder, apply, 2)
+  assert.equal(blocked.databaseInitialized, true)
+  assert.equal(blocked.databaseReady, true)
+  assert.equal(blocked.cleanupComplete, false)
+  assert.equal(blocked.webDeploymentAllowed, false)
+  assert.ok(blocked.pending.some(row => row.step === 'IAM_ROLES'))
+  assert.equal((await readJson('control-readiness.json')).initialization.webDeploymentAllowed, false)
+  assert.equal((await io.plan(deploy, await webConfig('blocked-web.json'), 2)).code, 'CONTROL_INIT_WEB_DEPLOYMENT_BLOCKED')
+  const blockedState = await io.read()
+  assert.ok(Object.values(blockedState.locks).some(row => row.state?.S === 'ACTIVE'))
+  delete current(blockedState).privateInit.roleDeletionDenied
+  await io.save(blockedState)
+  const ready = await io.initNpm(folder, apply)
+  assert.equal(ready.outcome, 'CONTROL_READY_TASK_DEFINITION_DELETE_PENDING')
+  assert.deepEqual([ready.databaseInitialized, ready.databaseReady, ready.cleanupComplete, ready.webDeploymentAllowed], [true,true,false,true])
+  assert.deepEqual(ready.pending.map(row => row.step), ['TASK_DEFINITION'])
+  const live = await io.read()
+  const db = current(live)
+  assert.equal(db.controlSim.writes, 1)
+  assert.equal(live.calls.filter(call => call.operation === 'ecs:run-task').length, 1)
+  const hasOpenInit = state => Object.entries(state.locks).some(([key, row]) => key.startsWith('control-init#') || row.state?.S === 'ACTIVE')
+  assert.equal(hasOpenInit(live), false)
+  for (const kind of ['roles','groups','rules']) assert.deepEqual(db.privateInit[kind], {})
+  const deployConfig = await webConfig('ready-web.json')
+  const web = await io.plan(deploy, deployConfig)
+  assert.ok(web.manifest.details.web && web.manifest.details.binding)
+  assert.equal(web.controlInitCleanup.cleanupComplete, false)
+  const wrongDefinition = await io.read()
+  const definition = Object.values(current(wrongDefinition).privateInit.definitions)[0]
+  definition.status = 'ACTIVE'
+  await io.save(wrongDefinition)
+  assert.equal((await io.plan(deploy, deployConfig, 2)).code, 'CONTROL_INIT_TASK_DEFINITION_DELETION_UNCONFIRMED')
+  definition.status = 'DELETE_IN_PROGRESS'
+  await io.save(wrongDefinition)
+
+  // Recreate the former tool's exact persisted shape for a successful run with only cleanup pending.
+  const journal = await readJson(journalName)
+  const attempt = journal.attempts[0]
+  delete journal.finished
+  delete journal.deferred
+  delete journal.controlConfigSha256
+  await saveJson(journalName, journal)
+  const original = { approval, scope: plan.scope, at: new Date(plan.createdAt).toISOString(), ok: false,
+    outcome: 'CONTROL_INIT_CLEANUP_PENDING', cleanupComplete: false, databaseInitialized: true, temporaryTaskAttempts: 1,
+    pending: attempt.pending, result: attempt.captured.result, sqlPlan: attempt.captured['sql-plan'] }
+  await saveJson(evidenceName, original)
+  await rm(join(folder, 'control-readiness.json'))
+  const sql = await readJson('control.plan.json')
+  const expired = await io.read()
+  current(expired).clock = plan.validUntil + 1
+  const lock = 'platform#' + plan.scope.account + '#' + plan.scope.region + '#' + plan.scope.stackName
+  expired.locks[lock] = { operationKey: { S: lock }, approval: { S: approval }, owner: { S: journal.owner }, state: { S: 'ACTIVE' } }
+  await io.save(expired)
+  assert.equal((await io.plan(deploy, deployConfig, 2)).code, 'CONTROL_INIT_WEB_DEPLOYMENT_BLOCKED')
+  await saveJson('control.plan.json', { ...sql, details: { ...sql.details, catalog: { ...sql.details.catalog, databaseOid: '1' } } })
+  assert.equal((await io.initNpm(folder, apply, 2)).code, 'CONTROL_INIT_SAVED_READBACK_MISMATCH')
+  await saveJson('control.plan.json', sql)
+  await io.fault('bootstrap', 'wrong-rds-id')
+  assert.equal((await io.initNpm(folder, apply, 2)).code, 'CONTROL_RDS_BINDING_CHANGED')
+  await io.fault('bootstrap', 'identity')
+  assert.equal((await io.initNpm(folder, apply, 2)).code, 'PLATFORM_EXECUTION_IDENTITY_MISMATCH')
+  assert.equal(writes(await io.read()).length, writes(expired).length)
+  await io.fault('bootstrap', undefined)
+  assert.equal((await io.initNpm(folder, apply)).webDeploymentAllowed, true)
+  assert.deepEqual(await readJson(evidenceName), original)
+  assert.deepEqual(await readJson('control.plan.json'), sql)
+  const recovery = await io.read()
+  assert.equal(recovery.databaseReads, live.databaseReads)
+  assert.equal(current(recovery).controlSim.writes, 1)
+  assert.equal(recovery.calls.filter(call => call.operation === 'ecs:run-task').length, 1)
+  assert.equal(recovery.calls.filter(call => call.operation === 'secretsmanager:create-secret').length,
+    live.calls.filter(call => call.operation === 'secretsmanager:create-secret').length)
+  assert.equal(hasOpenInit(recovery), false)
+  assert.equal((await io.initNpm(folder, apply)).cleanupComplete, false)
+  current(recovery).privateInit.definitions = {}
+  await io.save(recovery)
+  const settled = await io.plan(deploy, deployConfig)
+  assert.equal(settled.controlInitCleanup.cleanupComplete, true)
+  assert.ok(settled.manifest.details.web)
+  assert.equal((await io.initNpm(folder, apply)).cleanupComplete, true)
+  assert.deepEqual(await readJson(evidenceName), original)
+  assert.equal((await readJson(journalName)).finished.cleanupComplete, true)
+  const final = await io.read()
+  verifyPrivateInitCleanup(final, current(final))
+  t.diagnostic('legacy resume: new RunTask=0, SQL reads=0, SQL writes=0, Secret creates=0; Web plan succeeds while only task definition deletion is pending')
+})
+
+test('foundation:init applies the approved existing control database lifecycle upgrade through the packaged worker', { timeout: 180_000 }, async t => {
+  const io = await scene(t)
+  const { normal } = await installFoundation(io, 'second')
+  const initial = await withPortableTenantRelease(openingTarget(normal))
+  initial.release.sourceCommit = 'b'.repeat(40)
+  const legacy = await io.materials(initial)
+  const control = 'prepare-platform-control.mjs'
+  const prior = await io.apply(control, legacy, await io.plan(control, legacy))
+  assert.equal(prior.writes, 1)
+  const target = await withPortableTenantRelease(openingTarget(normal, true))
+  target.release.sourceCommit = initial.release.sourceCommit
+  target.rds.ca.sha256 = createHash('sha256').update(await regionalCa(target.region)).digest('hex')
+  target.control.host = io.targets.second.host
+  const config = JSON.parse(await readFile(await io.materials(target), 'utf8'))
+  const directory = dirname(legacy)
+  const state = await io.read()
+  const env = state.environments[io.byName('second')]
+  const baseline = structuredClone(env.controlSim)
+  const arn = 'arn:aws:secretsmanager:' + target.region + ':' + target.account + ':secret:rds!db-' + env.dbi + '-abc001'
+  const versionId = snapshotId(21)
+  env.controlFoundation = { secrets: {}, master: { ARN: arn, Name: 'rds!db-' + env.dbi, OwningService: 'rds',
+    VersionIdsToStages: { [versionId]: ['AWSCURRENT'] }, value: JSON.stringify({ username: 'techlongadmin', password: 'synthetic-admin-only' }) } }
+  config.controlPreparation = { schema: 'techlong/platform-foundation-control/v1', scope: readPermanentTarget(target).scope, stackIds: target.stackIds,
+    rds: { identifier: target.rds.identifier, host: env.host, resourceId: env.dbi, database: 'techlong_control', port: 5432, kmsKeyArn: target.rds.kmsKeyArn },
+    approval: 'a'.repeat(64), acceptanceNonce: 'b'.repeat(64), loginsSha256: hash(target.control.logins), master: { arn, versionId, role: 'techlongadmin' } }
+  await writeFile(join(directory, 'deploy-control.json'), JSON.stringify(config))
+  await io.save(state)
+  const preview = await io.initNpm(directory)
+  assert.equal(preview.plan.live.ledger.length, 24)
+  const result = await io.initNpm(directory, ['--apply'])
+  assert.equal(result.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  const final = await io.read()
+  const db = final.environments[io.byName('second')]
+  assert.equal(db.controlSim.writes, baseline.writes + 1)
+  assert.deepEqual(db.controlSim.ledger.slice(0, baseline.ledger.length), baseline.ledger)
+  assert.equal(db.controlSim.ledger.length, 24)
+  assert.deepEqual(db.controlSim.record, baseline.record)
+  assert.deepEqual(db.controlSim.session, baseline.session)
+  verifyPrivateInitCleanup(final, db)
+})
+
+test('foundation:init supplements a completed legacy plan by digest and builds Web config offline', { timeout: 240_000 }, async t => {
+  const { io, folder, target, current } = await privateInitScene(t, { region: 'ca-central-1', domain: 'ship.fargate.example.org', tenantDomain: 'fargate.example.org' })
+  const { plan: fresh } = await io.initNpm(folder)
+  const ready = await io.initNpm(folder, ['--apply'])
+  assert.equal(ready.webDeploymentAllowed, true)
+  assert.equal(fresh.scope.region, 'ca-central-1')
+  const saveJson = (name, payload) => writeFile(join(folder, name), JSON.stringify(payload))
+  const readJson = async name => JSON.parse(await readFile(join(folder, name), 'utf8'))
+  const { approval: previous, ...body } = fresh
+  delete body.live.webRelease
+  const approval = hash(body)
+  const journal = await readJson(`foundation-init.${previous}.journal.json`)
+  journal.approval = journal.finished.approval = approval
+  const evidence = `evidence/foundation-init-${approval}-result.json`
+  journal.finished.evidence = join(folder, evidence)
+  const original = await readJson(`evidence/foundation-init-${previous}-result.json`)
+  original.approval = approval
+  const readiness = await readJson('control-readiness.json')
+  readiness.initialization.approval = approval
+  const sql = await readJson('control.plan.json')
+  sql.approval = approval
+  await saveJson('foundation-init.plan.json', { ...body, approval })
+  await saveJson(`foundation-init.${approval}.journal.json`, journal)
+  await saveJson(evidence, original)
+  await saveJson('control-readiness.json', readiness)
+  await saveJson('control.plan.json', sql)
+  await rm(join(folder, 'foundation-web-release.receipt.json'))
+  const legacyFiles = ['foundation-init.plan.json', `foundation-init.${approval}.journal.json`, evidence, 'control-readiness.json', 'control.plan.json', 'target.json']
+  const before = await Promise.all(legacyFiles.map(name => readFile(join(folder, name), 'utf8')))
+  const web = join(folder, 'deploy-web.json')
+  const rejected = await io.run('build-permanent-foundation-config.mjs', [folder, '--out', web], 1)
+  assert.equal(rejected.code, 'PERMANENT_FOUNDATION_WEB_RELEASE_REQUIRED')
+  assert.deepEqual(rejected.issues.map(issue => issue.field), ['release.image','release.sourceCommit'])
+  await assert.rejects(readFile(web), { code: 'ENOENT' })
+  const foundationFile = join(folder, 'foundation-repeat.json')
+  const oldConfig = await io.runNpm(folder, 'foundation:config', '--out', foundationFile)
+  assert.equal(oldConfig.awsRequests, 0)
+  assert.equal((await readJson('foundation-repeat.json')).target.release, undefined)
+  await writeFile(web, await readFile(foundationFile)) // Prior versions wrote this incomplete file without reporting a blocker.
+  const originalWeb = await readFile(web, 'utf8')
+  const apply = ['--apply', '--approve', approval]
+  const safe = await io.read()
+  for (const [drift, code] of [
+    [{ registryId: '111111111111' }, 'PLATFORM_WEB_RELEASE_IMAGE_SCOPE'],
+    [{ repositoryName: 'another/platform' }, 'PLATFORM_WEB_RELEASE_IMAGE_SCOPE'],
+    [{ imageDigest: 'sha256:' + 'e'.repeat(64) }, 'PLATFORM_WEB_RELEASE_IMAGE_SCOPE'],
+    [{ imageTags: ['latest'] }, 'PLATFORM_WEB_RELEASE_TAG_MISSING'],
+    [{ imageTags: ['sha-' + 'a'.repeat(40) + '-2','sha-' + 'b'.repeat(40) + '-3'] }, 'PLATFORM_WEB_RELEASE_COMMIT_CONFLICT'],
+  ]) {
+    const bad = await io.read()
+    current(bad).privateInit.releaseImageDrift = drift
+    await io.save(bad)
+    assert.equal((await io.initNpm(folder, apply, 2)).code, code)
+  }
+  const fixed = await io.read()
+  delete current(fixed).privateInit.releaseImageDrift
+  await io.save(fixed)
+  const supplemental = await io.initNpm(folder, apply)
+  assert.equal(supplemental.releaseReadback, true)
+  assert.deepEqual(supplemental.release, { image: body.live.image, sourceCommit: 'b'.repeat(40) })
+  const after = await io.read()
+  assert.deepEqual(after.calls.slice(fixed.calls.length).map(call => call.operation), ['sts:get-caller-identity','ecr:describe-repositories','ecr:describe-images'])
+  assert.deepEqual(after.calls.at(-1).input.imageIds, [{ imageDigest: body.live.image.split('@')[1] }])
+  assert.equal(after.databaseReads, safe.databaseReads)
+  assert.equal(writes(after).length, writes(safe).length)
+  assert.equal((await io.initNpm(folder, apply)).releaseReadback, false)
+  assert.deepEqual((await io.read()).calls.slice(after.calls.length).map(call => call.operation), ['sts:get-caller-identity'])
+  const offline = await io.runNpm(folder, 'foundation:config', '--out', web)
+  assert.equal(offline.awsRequests, 0)
+  assert.deepEqual(offline.release, supplemental.release)
+  assert.equal(await readFile(join(folder, 'evidence', 'web-config-before-release-' + createHash('sha256').update(originalWeb).digest('hex') + '.json'), 'utf8'), originalWeb)
+  assert.equal((await io.runNpm(folder, 'foundation:config', '--out', web)).configSha256, offline.configSha256)
+  assert.ok((await io.plan(deploy, web)).manifest.details.web)
+  assert.deepEqual(await Promise.all(legacyFiles.map(name => readFile(join(folder, name), 'utf8'))), before)
+
+  const raw = await readJson('target.json')
+  const otherDigest = 'sha256:' + 'c'.repeat(64)
+  const requested = body.live.image.split('@')[0] + '@' + otherDigest
+  raw.release = { image: requested.replace('.ca-central-1.', '.eu-west-1.'), sourceCommit: 'f'.repeat(40) }
+  await saveJson('target.json', raw)
+  assert.equal((await io.initNpm(folder, apply, 2)).code, 'PLATFORM_TARGET_ECR_IMAGE')
+  const explicit = await io.read()
+  current(explicit).privateInit.releaseImages = [{ imageDigest: otherDigest, imageTags: ['sha-' + 'f'.repeat(40) + '-99'] }]
+  await io.save(explicit)
+  raw.release.image = requested
+  raw.release.sourceCommit = 'e'.repeat(40)
+  await saveJson('target.json', raw)
+  assert.equal((await io.initNpm(folder, apply, 2)).code, 'PLATFORM_WEB_RELEASE_COMMIT_CONFLICT')
+  raw.release.sourceCommit = 'f'.repeat(40)
+  await saveJson('target.json', raw)
+  assert.deepEqual((await io.initNpm(folder, apply)).release, raw.release)
+  const explicitWeb = join(folder, 'deploy-web-explicit.json')
+  assert.deepEqual((await io.runNpm(folder, 'foundation:config', '--out', explicitWeb)).release, raw.release)
+  assert.ok((await io.plan(deploy, explicitWeb)).manifest.details.web)
+  t.diagnostic('Completed initialization supplement: 2 ECR metadata reads; SQL, new task starts and cloud writes = 0. Existing Web file upgraded with history; explicit version checked.')
 })
 
 test('automatically planned network passes the deploy plan with an unchanged main route table', async t => {

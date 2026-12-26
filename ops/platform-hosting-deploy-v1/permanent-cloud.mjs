@@ -15,6 +15,7 @@ import { verifyPermanentFirstOpenInputs, verifyPermanentOpeningIam, verifyPerman
 import { renderPermanentFirstOpenIamCandidate } from "../aws-sandbox/first-open-web-iam-candidate.mjs";
 import { readFirstOpenInstallation } from "../platform-hosting-v1/first-open-installation.ts";
 import { readRdsEncryptionKey } from './rds-encryption-key.mjs';
+import { platformOperationIntentKey } from "./permanent-cli.mjs";
 
 const originalDomain = new URL(PUBLIC_ORIGIN).hostname;
 const permanentPurpose = "platform-permanent-hosting";
@@ -193,6 +194,7 @@ const releaseImage = image => /^402010193138\.dkr\.ecr\.ca-central-1\.amazonaws\
 const digestOf = image => image.slice(image.lastIndexOf("@") + 1);
 const dnsName = value => String(value ?? "").replace(/\.$/, "").toLowerCase();
 const readyResource = row => ["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"].includes(row?.ResourceStatus);
+const missingChangeSet = err => ["ChangeSetNotFound", "ChangeSetNotFoundException"].includes(err?.providerCode);
 
 export function createPermanentCloud({ scope, inputs, target, request, foundationPreparation, sleep = delay, now = Date.now }) {
   requireFact(scope?.partition === "aws" && typeof request === "function" && (target ? hash(scope) === hash(target.scope) :
@@ -213,6 +215,53 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
   const changeSetName = (stage, token) => "techlong-platform-" + hash([token, stage.kind, stage.side]).slice(0, 32);
   let prerequisites;
   let approvedInstall;
+  const knownInstallChanges = new Map();
+  const completedInstalls = new Map();
+  const observedStacks = new Map();
+
+  function changeRequest(stage, token, current) {
+    const name = changeSetName(stage, token);
+    return { StackName: current?.stackId ?? stage.name, ChangeSetName: name, ClientToken: name + "-create",
+      ChangeSetType: current ? "UPDATE" : "CREATE", TemplateBody: JSON.stringify(canonical(stage.target)),
+      Parameters: stage.parameters, Tags: stage.tags, IncludeNestedStacks: false, ImportExistingResources: false,
+      ...(stage.capabilities.length ? { Capabilities: stage.capabilities } : {}),
+      ...(stage.roleArn ? { RoleARN: stage.roleArn } : {}) };
+  }
+
+  function executeRequest(ref, name) {
+    return { ...ref, ClientRequestToken: name + "-execute", DisableRollback: false };
+  }
+
+  function installChangeId(stage, token, id) {
+    const prefix = `arn:${scope.partition}:cloudformation:${scope.region}:${scope.account}:changeSet/${changeSetName(stage, token)}/`;
+    requireFact(typeof id === "string" && id.startsWith(prefix) && /^[A-Za-z0-9-]+$/.test(id.slice(prefix.length)),
+      "INSTALL_CHANGE_SET_UNCONFIRMED");
+    return id;
+  }
+
+  function stackFailure(err, side, row, stage, api, changeSetId) {
+    if (err.stackDiagnostic) return err;
+    row ??= observedStacks.get(side);
+    const token = approvedInstall?.token;
+    err.stackDiagnostic = {
+      stackName: names[side], stackId: row?.StackId ?? null, stackStatus: row?.StackStatus ?? null,
+      changeSetName: stage && token ? changeSetName(stage, token) : null,
+      changeSetId: changeSetId ?? row?.ChangeSetId ?? knownInstallChanges.get(side) ?? null,
+      api: err.awsDiagnostic?.operation ?? api, awsErrorCode: err.providerCode ?? err.awsDiagnostic?.transport ?? null,
+      originalPlanResumeAllowed: Boolean(token && (err.providerCode || err.message === "AWS_REQUEST_UNCONFIRMED" ||
+        (err.message === "PLATFORM_PERMANENT_APPROVED_INSTALL_STACK_STATE" && row?.StackStatus === "CREATE_IN_PROGRESS"))),
+      completedStages: [...completedInstalls.values()],
+    };
+    return err;
+  }
+
+  async function verifyInstallIntent(stage, token, kind, input) {
+    const operationKey = platformOperationIntentKey(scope, token, stage.kind + "/" + stage.side + "/" + kind);
+    const { Item } = await call("dynamodb", "get-item", {
+      TableName: scope.coordinationTable, Key: { operationKey: { S: operationKey } }, ConsistentRead: true,
+    });
+    requireFact(Item?.operationKey?.S === operationKey && Item.inputSha256?.S === hash(input), "INSTALL_WRITE_INTENT_CHANGED");
+  }
 
   async function rotateRead(method, input, itemKey) {
     const rows = [];
@@ -220,7 +269,8 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     let token;
     do {
       const response = await cfn(method, { ...input, ...(token ? { NextToken: token } : {}) });
-      requireFact(Array.isArray(method === "list-imports" ? response[itemKey] : response[itemKey] ?? []) &&
+      requireFact(Array.isArray(["list-imports", "describe-stack-events", "list-stack-resources"].includes(method) ?
+        response[itemKey] : response[itemKey] ?? []) &&
         !seen.has(response.NextToken), "STACK_PAGINATION");
       rows.push(...(response[itemKey] ?? []));
       token = response.NextToken;
@@ -237,6 +287,8 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
       const response = only(result.Stacks, "STACK_COUNT");
       normalizeStackId(scope, name, response.StackId);
       requireFact(response.StackName === name && (id === name || response.StackId === id), "STACK_NAME");
+      const side = sides.find(key => names[key] === name);
+      if (side) observedStacks.set(side, response);
       return response;
     } catch (err) {
       if (isExactStackMissing(err, id)) return null;
@@ -246,44 +298,90 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
 
   async function readExact(side, firstProviderRow) {
     const name = names[side];
-    const first = firstProviderRow ?? await describe(name);
-    if (!first) {
-      requireFact(!target?.stackIds, "EXPECTED_STACK_MISSING_" + side.toUpperCase());
-      return null;
-    }
-    requireFact(!target || targetOwnsStack(target, side, first), "STACK_OWNER_OR_ID_" + side.toUpperCase());
-    if (target?.mode === "install") {
-      requireFact(approvedInstall, "INSTALL_STACK_NAME_OCCUPIED");
-      const stage = approvedInstall.foundation.stacks.find(row => row.side === side);
-      await readInstallChange(stage, approvedInstall.token, first);
-      if (first.StackStatus === "REVIEW_IN_PROGRESS") return null;
-    }
-    requireFact(stable.has(first.StackStatus), "STACK_NOT_STABLE");
-    const io = { call: async (_service, method, body) => {
-      if (method === "describe-stacks") {
-        requireFact(body.StackName === first.StackId, "STACK_ID_CHANGED");
-        // The older exact reader uses just the successful create/update states.
-        // Keep the independently observed rollback state with the returned proof.
-        return { Stacks: [{ ...first, StackStatus: first.StackStatus === "UPDATE_ROLLBACK_COMPLETE" ? "UPDATE_COMPLETE" : first.StackStatus }] };
+    completedInstalls.delete(side);
+    let first, installProof;
+    const stage = approvedInstall?.foundation.stacks.find(row => row.side === side);
+    let api = "cloudformation:describe-stacks";
+    try {
+      first = firstProviderRow ?? await describe(name);
+      if (!first) {
+        requireFact(!target?.stackIds, "EXPECTED_STACK_MISSING_" + side.toUpperCase());
+        return null;
       }
-      if (method === "list-stack-resources") {
-        const rows = await rotateRead(method, body, "StackResourceSummaries");
-        requireFact(rows.every(row => row.ResourceStatus === "DELETE_COMPLETE" || readyResource(row)), "STACK_RESOURCE_NOT_STABLE");
-        return { StackResourceSummaries: rows.map(row => row.ResourceStatus === "UPDATE_ROLLBACK_COMPLETE" ?
-          { ...row, ResourceStatus: "UPDATE_COMPLETE" } : row) };
+      requireFact(!target || targetOwnsStack(target, side, first), "STACK_OWNER_OR_ID_" + side.toUpperCase());
+      if (target?.mode === "install") {
+        requireFact(approvedInstall, "INSTALL_STACK_NAME_OCCUPIED");
+        api = "cloudformation:describe-change-set";
+        installProof = await readInstallChange(stage, approvedInstall.token, first);
+        if (first.StackStatus === "REVIEW_IN_PROGRESS") return null;
       }
-      return cfn(method, body);
-    } };
-    const exact = await readStack({ stacks: { [side]: { stackId: first.StackId } } }, io, side);
-    const second = await describe(name, first.StackId);
-    requireFact(second && hash(first) === hash(second), "STACK_CHANGED_DURING_READ");
-    requireFact(Object.values(exact.bindings).every(row => typeof row.physicalId === "string" && row.physicalId.length > 0),
-      "PHYSICAL_BINDING_MISSING");
-    const expectedRole = inputs.roles?.[side];
-    requireFact(expectedRole === undefined || expectedRole === exact.roleArn, "STACK_ROLE_CHANGED");
-    if (target?.mode === "install") requireFact(readTarget(approvedInstall.foundation.stacks.find(row => row.side === side), exact),
-      "APPROVED_INSTALL_READBACK_CHANGED");
-    return { ...exact, stackStatus: first.StackStatus };
+      requireFact(stable.has(first.StackStatus), "STACK_NOT_STABLE");
+      const io = { call: async (_service, method, body) => {
+        if (method === "describe-stacks") {
+          requireFact(body.StackName === first.StackId, "STACK_ID_CHANGED");
+          // The older exact reader uses just the successful create/update states.
+          // Keep the independently observed rollback state with the returned proof.
+          return { Stacks: [{ ...first, StackStatus: first.StackStatus === "UPDATE_ROLLBACK_COMPLETE" ? "UPDATE_COMPLETE" : first.StackStatus }] };
+        }
+        if (method === "list-stack-resources") {
+          api = "cloudformation:list-stack-resources";
+          const rows = await rotateRead(method, body, "StackResourceSummaries");
+          requireFact(rows.every(row => row.ResourceStatus === "DELETE_COMPLETE" || readyResource(row)), "STACK_RESOURCE_NOT_STABLE");
+          if (installProof) requireFact(rows.length === Object.keys(stage.target.Resources).length &&
+            rows.every(row => row.ResourceStatus === "CREATE_COMPLETE" && stage.target.Resources[row.LogicalResourceId]?.Type === row.ResourceType &&
+              typeof row.PhysicalResourceId === "string" && row.PhysicalResourceId.length > 0), "APPROVED_INSTALL_RESOURCE_SET_CHANGED");
+          return { StackResourceSummaries: rows.map(row => row.ResourceStatus === "UPDATE_ROLLBACK_COMPLETE" ?
+            { ...row, ResourceStatus: "UPDATE_COMPLETE" } : row) };
+        }
+        api = "cloudformation:" + method;
+        return cfn(method, body);
+      } };
+      const exact = await readStack({ stacks: { [side]: { stackId: first.StackId } } }, io, side);
+      api = "cloudformation:describe-stacks";
+      const second = await describe(name, first.StackId);
+      requireFact(second && hash(first) === hash(second), "STACK_CHANGED_DURING_READ");
+      requireFact(Object.values(exact.bindings).every(row => typeof row.physicalId === "string" && row.physicalId.length > 0),
+        "PHYSICAL_BINDING_MISSING");
+      const expectedRole = inputs.roles?.[side];
+      requireFact(expectedRole === undefined || expectedRole === exact.roleArn, "STACK_ROLE_CHANGED");
+      if (installProof) {
+        requireFact(readTarget(stage, exact), "APPROVED_INSTALL_READBACK_CHANGED");
+        const expectedOutputs = stage.target.Outputs ?? {};
+        requireFact(hash(Object.keys(expectedOutputs).sort()) === hash(Object.keys(exact.outputs).sort()) &&
+          (first.Outputs ?? []).length === Object.keys(expectedOutputs).length &&
+          Object.entries(expectedOutputs).every(([key, output]) => typeof exact.outputs[key] === "string" &&
+            exact.outputs[key].length > 0 && (typeof output.Value !== "string" || exact.outputs[key] === output.Value) &&
+            (typeof output.Export?.Name !== "string" || first.Outputs.find(o => o.OutputKey === key)?.ExportName === output.Export.Name)),
+        "APPROVED_INSTALL_OUTPUTS_CHANGED");
+        for (const [key, { Value }] of Object.entries(expectedOutputs)) {
+          const ref = exact.bindings[Value?.Ref];
+          if (ref && ref.type !== "AWS::ECS::Cluster") requireFact(exact.outputs[key] === ref.physicalId,
+            "APPROVED_INSTALL_OUTPUT_BINDING_CHANGED");
+          if (ref?.type === "AWS::ECS::Cluster") {
+            const clusterArn = `arn:${scope.partition}:ecs:${scope.region}:${scope.account}:cluster/${ref.physicalId.split("/").at(-1)}`;
+            requireFact([clusterArn, clusterArn.split("/").at(-1)].includes(ref.physicalId) &&
+              [clusterArn, clusterArn.split("/").at(-1)].includes(exact.outputs[key]), "APPROVED_INSTALL_OUTPUT_BINDING_CHANGED");
+          }
+          const groupRef = Value?.["Fn::GetAtt"];
+          if (Array.isArray(groupRef) && groupRef[1] === "GroupId") requireFact(exact.outputs[key] === exact.bindings[groupRef[0]]?.physicalId,
+            "APPROVED_INSTALL_OUTPUT_BINDING_CHANGED");
+        }
+        for (const [key, definition] of Object.entries(stage.target.Parameters ?? {})) {
+          const supplied = stage.parameters.find(p => p.ParameterKey === key);
+          if (!definition.NoEcho) requireFact(exact.parameterHashes[key] === hash(String(supplied?.ParameterValue ?? definition.Default)),
+            "APPROVED_INSTALL_PARAMETERS_CHANGED");
+        }
+        completedInstalls.set(side, { side, stackName: name, stackId: first.StackId, stackStatus: first.StackStatus,
+          changeSetId: installProof.ref.ChangeSetName, verification: installProof.verification,
+          ...(installProof.awsErrorCode && { awsErrorCode: installProof.awsErrorCode }),
+          resources: Object.keys(exact.bindings).length, templateSha256: exact.templateSha256 });
+      }
+      return { ...exact, stackStatus: first.StackStatus };
+    } catch (err) {
+      const failure = stackFailure(err, side, first, stage, api, installProof?.ref.ChangeSetName);
+      if (installProof?.awsErrorCode) failure.stackDiagnostic.originalChangeSetError = installProof.awsErrorCode;
+      throw failure;
+    }
   }
 
   async function checkChangeTemplate(stage, changeRef) {
@@ -294,19 +392,55 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
 
   async function readInstallChange(stage, token, row) {
     const name = changeSetName(stage, token);
-    const prefix = `arn:${scope.partition}:cloudformation:${scope.region}:${scope.account}:changeSet/${name}/`;
     const running = row.StackStatus === "REVIEW_IN_PROGRESS";
-    requireFact(running || row.StackStatus === "CREATE_COMPLETE", "APPROVED_INSTALL_STACK_STATE");
-    const preview = await cfn("describe-change-set", { StackName: row.StackId, ChangeSetName: name }).catch(error => {
-      if (["ChangeSetNotFound", "ChangeSetNotFoundException"].includes(error.providerCode)) throw new Error("PLATFORM_PERMANENT_INSTALL_CHANGE_SET_UNCONFIRMED");
-      throw error;
-    });
-    const id = preview?.ChangeSetId;
-    requireFact(typeof id === "string" && id.startsWith(prefix) && id.length > prefix.length, "INSTALL_CHANGE_SET_UNCONFIRMED");
-    reviewChangeSet(preview, stage, id, row.StackId, running ? "AVAILABLE" : "EXECUTE_COMPLETE");
-    const ref = { StackName: row.StackId, ChangeSetName: id };
-    await checkChangeTemplate(stage, ref);
-    return ref;
+    let id, ref, missing, api = "cloudformation:describe-change-set";
+    try {
+      requireFact((running || row.StackStatus === "CREATE_COMPLETE") && !row.ParentId && !row.RootId, "APPROVED_INSTALL_STACK_STATE");
+      const acknowledged = knownInstallChanges.get(stage.side);
+      if (row.ChangeSetId) installChangeId(stage, token, row.ChangeSetId);
+      requireFact(!acknowledged || !row.ChangeSetId || acknowledged === row.ChangeSetId, "INSTALL_CHANGE_SET_UNCONFIRMED");
+      id = row.ChangeSetId ?? acknowledged;
+      if (id) installChangeId(stage, token, id);
+      try {
+        const preview = await cfn("describe-change-set", { StackName: row.StackId, ChangeSetName: id ?? name });
+        requireFact(!id || preview.ChangeSetId === id, "INSTALL_CHANGE_SET_UNCONFIRMED");
+        id = installChangeId(stage, token, preview.ChangeSetId);
+        reviewChangeSet(preview, stage, id, row.StackId, running ? "AVAILABLE" : "EXECUTE_COMPLETE");
+        ref = { StackName: row.StackId, ChangeSetName: id };
+        api = "cloudformation:get-template";
+        await checkChangeTemplate(stage, ref);
+      } catch (err) {
+        if (!missingChangeSet(err)) throw err;
+        if (running || !id) {
+          const failure = error("INSTALL_CHANGE_SET_UNCONFIRMED");
+          failure.awsDiagnostic = err.awsDiagnostic;
+          failure.stackDiagnostic = { ...stackFailure(err, stage.side, row, stage, api, id).stackDiagnostic,
+            originalPlanResumeAllowed: true };
+          throw failure;
+        }
+        missing = err.providerCode;
+        ref = { StackName: row.StackId, ChangeSetName: id };
+      }
+      knownInstallChanges.set(stage.side, id);
+      api = "dynamodb:get-item";
+      await verifyInstallIntent(stage, token, "create", changeRequest(stage, token, null));
+      if (!running) {
+        await verifyInstallIntent(stage, token, "execute", executeRequest(ref, name));
+        api = "cloudformation:describe-stack-events";
+        const events = await rotateRead("describe-stack-events", { StackName: row.StackId }, "StackEvents");
+        const rootCompleted = events.filter(event => event.StackId === row.StackId && event.PhysicalResourceId === row.StackId &&
+          event.ResourceType === "AWS::CloudFormation::Stack" && event.ResourceStatus === "CREATE_COMPLETE");
+        requireFact(rootCompleted.length === 1 && rootCompleted[0].StackName === row.StackName &&
+          rootCompleted[0].LogicalResourceId === row.StackName && rootCompleted[0].ClientRequestToken === name + "-execute",
+        "INSTALL_EXECUTION_TOKEN_UNCONFIRMED");
+      }
+      return { ref, verification: missing ? "STACK_EVENTS_AND_WRITE_INTENTS" : "CHANGE_SET_AND_WRITE_INTENTS",
+        ...(missing && { awsErrorCode: missing }) };
+    } catch (err) {
+      const failure = stackFailure(err, stage.side, row, stage, api, id);
+      if (missing) failure.stackDiagnostic.originalChangeSetError = missing;
+      throw failure;
+    }
   }
 
   function makeStackStage(side, current, target, kind, removal = {}) {
@@ -472,6 +606,17 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
 
   async function readAll() {
     const [platform, cell] = await Promise.all(sides.map(side => readExact(side)));
+    if (approvedInstall && platform && cell) {
+      const exports = new Map(Object.entries(platform.template.Outputs ?? {}).filter(([, o]) => typeof o.Export?.Name === "string")
+        .map(([key, o]) => [o.Export.Name, platform.outputs[key]]));
+      for (const [key, output] of Object.entries(cell.template.Outputs ?? {})) {
+        const imported = output.Value?.["Fn::ImportValue"];
+        if (typeof imported === "string" && (!exports.has(imported) || exports.get(imported) !== cell.outputs[key])) {
+          throw stackFailure(error("APPROVED_INSTALL_OUTPUT_BINDING_CHANGED"), "cell", undefined,
+            approvedInstall.foundation.stacks.find(stage => stage.side === "cell"), "cloudformation:describe-stacks");
+        }
+      }
+    }
     return { platform, cell, environment: await environmentState(platform, cell), release: describeRelease(platform) };
   }
 
@@ -509,19 +654,26 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
 
   async function preflight(approved) {
     if (!target) return;
-    const [platformRow, cellRow] = await Promise.all(sides.map(side => describe(names[side])));
+    if (target.mode === "install" && approved) {
+      const { foundation, token } = approved;
+      requireFact(/^[a-f0-9]{64}$/.test(token) && foundation?.kind === "environment" && foundation.action === "create" &&
+        foundation.stacks?.length === sides.length && foundation.stacks.every((stage, i) => stage.side === sides[i] &&
+          stage.name === names[stage.side] && stage.kind === "environment" && stage.action === "create" && stage.before === null),
+      "APPROVED_INSTALL_SCOPE");
+      approvedInstall = approved;
+    }
+    const [platformRow, cellRow] = await Promise.all(sides.map(async side => {
+      try { return await describe(names[side]); }
+      catch (err) {
+        throw stackFailure(err, side, undefined, approvedInstall?.foundation.stacks.find(stage => stage.side === side),
+          "cloudformation:describe-stacks");
+      }
+    }));
     if (target.mode === "install") {
       if (!approved) {
         const blockers = [platformRow, cellRow].flatMap((row, i) => row ? [{ id: sides[i], code: "INSTALL_STACK_NAME_OCCUPIED",
           name: row.StackName, stackId: row.StackId }] : []);
         if (blockers.length) return { evidence: {}, blockers };
-      } else {
-        const { foundation, token } = approved;
-        requireFact(/^[a-f0-9]{64}$/.test(token) && foundation?.kind === "environment" && foundation.action === "create" &&
-          foundation.stacks?.length === sides.length && foundation.stacks.every((stage, i) => stage.side === sides[i] &&
-            stage.name === names[stage.side] && stage.kind === "environment" && stage.action === "create" && stage.before === null),
-        "APPROVED_INSTALL_SCOPE");
-        approvedInstall = approved;
       }
     }
     const [platform] = await Promise.all([readExact("platform", platformRow), readExact("cell", cellRow)]);
@@ -701,24 +853,20 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     requireFact(!other.some(row => row.ChangeSetName !== name &&
       (row.ExecutionStatus === "AVAILABLE" || ["CREATE_PENDING", "CREATE_IN_PROGRESS", "DELETE_PENDING", "DELETE_IN_PROGRESS"].includes(row.Status))),
     "OTHER_CHANGE_SET");
-    const plan = { StackName: current?.stackId ?? stage.name, ChangeSetName: name, ClientToken: name + "-create",
-      ChangeSetType: current ? "UPDATE" : "CREATE", TemplateBody: JSON.stringify(canonical(stage.target)),
-      Parameters: stage.parameters, Tags: stage.tags, IncludeNestedStacks: false, ImportExistingResources: false,
-      ...(stage.capabilities.length ? { Capabilities: stage.capabilities } : {}),
-      ...(stage.roleArn ? { RoleARN: stage.roleArn } : {}),
-    };
+    const plan = changeRequest(stage, token, current);
     const pendingInstall = target?.mode === "install" && await describe(stage.name);
     let changeRef;
     if (pendingInstall) {
       requireFact(approvedInstall?.token === token && pendingInstall.StackStatus === "REVIEW_IN_PROGRESS" &&
         targetOwnsStack(target, stage.side, pendingInstall), "APPROVED_INSTALL_STACK_STATE");
-      changeRef = await readInstallChange(stage, token, pendingInstall);
+      changeRef = (await readInstallChange(stage, token, pendingInstall)).ref;
     } else {
       const ack = await writeOnce(key + "/create", plan, () => cfn("create-change-set", plan));
       requireFact(typeof ack?.Id === "string" && ack.Id.startsWith(
         `arn:${scope.partition}:cloudformation:${scope.region}:${scope.account}:changeSet/${name}/`
       ) && (!current || ack.StackId === current.stackId), "CHANGE_SET_ACK");
       changeRef = { StackName: normalizeStackId(scope, stage.name, ack.StackId), ChangeSetName: ack.Id };
+      if (target?.mode === "install") knownInstallChanges.set(stage.side, installChangeId(stage, token, ack.Id));
     }
     const { StackName: stackId, ChangeSetName: changeSetId } = changeRef;
     const preview = await poll(async () => {
@@ -736,12 +884,19 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     }
     if (stage.removal) requireFact((await retirementBlockers(stage.removal[oldManagementListener], false)).length === 0,
       "MANAGEMENT_LISTENER_STILL_IN_USE");
-    const execute = { ...changeRef, ClientRequestToken: name + "-execute", DisableRollback: false };
+    const execute = executeRequest(changeRef, name);
     await writeOnce(key + "/execute", execute, () => cfn("execute-change-set", execute));
     await poll(async () => {
-      const [status, change] = await Promise.all([
-        describe(stage.name, stackId), cfn("describe-change-set", changeRef),
-      ]);
+      const status = await describe(stage.name, stackId);
+      let change;
+      try { change = await cfn("describe-change-set", changeRef); }
+      catch (err) {
+        if (target?.mode === "install" && status?.StackStatus === "CREATE_COMPLETE" && missingChangeSet(err)) {
+          requireFact(readTarget(stage, await readExact(stage.side, status)), "STACK_TARGET_READBACK");
+          return true;
+        }
+        throw stackFailure(err, stage.side, status, stage, "cloudformation:describe-change-set", changeSetId);
+      }
       requireFact(status && change.ChangeSetId === changeSetId && change.StackId === stackId, "CHANGE_SET_READBACK_BINDING");
       const settledRollback = status.StackStatus === "UPDATE_ROLLBACK_COMPLETE" &&
         (change.ExecutionStatus === "EXECUTE_COMPLETE" || (status.LastUpdatedTime ?? status.CreationTime) !== stage.before?.lastUpdatedAt);
@@ -755,7 +910,10 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
 
   async function applyStage(stage, options) {
     const stacks = stage.kind === "environment" ? stage.stacks : [stage];
-    for (const plan of stacks) await runStackStage(plan, options);
+    for (const plan of stacks) {
+      try { await runStackStage(plan, options); }
+      catch (err) { throw stackFailure(err, plan.side, undefined, plan, "cloudformation"); }
+    }
     if (target && stage.kind === "environment" && stage.action !== "noop") {
       const network = await targetNetwork(request, target, await readExact("platform"));
       requireFact(!network.blockers.length, "NETWORK_READBACK");
@@ -861,5 +1019,6 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     }, "WEB_ACCEPTANCE_WAIT");
   }
 
-  return { inspect, prepareEnvironment, prepareWeb, applyStage, verifyWeb, ...(target && { preflight, confirmApprovedFoundation }) };
+  return { inspect, prepareEnvironment, prepareWeb, applyStage, verifyWeb, completedStages: () => [...completedInstalls.values()],
+    ...(target && { preflight, confirmApprovedFoundation }) };
 }
