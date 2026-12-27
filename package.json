@@ -32,6 +32,9 @@
     "foundation:init": "node --experimental-strip-types ops/platform-hosting-deploy-v1/prepare-foundation-init.mjs",
     "foundation:import-data": "node --experimental-strip-types ops/platform-hosting-deploy-v1/prepare-control-import.mjs",
     "foundation:delete": "node --experimental-strip-types ops/platform-hosting-deploy-v1/delete-platform.mjs",
+    "foundation:status": "node --experimental-strip-types ops/temporary-idle/foundation-power.mjs status",
+    "foundation:stop": "node --experimental-strip-types ops/temporary-idle/foundation-power.mjs stop",
+    "foundation:start": "node --experimental-strip-types ops/temporary-idle/foundation-power.mjs start",
     "deployment:worker": "node --experimental-strip-types --env-file-if-exists=.env.local scripts/run-deployment-worker.ts",
     "deployment:check-runtime": "node --experimental-strip-types scripts/run-deployment-worker.ts --check-runtime",
     "compensation:management:review": "node --experimental-strip-types ops/aws-sandbox/scripts/review-b5-shared-cell-author-compensation-management.ts"

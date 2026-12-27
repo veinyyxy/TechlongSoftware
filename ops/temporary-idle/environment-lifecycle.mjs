@@ -33,7 +33,7 @@ async function alias(c,io,recordName,missing=false){const r=await io.call('route
  ensure(!(r.IsTruncated&&name(r.NextRecordName)===name(recordName)&&r.NextRecordType==='A'),'ALIAS_PAGE_INCOMPLETE');if(missing&&rows.length===0)return null;ensure(rows.length===1&&rows[0].AliasTarget&&!rows[0].SetIdentifier,'EXACT_SIMPLE_ALIAS_REQUIRED');return rows[0];}
 function serviceScope(c,arn){const prefix=`arn:aws:ecs:${c.region}:${c.accountId}:service/`;ensure(arn?.startsWith(prefix),'SERVICE_ACCOUNT_REGION');const parts=arn.slice(prefix.length).split('/');ensure(parts.length===2&&parts.every(x=>/^[\w-]+$/.test(x)),'LONG_SERVICE_ARN_REQUIRED');return {cluster:parts[0],service:parts[1],arn};}
 function resolveNetwork(v,stack){if(Array.isArray(v))return v.map(x=>resolveNetwork(x,stack));if(!v||typeof v!=='object')return v;if(v.Ref){if(stack.bindings[v.Ref])return stack.bindings[v.Ref].physicalId;const x=stack.parameters[v.Ref];ensure(x!==undefined,'NETWORK_PARAMETER_BINDING_REQUIRED');return ['CommaDelimitedList','List<AWS::EC2::Subnet::Id>'].includes(stack.template.Parameters[v.Ref].Type)?x.split(','):x;}if(v['Fn::Split'])return String(resolveNetwork(v['Fn::Split'][1],stack)).split(v['Fn::Split'][0]);return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,resolveNetwork(x,stack)]));}
-function assertServiceTags(service,stack,role){
+export function assertServiceTags(service,stack,role){
  const rows=service.tags??[];ensure(Array.isArray(rows)&&rows.every(t=>typeof t.key==='string'&&typeof t.value==='string')&&new Set(rows.map(t=>t.key)).size===rows.length,'SERVICE_TAG_RESPONSE_INVALID');const tags=tagMap(rows);
  // CFN's exact physical binding is authoritative; system-tag propagation varies by resource type.
  for(const [key,value]of [['aws:cloudformation:stack-id',stack.stackId],['aws:cloudformation:logical-id',SERVICE[role]],['aws:cloudformation:stack-name',stack.stackId.split(':stack/')[1].split('/')[0]]])if(Object.hasOwn(tags,key))ensure(tags[key]===value,'SERVICE_NOT_OWNED_BY_EXACT_STACK');
@@ -45,7 +45,7 @@ function assertServiceTags(service,stack,role){
   ensure(Object.hasOwn(tags,Key)&&hash(tags[Key])===expected,'SERVICE_DECLARED_TAG_DRIFT');
  }
 }
-function assertFargateService(service,properties){
+export function assertFargateService(service,properties){
  const wanted=properties.CapacityProviderStrategy??[],actual=service.capacityProviderStrategy??[];ensure(Array.isArray(wanted)&&Array.isArray(actual),'SERVICE_FARGATE_STRATEGY_DRIFT');
  if(!wanted.length){ensure((properties.LaunchType===undefined||properties.LaunchType==='FARGATE')&&service.launchType==='FARGATE'&&!actual.length,'SERVICE_FARGATE_STRATEGY_DRIFT');return;}
  ensure(properties.LaunchType===undefined&&service.launchType==null&&wanted.length===1&&actual.length===1&&wanted[0].CapacityProvider==='FARGATE'&&actual[0].capacityProvider==='FARGATE','SERVICE_FARGATE_STRATEGY_DRIFT');

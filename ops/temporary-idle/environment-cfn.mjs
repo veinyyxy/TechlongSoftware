@@ -45,9 +45,9 @@ export function variant(base,role,mode,count=0){
  }else if(SERVICE[role])t.Resources[SERVICE[role]].Properties.DesiredCount=count;
  assertTemplate(role,t,mode);return t;
 }
-export async function readStack(c,io,role){
+export async function readStack(c,io,role,{allowCompleteRollback=false}={}){
  const id=c.stacks[role].stackId,sr=await io.call('cloudformation','describe-stacks',{StackName:id});ensure(sr.Stacks?.length===1&&sr.Stacks[0].StackId===id,'EXACT_STACK_UUID_REQUIRED');const s=sr.Stacks[0];
- ensure(['UPDATE_COMPLETE','CREATE_COMPLETE'].includes(s.StackStatus),'STACK_NOT_READY_INSPECT');
+ ensure(['UPDATE_COMPLETE','CREATE_COMPLETE'].includes(s.StackStatus)||allowCompleteRollback&&s.StackStatus==='UPDATE_ROLLBACK_COMPLETE','STACK_NOT_READY_INSPECT');
  const tr=await io.call('cloudformation','get-template',{StackName:id,TemplateStage:'Original'}),template=typeof tr.TemplateBody==='string'?JSON.parse(tr.TemplateBody):tr.TemplateBody;
  const rr=await io.call('cloudformation','list-stack-resources',{StackName:id});ensure(!rr.NextToken,'STACK_RESOURCE_PAGE_INCOMPLETE');const items=(rr.StackResourceSummaries??[]).filter(x=>x.ResourceStatus!=='DELETE_COMPLETE'),bindings={};
  for(const x of items){ensure(!bindings[x.LogicalResourceId]&&['CREATE_COMPLETE','UPDATE_COMPLETE'].includes(x.ResourceStatus),'RESOURCE_NOT_READY_OR_DUPLICATE');bindings[x.LogicalResourceId]={type:x.ResourceType,physicalId:x.PhysicalResourceId};}

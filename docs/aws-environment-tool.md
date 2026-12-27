@@ -1,5 +1,59 @@
 # 临时 AWS 测试环境启停工具
 
+## 现行两栈 SaaS 环境
+
+**节费工具已修复，离线验收通过。** 第二次审核的部分暂停恢复、协调锁和 Scheduler 修复已通过，共 136 项去重测试，0 项失败。真实 AWS 预览和启停待另行批准，T4.3 保持暂停。[本轮离线证据](../outputs/foundation-power-second-review/verification.md) · [上一轮离线证据](../outputs/foundation-power-review-offline/verification.md)
+
+从仓库根目录使用 `foundation:status`、`foundation:stop` 和 `foundation:start`。入口读取现有部署材料、Web 验收结果和控制库就绪回执。其中 `WEB_ACCEPTANCE_RECOVERED` 可作为 Web 成功证据。旧三栈命令和下方执行记录继续用于历史追溯。实际启停仍须由操作者按当次范围确认。
+
+```powershell
+npm.cmd run foundation:status -- .\aws_deploy_materials\ --profile techlong-sandbox-user
+
+npm.cmd run foundation:stop -- .\aws_deploy_materials\ --profile techlong-sandbox-user
+npm.cmd run foundation:stop -- .\aws_deploy_materials\ --profile techlong-sandbox-user --apply
+
+npm.cmd run foundation:stop -- .\aws_deploy_materials\ --profile techlong-sandbox-user --deep
+npm.cmd run foundation:stop -- .\aws_deploy_materials\ --profile techlong-sandbox-user --deep --apply
+
+npm.cmd run foundation:start -- .\aws_deploy_materials\ --profile techlong-sandbox-user
+npm.cmd run foundation:start -- .\aws_deploy_materials\ --profile techlong-sandbox-user --apply
+```
+
+材料目录和 `--profile` 一起定向目标。`status` 和省略 `--apply` 的命令只读取 AWS 元数据。`--apply` 使用同目录刚才审阅的计划及摘要。`--deep` 只用于暂停，恢复自动读取原暂停类型。首次执行和续跑都先检查实时清册，每次写入前再核对锁、已完成动作及外部漂移。尚无业务写入或结果不明的提交时，失败计划撤销自己的协调占用，可重新预览。已经部分执行时保留初始快照和协调锁，按结果中的 `next` 重跑原命令。需要先处理外部漂移时，输出冲突对象。已提交的动作先回读，确认后接着处理下一项。
+
+### 部分失败和协调锁恢复
+
+- `PARTIALLY_PAUSED` 时，可继续原 `stop --apply`，也可运行 `foundation:start` 预览恢复，再用原 `start --apply` 执行。恢复只撤回已核实的暂停效果。数据库仍为 `available` 时沿用现状。已经移除的 ALB 或 DNS 按原依赖补回。可证明从未执行的本批暂停 Change Set 会在恢复中撤销。
+- 切换到恢复执行后，原暂停批准立即失效。恢复中断时重跑原 `start --apply`。尚无法独立确认的写入会返回具体资源或步骤，保留原有协调保护并等待可确认的结果。
+- `PAUSE_LOCK_MISSING` 表示原批次保护已失效。已完成暂停时用同模式的 `foundation:stop` 重新预览并 `--apply` 补锁。正在恢复时用 `foundation:start` 预览并补锁。补锁核对资源归属和实际状态，只条件写入缺失的协调记录。镜像等恢复材料在恢复执行前核对。补锁回读通过后显示 `PAUSE_LOCK_REPAIRED`，若有未完成操作，按 `next` 继续原批准计划。
+- `COORDINATION_CONFLICT` 表示执行批次、审批或锁状态与现场不一致。`status` 保持只读并报告原因。由当前锁所属操作正常释放后重新预览。成功恢复会独立核对锁已释放，并在 `power/evidence/` 留证。
+
+| 资源或操作 | 普通暂停 | 深度暂停 | 恢复 |
+| --- | --- | --- | --- |
+| 平台及已核对租户 ECS | 暂停可确认的扩缩容和调度来源，副本归零并等待任务、ENI 及 IPv4 释放 | 排空后通过原栈移除必要服务对象 | 恢复原任务定义、镜像摘要、Secret 版本、副本和扩缩容 |
+| 共享 ALB、443 监听器、转发规则和 Alias | 保留 | 先解除已确认的租户和 Cell 引用，再通过原栈 UPDATE Change Set 移除。经创建审计证明的栈外租户 Alias 按原记录精确删除 | 依次恢复平台、Cell、租户。仅把租户模板中固定的入口参数更新为新值，并用 `CREATE` 恢复已批准的栈外 Alias。独立核对新 ARN、DNS、Hosted Zone、监听器及健康目标 |
+| 共享 PostgreSQL | 确认工作负载排空后原生停库，保留保护与数据 | 同普通暂停 | 仅恢复停前可用的实例，回读物理身份、私网、加密和删除保护 |
+| 栈、网络、目标组、数据库存储及备份、S3、ECR、Secrets、IAM、ACM、托管区、网关端点、DynamoDB、CloudFront | 保留 | 保留 | 沿用原资源 |
+
+每轮把原模板、可记录的输出和参数摘要、服务配置、DNS 记录、计划、操作意图和结果写入材料目录的 `power/`。CloudFormation 的 NoEcho 参数沿用原值。协调锁保护暂停中的资源，恢复独立回读通过后释放。`status` 显示历史状态、当前实读、差异、收费项目和建议命令。ECS 复起、ALB 漂移或已恢复后被重新停库会使旧成功计划失效。AWS 自动启动 RDS 后显示计算费用恢复，可重新预览暂停并保留最初快照。
+
+暂停前及恢复前检查 ECS 任务定义、私有 ECR 固定摘要、Secret ARN 和 VersionId、IAM 角色、VPC／子网／安全组、ACM 证书及 RDS 实际绑定的加密密钥。Secret JSON Key 只核对任务定义中的引用，元数据无法核对 Secret 正文。恢复后还要核实运行任务的镜像摘要、目标组健康 IP、DNS 和 HTTPS 探针。
+
+### 当前支持边界
+
+- Web 仍启用首开、存在非服务 ECS 任务、无法核实的租户、或 RDS 有额外使用方时，预览停止。启停工具通过现有 Web 准入配置、任务清册、网络和平台协调表判断，无数据库口令读取或 SQL 连接。控制面无法见到经外部 Lambda 等间接调用的全部任务来源。
+- Scheduler 和 EventBridge 需要核对全部目标、ECS 集群、准确任务定义版本及归属。Scheduler 的标签查询只使用 Schedule Group ARN，单个任务还须匹配 CloudFormation 物理绑定及模板中的任务名和组名。默认组和缺乏单任务归属证据的记录受到保护。原本禁用的调度仍保持禁用，无任务的环境无需创建调度组。正式常驻租户模板无 TTL 清理计划。遗留仍在执行的租户退役调度和间接目标会保留原状，存在冲突时停止预览。[AWS Scheduler 接口](https://docs.aws.amazon.com/scheduler/latest/APIReference/API_ListTagsForResource.html)
+- 深度暂停要求原模板副本数与暂停前一致，副本不同可用普通暂停原样恢复。栈外租户 Alias 必须能匹配原区域、托管区、租户栈、准确 DNS 目标及 CloudTrail 创建证据。审计不可读、记录超出可查询期限、用途未证实、共享依赖或 `firstOpen` 固定入口仍绑定旧 ALB 时，深度预览会停止。
+- 普通暂停后，原部署预览要求 RDS `available`。此时原删除工具仍可只读盘点，实际操作由 ACTIVE 协调锁保护。深度暂停时，原部署预览报告 ALB 缺失，原删除预览报告暂停模板缺少原始创建或部署凭据。同一离线环境恢复后，两个正式预览都识别了新 ALB。常规部署和删除从 `foundation:start` 恢复后继续。当前现场行为仍待另行授权核对。
+
+### 费用
+
+状态和预览使用资源实况中的任务架构、CPU、内存、副本、公网 IPv4 配置，ALB 可用区数和 RDS 存储规格。已有仓库报价覆盖加拿大中部 Linux x86、单 AZ `db.t4g.micro`、gp3 的组合。其他区域和规格显示资源数量及缺价原因。Fargate 用仓库按需价作为参考，Spot 折扣、滚动部署重叠和 ALB 扩容后的额外 IPv4 另计。
+
+加拿大中部、730 小时、一个 Web 副本和两个 ALB 公网 IPv4 的分项参考为正常 **USD 64.52/月**、普通暂停 **USD 27.91/月**、深度暂停 **USD 2.54/月**。合计后再舍入的工具报价可能相差 USD 0.01。暂停月费是持续保持暂停的折算；AWS 通常最多停库七天，`status` 使用 AWS 回读的自动启动时间，启动后 RDS 计算恢复计费。存储、超额备份／快照、S3、ECR、CloudFront、DNS、Secrets、请求和数据传输等仍可计费。该估算不代表账户停费账单。
+
+## 历史三栈工具记录
+
 2026-11-08，v2代码改造及只读接入。仅用于本项目测试环境，正式上线后移除；不是新部署框架或全账号清空工具。**代码/合成测试与只读计划通过，不等于真实云启停已验证。** 初版代码交付阶段未调用AWS；后续只读接入以以下当前记录为准。没有读取Secret值/PEM/.env或连接数据库，环境及费用未因代码提交或计划生成而停止。
 
 <a id="choose-environment-entrypoint"></a>

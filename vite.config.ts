@@ -1,5 +1,6 @@
+import { fileURLToPath } from "node:url";
 import vinext from "vinext";
-import { defineConfig } from "vite";
+import { build, defineConfig, esmExternalRequirePlugin, normalizePath, type Plugin } from "vite";
 import hostingConfig from "./.openai/hosting.json";
 import { sites } from "./build/sites-vite-plugin";
 import { localPlatformWorkerConfig } from "./scripts/local-deployment-platform.mjs";
@@ -8,6 +9,46 @@ const SITE_CREATOR_PLACEHOLDER_DATABASE_ID =
   "00000000-0000-4000-8000-000000000000";
 
 const { d1, r2 } = hostingConfig;
+
+const deploymentContracts = normalizePath(fileURLToPath(new URL("./lib/deployments/execution/", import.meta.url)));
+const tenantManagementTls = normalizePath(fileURLToPath(new URL("./ops/platform-hosting-v1/tenant-management-tls.cjs", import.meta.url)));
+
+function workerCommonJs(): Plugin {
+  return {
+    name: "worker-local-commonjs",
+    apply: "serve",
+    enforce: "pre",
+    applyToEnvironment: ({ name }) => name === "rsc" || name === "ssr",
+    async transform(_code, id) {
+      if (!id.endsWith(".cjs") || (!id.startsWith(deploymentContracts) && id !== tenantManagementTls)) return;
+
+      // The dev module runner receives ESM. Use the same CommonJS interop as
+      // Cloudflare's dependency optimizer for Node built-ins in these local files.
+      const result = await build({
+        configFile: false,
+        envDir: false,
+        publicDir: false,
+        logLevel: "silent",
+        build: {
+          lib: { entry: id, formats: ["es"], fileName: "worker-module" },
+          write: false,
+          minify: false,
+          sourcemap: true,
+          rolldownOptions: {
+            platform: "neutral",
+            plugins: [esmExternalRequirePlugin({ external: [/^node:/], skipDuplicateCheck: true })],
+          },
+        },
+      });
+      const output = Array.isArray(result) ? result[0].output[0] : undefined;
+      if (output?.type !== "chunk") throw new Error(`Could not compile local Worker module ${id}`);
+      for (const file of Object.keys(output.modules)) {
+        if (file.startsWith(deploymentContracts) && file !== id) this.addWatchFile(file);
+      }
+      return { code: output.code, map: output.map };
+    },
+  };
+}
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
@@ -57,6 +98,7 @@ export default defineConfig(async () => {
     plugins: [
       vinext(),
       sites(),
+      workerCommonJs(),
       cloudflare({
         viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
         config: localBindingConfig,
