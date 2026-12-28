@@ -39,6 +39,10 @@
 
 Webhook 签名密钥只用于对应的环境。Stripe CLI、本地环境和生产 Workbench 端点会各自生成不同的 `whsec_...` 值，不能混用。
 
+第一阶段独立 Stripe 应用在首次付款事务内保存已验签事件的 ID、类型和原始载荷摘要绑定。重复通知分别验证本次通知与同笔付款的原事件。原事件缺失、类型或摘要被修改、或者历史证据不足时，回调保持未确认，订阅周期和开通状态保持原样。控制库发布前应核对 0029 及 Stripe Webhook 最小权限。 [运行配置及迁移说明](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约)
+
+本轮 E09、E12 及原有回归共 165 项离线通过，等待独立审核。 [验收与实测计数](../outputs/platform-stripe-phase1-event-binding-review/verification.md)
+
 ## 支付成功测试
 
 1. 用普通企业 Owner 登录，进入“选择套餐”。

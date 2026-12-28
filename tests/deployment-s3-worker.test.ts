@@ -940,6 +940,7 @@ export async function runPortableFirstOpenFixture(input: {
     mediaBucket: string }): Promise<void>;
   onActivation?(receipt: FirstOpenSwapSibling & { executionId: string; instanceId: string; environmentId: string; region: string;
     revision: 0; claims: number; imageDigest: string; events: string[]; tenantStackId: string; tenantDatabase: string;
+    effects: { tenantWorkloads: number; runtimeSecrets: number; databases: number; activations: number; activationReadbacks: number };
     runtimeSecretArn: string; tenantServiceArn: string; tenantExecutionRoleArn: string; mediaBucket: string; mediaPrefix: string;
     retirement?: PortableRetirementEvidence;
     certificateFingerprintSha256?: string;
@@ -1672,7 +1673,7 @@ export async function runPortableFirstOpenFixture(input: {
       },
     }, "web_child");
     const result = await input.invokeChild({
-      env, now: runtimeClock, readLocal, signal: options.signal,
+      env: { ...env, NODE_ENV: "production" }, now: runtimeClock, readLocal, signal: options.signal,
       openRds(currentEnv, binding) {
         const simulated = options.openRds!(currentEnv, binding);
         nativeRepository = native ? createSection8NativeRepositorySql({ context, environment: scope, executionId: approval.executionId,
@@ -1954,6 +1955,10 @@ export async function runPortableFirstOpenFixture(input: {
   }
   await input.onActivation?.({ executionId: approval.executionId,
     environmentId: scope.environmentId, region: scope.region, revision: 0, claims,
+    effects: { tenantWorkloads: calls.filter(call => call === "create").length,
+      runtimeSecrets: writes.filter(write => write === "secret:prepare").length,
+      databases: writes.filter(write => write === "tenant:bootstrap").length,
+      activations: activationWrites, activationReadbacks: activationReads },
     imageDigest: release.image.manifestDigest, events,
     ...(approved && { approvedScopeSha256: approved.approvedScopeSha256, reviewSha256: approved.reviewSha256 }),
     ...(paymentProof && { paymentProof: { ...paymentProof, authorizationReads } }),

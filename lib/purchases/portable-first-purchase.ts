@@ -12,7 +12,7 @@ export const PORTABLE_PURCHASE_SQL = {
   attach: "SELECT platform_first_purchase.attach(?, ?, ?, ?, ?) AS value",
   read: "SELECT platform_first_purchase.read_order(?, ?) AS value",
   webhookOrder: "SELECT platform_first_purchase.webhook_order(?) AS value",
-  complete: "SELECT platform_first_purchase.complete(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS value",
+  complete: "SELECT public.complete_portable_stripe_purchase(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS value",
 } as const;
 
 type Database = <T>(statement: string, args: (string | number)[]) => Promise<T | null>;
@@ -97,6 +97,7 @@ export async function receivePortableFirstPurchase(input: {
   const { id: sessionId, payment_intent: intent, currency, amount_total: amount, client_reference_id: orderId } = checkout;
   if (checkout.livemode !== live || checkout.mode !== "payment" || checkout.payment_status !== "paid" || checkout.status !== "complete" ||
       typeof orderId !== "string" || !/^ord_[a-f0-9]{24}$/.test(orderId) || metadata?.subscription_purchase_order_id !== orderId ||
+      metadata.subscription_id !== undefined ||
       typeof sessionId !== "string" || !new RegExp(`^cs_${scope.mode}_[A-Za-z0-9]{1,200}$`).test(sessionId) ||
       typeof intent !== "string" || !/^pi_[A-Za-z0-9]{1,200}$/.test(intent) ||
       typeof currency !== "string" || !/^[a-z]{3}$/.test(currency) ||
@@ -105,6 +106,7 @@ export async function receivePortableFirstPurchase(input: {
   const order = await input.webhook<{ workspaceId: string; planId: string; sessionId: string | null;
     status: string; releaseId: string; environmentKind: "aws_sandbox" | "aws_production" | null }>(PORTABLE_PURCHASE_SQL.webhookOrder, [orderId]);
   if (!order || (order.sessionId && order.sessionId !== sessionId) ||
+      (metadata.workspace_id !== undefined && metadata.workspace_id !== order.workspaceId) ||
       orderId !== await portablePurchaseOrderId(scope, order.workspaceId)) return "ignored";
   if (!order.sessionId || !["checkout_pending", "paid"].includes(order.status) ||
       !/^release_[a-f0-9]{32}$/.test(order.releaseId) ||

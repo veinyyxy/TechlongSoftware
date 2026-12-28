@@ -2,6 +2,7 @@
 import { readSandboxPurchaseConfiguration, SANDBOX_PURCHASE_BINDINGS } from '../../lib/purchases/sandbox-first-purchase-config.ts';
 import { isRdsControlDatabaseDeployment, readRdsControlDatabaseTarget } from '../../db/postgres-rds-target.ts';
 import { readFirstOpenEnvironment } from './first-open-environment.ts';
+import { platformStripeFlag, platformStripeMode, readPlatformStripe } from '../../lib/payments/platform-stripe-config.ts';
 export const CLOSED_BINDINGS=Object.freeze({
   AWS_INITIALIZED_REQUESTS_ENABLED:'false',DEPLOYMENT_WORKER_ENABLED:'false',AWS_APPLY_ENABLED:'false',
   TECHLONG_PLATFORM_CONTROLLER_ENABLED:'false',TECHLONG_PLATFORM_CONTROL_LOCAL:'false',TECHLONG_PLATFORM_CONTROL_HOSTED:'false',
@@ -13,9 +14,10 @@ export const FORBIDDEN=Object.freeze(['TECHLONG_PLATFORM_CONTROLLER_PRIVATE_KEY'
   'VINEXT_TRUSTED_HOSTS','VINEXT_TRUST_PROXY','STRIPE_SECRET_KEY','STRIPE_WEBHOOK_SECRET']);
 export const must=(v,code)=>{if(!v)throw Error('PLATFORM_HOSTING_'+code);};
 export const portablePurchaseFlag = 'TECHLONG_PLATFORM_FIRST_PURCHASE';
-export const portableStripeMode = 'TECHLONG_PLATFORM_STRIPE_MODE';
+export const portableStripeMode = platformStripeMode;
 const stripeBindingNames = ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'];
 export function readPortablePurchaseMode(env) {
+  if (env[platformStripeFlag] !== undefined) return null;
   if (env[portablePurchaseFlag] === undefined && env[portableStripeMode] === undefined) return null;
   const mode = env[portableStripeMode];
   must(env[portablePurchaseFlag] === 'enabled-v1' && (mode === 'test' || mode === 'live') &&
@@ -35,16 +37,21 @@ export function readPortablePurchaseMode(env) {
 export const canonicalBuildEpoch=/^(?:0|[1-9][0-9]{0,10})$/;
 export function assertRuntimeEnvironment(env){
   const portable = readPortablePurchaseMode(env);
-  must(FORBIDDEN.every(k=>!env[k] || (portable && stripeBindingNames.includes(k)))&&env.NODE_TLS_REJECT_UNAUTHORIZED!=='0'&&
+  const stripeConfigured = env[platformStripeFlag] !== undefined;
+  must(FORBIDDEN.every(k=>!env[k] || ((portable || stripeConfigured) && stripeBindingNames.includes(k)))&&env.NODE_TLS_REJECT_UNAUTHORIZED!=='0'&&
     !Object.keys(env).some(k=>/^AWS_ENDPOINT_URL/.test(k))&&Object.entries(CLOSED_BINDINGS).every(([k,v])=>!env[k]||env[k]===v),'CLOSED_RUNTIME_REQUIRED');
   if(env.TECHLONG_SANDBOX_FIRST_PURCHASE==='true') {
     must(readSandboxPurchaseConfiguration(env)&&
       CLOSED_BINDINGS.TECHLONG_PLATFORM_CONTROL_HOSTED===(env.TECHLONG_PLATFORM_CONTROL_HOSTED??'false'),'FIRST_PURCHASE_SCOPE');
   } else {
     must(SANDBOX_PURCHASE_BINDINGS.filter(k=>k.startsWith('TECHLONG_SANDBOX_')&&k!=='TECHLONG_SANDBOX_FIRST_PURCHASE')
-      .every(k=>!env[k] || (portable && k==='TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB')),'FIRST_PURCHASE_DISABLED');
+      .every(k=>!env[k] || ((portable || stripeConfigured) && k==='TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB')),'FIRST_PURCHASE_DISABLED');
   }
 }
+export const independentStripeMode = env => {
+  const stripe = readPlatformStripe(env);
+  return stripe.status === 'ready' && stripe.native ? stripe.mode : null;
+};
 export function buildEnvironment(env){
   // Never forward DATABASE_URL, NEXT_PUBLIC_*, AWS/Git/Cloudflare or Node overrides.
   const names=new Set(['systemroot','windir','temp','tmp','localappdata','appdata','userprofile','path']);

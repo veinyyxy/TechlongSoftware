@@ -1,6 +1,8 @@
 # SaaS 租户首次开通总方案
 
-**当前独立改造｜ECS 任务分页及租户 TLS 证书恢复修复完成，平台部署与租户开通生命周期分离离线验收通过。** 唯一继续点为离线验收交付。真实启用须另行授权，T4.3 正式切换继续暂停。 [第 6.1 节](#tenant-opening-ecs-task-pagination) · [真实准备暂停台账](#sandbox-live-preparation-paused)
+**当前检查点｜第一阶段 SaaS 平台 Stripe 独立支付离线验收通过。** E09、E12 修复及 165 项复验通过，等待独立审核。T4.3 正式切换继续暂停。 [第 6.1 节](#platform-stripe-independence)
+
+**此前独立改造｜ECS 任务分页及租户 TLS 证书恢复修复完成，平台部署与租户开通生命周期分离离线验收通过。** 真实启用须另行授权。 [第 6.1 节](#tenant-opening-ecs-task-pagination) · [真实准备暂停台账](#sandbox-live-preparation-paused)
 
 **2026-11-27（温尼伯）历史架构记录。** Web 容器按单启动独立 Node.js 子进程。基础设施定稿为单 VPC、共享公网 ALB、平台与租户独立 Fargate 服务、一个私有 RDS 实例内两个业务库。T1–T3、T4.1 原完成记录及 Web 子进程离线证据保留。 [共享 ALB 与 RDS 变更定稿](saas-first-open-shared-alb-rds-change.md) · [Web 子进程变更](saas-first-open-web-child-process-change.md)
 
@@ -169,6 +171,51 @@
 <a id="first-open-current"></a>
 
 ### 6.1 跟踪表：每次推进更新哪一行
+
+<a id="platform-stripe-independence"></a>
+#### 第一阶段 SaaS 平台 Stripe 独立支付离线验收通过
+
+- **两条审核反例。** RDS 和 Neon 适配路径中，E09 把原事件改成另一成功类型、E12 把原事件载荷哈希替换成另一合法格式值后改投不同通知，修复前都返回 200 并各写入一次错误摘要。修复后均返回 500，错误写入零。恢复可信证据后各补写一次，重复通知的延期、订单、付款及开通写入增量均为零。 [前后对照和原始回执](../outputs/platform-stripe-phase1-event-binding-review/verification.md)
+- **实现及权限。** [0029](../db/postgres-migrations/0029_stripe_signed_payment_event.sql) 将已验签事件的精确 ID、类型及原始请求字节摘要在首次付款事务内独立绑定。后续通知分别校验新旧证据。原生首购复用原受限购买函数，回调身份执行无提权的封装。空库、0028 兼容升级和重复执行通过。缺少回调授权或普通 Web、PUBLIC 扩权时拒绝就绪，0025–0028 字节及历史付款保留。
+- **复验。** 原 157 项逐名称匹配，新增 8 项，共 165 项通过。E01–E15、M01–M12、H01–H15 全部通过。加拿大及爱尔兰均完成真实本机同宿主的三单审批与开通、A 三次续费、16 次历史重放，续费和重放的开通写入为零。两地旧版兼容及租户隔离均通过。TypeScript 通过，ESLint 0 错误、7 项既有警告。 [汇总](../outputs/platform-stripe-phase1-event-binding-review/acceptance.json) · [逐名称比较](../outputs/platform-stripe-phase1-event-binding-review/prior-test-name-comparison.json)
+- **范围与停点。** Node.js 进程、回环 HTTP 和 TLS 实际运行，AWS、Stripe 及数据库使用替身。54 份测试输入和用户目标材料前后摘要一致，真实云、数据库、GitHub、镜像、扣款和开通操作均为零。等待独立审核。第二阶段尚未开始，T4.3 正式切换继续暂停。
+
+##### 上轮审核回执 · 157 项通过
+
+#### SaaS 平台 Stripe 独立支付第一阶段结算证据审核修正完成，全部离线验收通过
+
+- **原事件关联。** RDS 和 Neon 两条路径均复现首次回读 500、改为不存在的原事件后重放误回 200 并写入摘要。修复后重放为 500，摘要保持空。正式路径在同一条 SQL 中核对原始成功事件的提供商、类型、状态、载荷摘要及业务关联，同时锁定付款、订单及原事件。只有实际订阅周期吻合才可补写缺失摘要。另一个合法事件仍可幂等处理。
+- **人工核对。** 普通购买备注且缺失证据时，两条路径由误回 200 和人工核对改为 500。 [0028](../db/postgres-migrations/0028_stripe_original_event_and_review.sql) 为已取消或过期后收款、订阅变化等合法路径保存独立原因。正式控制库入口验证空库、0027 升级一次提交、同版重复零写入及列级权限反例。旧备注、历史订单和 0025–0027 字节保留。
+- **验收。** E01–E15、M01–M12、H01–H15 及原 151 项已重新执行，含新增 6 项共 157 项通过，失败、跳过和取消均为零。TypeScript 通过，ESLint 0 错误、7 项既有警告。加拿大和爱尔兰各一次模拟部署，同一真实本机 Web 宿主各开通 A、B、C 三单。各地 A 三次续费、16 次历史重放，续费和重放新增子进程、领取、执行及资源均为零。真实 HTTP、Node.js 进程和本机 TLS 与模拟 AWS、Stripe 和数据库分别记证。 [逐项验收](../outputs/platform-stripe-phase1-settlement-review/verification.md) · [测试回执](../outputs/platform-stripe-phase1-settlement-review/acceptance.json)
+- **范围与唯一下一步。** 实际部署材料摘要一致。真实云、数据库、Stripe、GitHub、镜像及开通操作均为零。第二阶段等待用户确认，不安排云操作。T4.3 正式切换继续暂停。
+
+##### 上轮审核回执 · 151 项通过
+
+#### SaaS 平台 Stripe 独立支付第一阶段最终离线验收通过
+
+- **P1 历史付款。** 修复前两地暂停、逾期和取消后的原事件重放均为 500。修复后按 [0027](../db/postgres-migrations/0027_stripe_settlement_confirmation.sql) 保存的独立结算确认及原事件校验返回 200 和重复标识，无延期或重新激活。回读不明、原周期不符及凭据损坏仍被拦截。历史空凭据需要再次取得严格回读证据，迁移不回填未经核验的记录。RDS 和 Neon 适配路径及托管首购共复验 H01–H15。
+- **P2 新版同链。** 加拿大和爱尔兰从正式部署绑定加载独立 Stripe 变量，各完成一次 Web 发布、同宿主三笔付款和开通。A 租户三次续费后各为 1 笔首购、3 笔续费、4 笔成功付款、1 条订阅及 1 个实例。两地各保持 3 个实际子进程及 3 次 Worker 领取，Web PID、栈、ECS、运行 Secret、数据库和绑定摘要保持一致。每地四条原付款在四种状态下共 16 次重放，新增延期、启动和开通执行均为零。A 退役后 B、C 保持可用。
+- **验收。** 151 项通过，含此前 145 项和新增 6 项，失败、跳过和取消均为零。TypeScript 通过，ESLint 0 错误、7 项既有警告。正式 HTTP、Node.js 进程和本机 TLS 实际执行，AWS、Stripe、Neon、RDS 及租户数据库均为替身。真实材料 SHA-256 一致，0025、0026 保持原摘要。 [修复对照和命令](../outputs/platform-stripe-phase1-final-review/verification.md) · [结果回执](../outputs/platform-stripe-phase1-final-review/acceptance.json)
+- **停点与唯一下一步。** 真实云端、数据库迁移、发布、GitHub、扣款及开通均无操作，新增固定费用为零。T4.3 正式切换继续暂停。等待用户确认是否进入第二阶段 AWS Stripe 部署配置改造。
+
+##### 上轮审核回执 · 145 项通过
+
+#### SaaS 平台 Stripe 独立支付第一阶段审核修正完成，离线验收通过
+
+- **P0 续费唯一索引。** [0026](../db/postgres-migrations/0026_stripe_subscription_settlement.sql) 将原同名索引限定在首次购买订单，保留历史订单、原订阅及支付幂等约束。两地首购后各连续续费三次，每地四条订单和付款、一条订阅、三次延期，续费增加开通作业和子进程均为零。空库、从 0025 升级并独立回读及同版重复执行均通过。
+- **P1 订阅回读。** 事务按原订阅、工作区、产品、状态和周期核对唯一写入目标。零行、错行、多行、状态变化及付款或订单写入失败均回滚。提交后按独立连接核对付款关联和实际周期；结果不明保留原订单处理记录和重送能力，已提交的续费不会重放。
+- **P1 首购履约暂缺。** 合法已付款首购遇到缺失、错摘要或跨环境绑定时返回 503。恢复同一绑定后可重送同一事件，付款及待审批登记各一次，子进程零启动。已有订阅付款及续费与首购绑定独立。
+- **P1 旧版 AWS 兼容。** 有效旧版配置恢复限定首购页面、继续付款及回调。新版启用按新版工作，关闭或无效时仍禁用在线付款。原本地 Neon 兼容路径重新通过。
+- **验收。** 原 116 项重新通过，新增 29 项覆盖审核反例、Schema 和控制库入口，合计 145 项通过，失败、跳过和取消均为零。加拿大与爱尔兰各一次模拟部署并连续开通三单，子进程和本机 TLS 实际执行，A 退役后 B、C 正常，跨租户和跨环境越权写入均为零。TypeScript 通过，定向 ESLint 0 错误、7 项既有警告。 [命令、对照和证据](../outputs/platform-stripe-phase1-review/verification.md) · [汇总回执](../outputs/platform-stripe-phase1-review/acceptance.json)
+- **范围与唯一下一步。** 真实 AWS、Stripe、数据库连接及迁移、数据库服务启停、资源及 IAM 变更、GitHub、镜像发布、付款及真实开通均为零。真实部署材料 SHA-256 前后一致。T4.3 正式数据库切换继续暂停。唯一下一步是第二阶段改造 AWS 部署工具，接入独立的平台 Stripe 配置、Secrets Manager 固定版本、IAM 权限及 ECS Web 部署注入。 [第二阶段接线要求](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约)
+
+##### 审核前的第一阶段回执 · 116 项通过
+
+- **交付。** 独立平台 Stripe 开关、test/live 凭据门禁及 Node／Workers 兼容读取。原账单和套餐页面展示当前与历史订阅、待付款订单、付款记录及取消入口。续费和已有订阅付款复用原订单、交易周期及控制库事务。新购继续使用经核验的模板、发布和履约绑定。平台支付密钥未转交租户；Webhook 记录付款和必要的待审批状态，现有审批和开通独立运行。
+- **数据库。** [0025 增量权限](../db/postgres-migrations/0025_platform_stripe_billing.sql) 为既有 Web 和 Stripe Webhook 登录角色补齐列级权限。RDS 使用独立回调角色、按付款对象串行处理、单事务及新连接回读。Neon 继续使用现有 HTTP 适配层。保留已应用迁移和业务数据。`0025` 的实际安装和环境授权留到第二阶段。
+- **验收。** 最终 116 项通过，失败、跳过和取消均为零。加拿大和爱尔兰各验证新购、已有订阅付款、有效续费及逾期续费，另验证过期会话。各五次模拟 Stripe 会话、三次已有订阅写入、24 次独立查询及三次故障事务回滚，越权写入为零。两地原开通联测各三单，正式本机租户 TLS、一次领取、激活回读及 A 失败或退役后 B/C 隔离均通过。另验证 Neon 适配路径上的合成 live 续费和重复回调。 [实际命令及证据](../outputs/platform-stripe-phase1/verification.md) · [汇总回执](../outputs/platform-stripe-phase1/acceptance.json)
+- **范围核对。** 真实 AWS、Stripe、数据库连接及启停、扣款、IAM、发布、GitHub 和真实开通均为零。原目标配置摘要一致，租户后端代码未修改。无新增常驻资源及固定月费。T4.3 正式数据库切换继续暂停。
+- **唯一下一步。** 第二阶段改造 AWS 部署工具，接入独立的平台 Stripe 配置、Secrets Manager 固定版本、IAM 权限和 ECS Web 部署注入。 [运行字段、角色和事件](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约)
 
 <a id="control-test-data-import-fargate"></a>
 #### 通过一次性 Fargate 导入 Neon 测试业务数据 · 离线验收通过

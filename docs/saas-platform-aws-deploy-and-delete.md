@@ -227,6 +227,38 @@ npm.cmd run foundation:config -- .\aws_deploy_materials\
 
 ### 正式 Web 付款与首开材料
 
+#### 平台 Stripe 独立支付 · 第一阶段应用契约
+
+**第一阶段 SaaS 平台 Stripe 独立支付离线验收通过。** 原始付款事件的类型和载荷摘要修正后，原 157 项和新增 8 项全部通过。加拿大和爱尔兰各完成三单付款与开通、同一订阅连续三次续费及 16 次历史通知重放。当前停在独立审核。 [本轮验收](../outputs/platform-stripe-phase1-event-binding-review/verification.md) · [157 项历史回执](../outputs/platform-stripe-phase1-settlement-review/verification.md) · [原验收](../outputs/platform-stripe-phase1/verification.md)
+
+平台收款、订单履约和租户自己的收款分别授权。已有待付款订阅和续费只依赖平台支付配置及控制库。需要创建租户资源的新购仍在 Checkout 前核对套餐、模板、经核验的发布版本和环境履约准入。签名回调登记付款和待开通，后续审批与 Web 子进程分别执行。支付确认页只读取当前工作区的付款状态。
+
+| 运行变量 | 约束 | 第二阶段注入方式 |
+|---|---|---|
+| `TECHLONG_PLATFORM_STRIPE_ENABLED` | `true` 明确启用，`false` 明确关闭。省略时沿用已有兼容路径。 | Web 普通环境变量 |
+| `TECHLONG_PLATFORM_STRIPE_MODE` | `test` 或 `live` | Web 普通环境变量 |
+| `STRIPE_PUBLISHABLE_KEY` | `pk_test_` 或 `pk_live_`，须匹配模式 | 非敏感配置，应用目前无需发送给浏览器 |
+| `STRIPE_SECRET_KEY` | `sk_` 或受限 `rk_`，模式必须一致 | 平台 API 密钥专用固定版本 Secret |
+| `STRIPE_WEBHOOK_SECRET` | 同一 Stripe 账号和模式下该回调端点的独立 `whsec_` | 平台 Webhook 密钥专用固定版本 Secret |
+| `TECHLONG_PLATFORM_INGRESS`、`TECHLONG_PLATFORM_PUBLIC_ORIGIN` | AWS 为 `alb-https-v1` 和本环境 HTTPS 根域名 | 沿用 Web 普通环境变量 |
+| `TECHLONG_SAAS_CONTROL_RDS_URL`、`TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB` | 同一私有 `techlong_control`，固定 `verify-full`，Web 和 Webhook 为独立登录角色 | 沿用各自固定版本 Secret，后者保留兼容变量名 |
+
+明确禁用覆盖旧选择。明确启用时新契约优先，与旧专用 Sandbox 收款或不同的兼容凭据冲突时拒绝支付。旧 Node 部署或本地 Workers 未设置新开关时沿用原配置。格式校验通过后仍需对实际 Stripe 账号、Dashboard 模式、API Key 权限和端点签名密钥做独立验收。部署材料只存 ARN、JSON 键名和固定 `VersionId`，所有凭据只进入 Web 服务端。平台支付密钥不交给开通子进程或租户运行 Secret。
+
+第二阶段在同一目标配置接入上表。先确认 `techlong_platform_web_acceptance_v1` 与 `techlong_sandbox_first_purchase_webhook` 登录角色，再从正式控制库初始化或升级入口核对 [0025](../db/postgres-migrations/0025_platform_stripe_billing.sql) 至 [0029](../db/postgres-migrations/0029_stripe_signed_payment_event.sql) 的账本、支付列级权限和实际索引。0026 保留首次购买的唯一订阅绑定和历次续费关联。0027 支持结算确认摘要一次写入。0028 增加原事件类型读取和人工核对字段。0029 增加付款级原始事件绑定，并用调用者权限的入口在原生首购事务内写入。发布新版 Web 前核对这五条迁移的就绪回执。沿用 `platform_first_purchase` 受限函数及发布目录保护新购。Web ECS **执行角色**增加两个平台 Stripe Secret 固定版本的 `GetSecretValue`，继续限定两份控制库登录及区域 CA 的固定版本权限。客户管理 KMS 密钥仅补相应的受限解密。Web **任务角色**沿用现有权限。保留现有 Web 到 `https://api.stripe.com` 的 TLS、目标限制及 Stripe 鉴权。
+
+收到合法首购付款回调但履约绑定暂不可用时，Webhook 返回 503。恢复原环境绑定后可从 Stripe 重送同一事件。续费更新行数或订阅状态不符合订单时，控制库事务回滚，Stripe 可重送。提交应答或订阅周期回读不明确时，先核对相同订单、Checkout Session、PaymentIntent 和实际计费周期。已完成延期的付款重送只确认原结果。旧版有效 AWS 配置仍可完成原限定范围的首次购买及继续付款。独立配置的显式关闭或错误会停止相应在线支付入口。
+
+首次验签付款与事件 ID、事件类型及原始请求字节的 SHA-256 在同一付款事务绑定。结算回读同时检查当前通知和付款引用的原始 Stripe 成功事件、处理状态、订单或 Checkout 归属。不同合法事件 ID 可对应同一笔付款，其各自载荷摘要独立核对。缺失的结算摘要仅在原始证据和实际计费周期相符后写入一次。原生首购在受限数据库调用成功时保存原始绑定，提交后独立回读，重复通知沿用已提交的记录。
+
+订阅暂停、逾期、取消或再次续费后，包含原事件类型和哈希的既有可信确认摘要可支持历史重放。旧付款缺少独立绑定、且只有更早的确认摘要或尚未确认时，需要重送匹配的原始已验签通知才能核对原事件。0029 保留这些历史记录，证据不足时继续保持未确认。
+
+付款备注继续用于展示。已取消或过期的订单或 Checkout 延迟收款，以及付款时订阅变化而无法安全激活的情形，由正式业务分支写入 `stripe_review_reason`。回读同时要求原始事件和付款归属正确。0028 保留原备注和历史付款；旧备注不会自动转换为人工核对状态。普通 Web 角色无法写入人工核对原因或结算确认摘要。
+
+Stripe Dashboard 在当前账号和模式配置 `https://<本环境平台域名>/api/stripe/webhook`。订阅 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed` 和 `checkout.session.expired`。如沿用 `payment_intent.payment_failed`，只有已绑定的相同付款意图可更新订单。独立应用配置不要求租户镜像、开通开关或安装材料，发布及环境绑定仍用于需要租户履约的新购。
+
+以下保留第一阶段之前的部署工具和履约配置记录。真实部署注入属于第二阶段。
+
 1. 在同一个 `target.json` 的 `firstOpen.stripe` 指定 `secretKey` 和 `webhookSecret`，各用 `arn`、`jsonKey`、`versionId` 引用固定 Secret。`stripePublishableKey` 决定 test 或 live 模式。实际值由 ECS 注入，仅付款专用处理器可读取。Stripe 的回调地址使用本环境公开域名的 `/api/stripe/webhook`。Web 和回调继续使用各自的控制库角色。
 2. 将环境租户镜像对应的已封存发布候选放在 `firstOpen.tenantReleaseCandidate`，其仓库与 `firstOpen.tenantImage` 一致。按下文的 `prepare-platform-control.mjs plan/apply` 核对注册表清单，安装并校验控制库发布目录，通过 `registerVerifiedRelease` 登记，再换连接回读。配置 Stripe 时同时核对 `platform_first_purchase` 的受限函数及授权。Web 发布预览使用目录登记摘要、`portablePurchaseSha256` 和首开权限证明。材料不匹配或独立回读缺失时停止。
 3. `firstOpen.installation` 只接收环境级版本和授权引用。填写 `baselineVersions`、`control`、`bootstrapLogin`、`bootstrapSeed`、`mediaRoleBoundaryArn`、`tenantExecutionRoleBoundaryArn`、`cleanup` 和 `tenantPayment`。两份 IAM 边界各有固定职责。`tenantPayment` 的测试模式固定本环境获批的测试 Secret，正式模式查询同环境同工作区的有效授权。付款回调登记作业，管理员批准时冻结执行范围，物理绑定由领取后的真实资源回读登记。

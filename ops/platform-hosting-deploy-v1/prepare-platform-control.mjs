@@ -34,6 +34,15 @@ const firstOpenLifecycleMigrations = ['0017_first_open_approval_snapshots.sql', 
   '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql',
   '0022_first_open_payment_reapproval.sql', '0023_first_open_writer_lifecycle_claim.sql',
   '0024_first_open_tenant_namespace.sql']
+const stripeBillingMigrations = ['0025_platform_stripe_billing.sql', '0026_stripe_subscription_settlement.sql',
+  '0027_stripe_settlement_confirmation.sql', '0028_stripe_original_event_and_review.sql', '0029_stripe_signed_payment_event.sql']
+const readStripeIndexSql = `SELECT i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
+    AND i.indnkeyatts = 1 AND i.indnatts = 1 AND a.attname = 'subscription_id' AS "validKey",
+    pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+  WHERE i.indexrelid = pg_catalog.to_regclass('public.subscription_purchase_orders_subscription_unique')
+    AND i.indrelid = 'public.subscription_purchase_orders'::regclass`
 const controlLockSql = 'SELECT pg_try_advisory_xact_lock(1246841221, 1245955122) AS locked'
 const catalogPathSql = 'SET LOCAL search_path = pg_catalog, public'
 const identitySql = `SELECT current_database() AS db, session_user AS login, current_user AS role,
@@ -86,10 +95,14 @@ async function controlResourceMigrations(target) {
     sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8') }))) : []
 }
 
+const controlStripeMigrations = () => Promise.all(stripeBillingMigrations.map(async filename => ({ filename,
+  sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8') })))
+
 export async function controlApprovedLedger(target, host) {
   const { plan } = await planFirstOpenRds0014({ host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' },
     { region: target.scope.region, instanceId: target.rds.identifier, caSha256: target.rds.ca.sha256 })
-  return [...plan.priorLedger, plan.migration, ...(await controlResourceMigrations(target)).map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))]
+  return [...plan.priorLedger, plan.migration, ...[...await controlResourceMigrations(target), ...await controlStripeMigrations()]
+    .map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))]
 }
 
 function one(result, code) {
@@ -137,20 +150,83 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
   if (!catalog.has_ledger) {
     requireState(catalog.schemas === '0' && catalog.public_objects === '0' && roles.length === 0,
       'CONTROL_EMPTY_CATALOG_REQUIRED')
-    return { mode: 'initialize', databaseOid: oid, ...(later.length > 2 && { lifecycle: 'pending' }) }
+    return { mode: 'initialize', databaseOid: oid, appliedStripe: 0,
+      ...(later.some(row => firstOpenLifecycleMigrations.includes(row.filename)) && { lifecycle: 'pending' }) }
   }
-  const lifecycleExpected = later.length > 2
+  const { rows } = await client.query('SELECT filename, checksum FROM public.schema_migrations ORDER BY filename')
+  const lifecycleMigrations = later.filter(row => !stripeBillingMigrations.includes(row.filename))
+  const stripeMigrations = later.filter(row => stripeBillingMigrations.includes(row.filename))
+  const appliedStripe = rows.filter(row => stripeBillingMigrations.includes(row.filename))
+  requireState(appliedStripe.every((row, i) => row.filename === stripeMigrations[i]?.filename &&
+    row.checksum === stripeMigrations[i]?.checksum), 'CONTROL_STRIPE_LEDGER_PARTIAL')
+  const lifecycleExpected = lifecycleMigrations.length > 2
   let lifecycle
   let appliedLifecycle = 0
   if (lifecycleExpected) {
-    const { rows } = await client.query('SELECT filename, checksum FROM public.schema_migrations ORDER BY filename')
     const applied = rows.filter(row => firstOpenLifecycleMigrations.includes(row.filename))
     appliedLifecycle = applied.length
     requireState(appliedLifecycle !== 1 && applied.every((row, i) => row.filename === firstOpenLifecycleMigrations[i]),
       'CONTROL_FIRST_OPEN_LIFECYCLE_LEDGER_PARTIAL')
     lifecycle = appliedLifecycle === 0 ? 'pending' : appliedLifecycle === firstOpenLifecycleMigrations.length ? 'verified' : 'upgrade'
   }
-  await verifyFirstOpenRds0014Catalog(client, lifecycleExpected ? later.slice(0, 2 + appliedLifecycle) : later)
+  await verifyFirstOpenRds0014Catalog(client, [...(lifecycleExpected ? lifecycleMigrations.slice(0, 2 + appliedLifecycle) : lifecycleMigrations), ...appliedStripe])
+  const index = one(await client.query(readStripeIndexSql), 'CONTROL_STRIPE_ORDER_INDEX')
+  const firstPurchasePredicate = index.predicate?.replace(/^\((.*)\)$/, '$1') === "order_type = 'new_subscription'::text"
+  requireState(index.validKey === true && (firstPurchasePredicate ||
+    (index.predicate === null && appliedStripe.length < 2)), 'CONTROL_STRIPE_ORDER_INDEX')
+  if (appliedStripe.length >= 2) {
+    const acl = one(await client.query(`SELECT
+      pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_subscription_snapshot', 'INSERT')
+        AND NOT pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_period_start', 'UPDATE')
+        AND NOT pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_period_end', 'UPDATE') AS "stripeWebAcl",
+      pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_subscription_snapshot', 'SELECT')
+        AND NOT pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_subscription_snapshot', 'UPDATE')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_period_start', 'SELECT')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_period_end', 'SELECT')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_period_start', 'UPDATE')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_period_end', 'UPDATE')
+        AND pg_catalog.has_function_privilege($2, 'public.require_stripe_billing_write(boolean)', 'EXECUTE') AS "stripeWebhookAcl"`,
+    [logins.web.role, logins.stripe.role]), 'CONTROL_STRIPE_COLUMN_ACL')
+    requireState(acl.stripeWebAcl === true && acl.stripeWebhookAcl === true, 'CONTROL_STRIPE_COLUMN_ACL')
+  }
+  if (appliedStripe.length >= 3) {
+    const { confirmationAcl } = one(await client.query(`SELECT
+      pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_settlement_confirmation', 'SELECT')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_settlement_confirmation', 'UPDATE')
+        AND NOT pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_settlement_confirmation', 'UPDATE') AS "confirmationAcl"`,
+    [logins.web.role, logins.stripe.role]), 'CONTROL_STRIPE_CONFIRMATION_ACL')
+    requireState(confirmationAcl === true, 'CONTROL_STRIPE_CONFIRMATION_ACL')
+  }
+  if (appliedStripe.length >= 4) {
+    const { originalEventAcl, reviewAcl } = one(await client.query(`SELECT
+      (SELECT pg_catalog.bool_and(pg_catalog.has_column_privilege($2, 'public.payment_webhook_events', name, 'SELECT'))
+       FROM pg_catalog.unnest(ARRAY['provider','provider_event_id','event_type','processing_status','payload_hash',
+         'purchase_order_id','checkout_session_id']::text[]) AS required(name)) AS "originalEventAcl",
+      pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_review_reason', 'SELECT')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_review_reason', 'UPDATE')
+        AND NOT pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_review_reason', 'UPDATE,INSERT')
+        AND NOT pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_settlement_confirmation', 'INSERT') AS "reviewAcl"`,
+    [logins.web.role, logins.stripe.role]), 'CONTROL_STRIPE_ORIGINAL_EVENT_REVIEW_ACL')
+    requireState(originalEventAcl === true && reviewAcl === true, 'CONTROL_STRIPE_ORIGINAL_EVENT_REVIEW_ACL')
+  }
+  if (appliedStripe.length === stripeBillingMigrations.length) {
+    const { signedEventAcl } = one(await client.query(`SELECT
+      NOT p.prosecdef
+        AND pg_catalog.has_function_privilege($2, p.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE')
+        AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(
+          COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+          WHERE a.grantee <> p.proowner AND NOT EXISTS (
+            SELECT FROM pg_catalog.pg_roles r WHERE r.oid = a.grantee AND r.rolname = $2 AND NOT a.is_grantable))
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_original_event_sha256', 'SELECT')
+        AND pg_catalog.has_column_privilege($2, 'public.payment_records', 'stripe_original_event_sha256', 'UPDATE')
+        AND NOT pg_catalog.has_column_privilege($1, 'public.payment_records', 'stripe_original_event_sha256', 'SELECT,INSERT,UPDATE')
+        AS "signedEventAcl"
+      FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure(
+        'public.complete_portable_stripe_purchase(text,text,text,text,text,int,text,text,text,text,text)')`,
+    [logins.web.role, logins.stripe.role]), 'CONTROL_STRIPE_SIGNED_EVENT_ACL')
+    requireState(signedEventAcl === true, 'CONTROL_STRIPE_SIGNED_EVENT_ACL')
+  }
   if (appliedLifecycle >= 2) {
     const row = one(await client.query(`SELECT
       (SELECT count(*)::int FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'public.first_open_executions'::regclass
@@ -276,7 +352,7 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
     ) AS "tenantNamespaceGuard"`, [digest]), 'CONTROL_FIRST_OPEN_TENANT_NAMESPACE_GUARD')
     requireState(row.tenantNamespaceGuard === true, 'CONTROL_FIRST_OPEN_TENANT_NAMESPACE_GUARD')
   }
-  if (later.length) {
+  if (lifecycleMigrations.length) {
     const { present, readable, writable, writerCallable, readerCallable, writerDirectWrite } = one(await client.query(`SELECT
       pg_catalog.to_regclass('public.deployment_first_open_resource_bindings') IS NOT NULL AS present,
       pg_catalog.has_table_privilege($1, pg_catalog.to_regclass('public.deployment_first_open_resource_bindings'), 'SELECT') AS readable,
@@ -298,6 +374,7 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
   requireState(roles.length === expected.length && migratorRoleOid &&
     Object.values(logins).every(pin => oidOf(roles, pin.role, true)), 'CONTROL_RUNTIME_ROLES_UNCONFIRMED')
   return { mode: 'verify', databaseOid: oid, migratorRoleOid, roleOids: Object.fromEntries(roles.map(role => [role.name, role.oid])),
+    appliedStripe: appliedStripe.length,
     ...(lifecycleExpected && { lifecycle, appliedLifecycle }) }
 }
 
@@ -472,7 +549,8 @@ export async function createControlAdapter({ config, scope, request, transport, 
     transport?.acceptanceToken ?? process.env.TECHLONG_PLATFORM_CONTROL_ACCEPTANCE_TOKEN
   const acceptanceNonce = config.controlReceipt?.acceptanceNonce ?? managed?.acceptanceNonce
   const resourceMigrations = await controlResourceMigrations(target)
-  const later = resourceMigrations.map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))
+  const stripeMigrations = await controlStripeMigrations()
+  const later = [...resourceMigrations, ...stripeMigrations].map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))
   let migrationPlan
   async function assertNoUnresolvedLegacyExecution(client) {
     const row = one(await client.query(`SELECT NOT EXISTS (
@@ -681,6 +759,7 @@ export async function createControlAdapter({ config, scope, request, transport, 
               requireState(permanentPurchaseDigest(target, binding) === approved.catalog.purchase?.sha256, 'CONTROL_PURCHASE_APPROVAL_CHANGED')
               for (const sql of portableFirstPurchaseInstallStatements(binding, purchaseMode)) await client.query(sql)
             }
+            for (const { sql } of stripeMigrations) await client.query(sql)
             await seedAcceptance(client, target, record, token, stamp)
             await registerRelease(client, actual.tenantRelease)
             const installed = await inspectCatalog(client, false, approved.environment, databaseOid, actual.tenantRelease)
@@ -690,7 +769,8 @@ export async function createControlAdapter({ config, scope, request, transport, 
         initializes = true
       } else if (approved.catalog.mode === 'verify') {
         requireState(controlCatalogMatches(approved.catalog, actual.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
-        if (['absent', 'upgrade'].includes(actual.catalog.purchase?.state) || ['pending', 'upgrade'].includes(actual.catalog.lifecycle) ||
+        if (actual.catalog.appliedStripe !== stripeMigrations.length ||
+          ['absent', 'upgrade'].includes(actual.catalog.purchase?.state) || ['pending', 'upgrade'].includes(actual.catalog.lifecycle) ||
           actual.catalog.releaseDirectory?.schema === 'absent' || actual.tenantRelease && actual.catalog.releaseDirectory?.record === 'absent') {
           await writeOnce('install-control-opening', approved, async () => {
             initiated = true
@@ -717,6 +797,11 @@ export async function createControlAdapter({ config, scope, request, transport, 
                     [filename, migrationChecksum(sql), now()])
                 }
               }
+              for (const { filename, sql } of stripeMigrations.slice(catalog.appliedStripe)) {
+                await client.query(sql)
+                await client.query('INSERT INTO public.schema_migrations(filename, checksum, applied_at) VALUES ($1,$2,$3)',
+                  [filename, migrationChecksum(sql), now()])
+              }
               if (catalog.releaseDirectory?.record === 'absent') await registerRelease(client, actual.tenantRelease)
               const installed = await inspectCatalog(client, false, approved.environment, databaseOid, actual.tenantRelease)
               requireState(!purchaseMode || installed.purchase?.state === 'verified', 'CONTROL_PURCHASE_CATALOG_READBACK')
@@ -730,6 +815,7 @@ export async function createControlAdapter({ config, scope, request, transport, 
         businessTables: await verifyBusinessSchemas(client, tables),
       }))
       requireState(independent.mode === 'verify', 'CONTROL_LEDGER_READBACK')
+      requireState(independent.appliedStripe === stripeMigrations.length, 'CONTROL_STRIPE_LEDGER_READBACK')
       requireState(target.firstOpen?.enabled !== true || independent.lifecycle === 'verified', 'CONTROL_FIRST_OPEN_LIFECYCLE_READBACK')
       requireState(!target.firstOpen || independent.releaseDirectory?.schema === 'verified' &&
         (!actual.tenantRelease || independent.releaseDirectory.record === 'verified'), 'CONTROL_RELEASE_CATALOG_READBACK')
@@ -778,16 +864,17 @@ export async function createControlAdapter({ config, scope, request, transport, 
 }
 
 function controlCatalogMatches(expected, actual) {
-  const { purchase: expectedPurchase, lifecycle: expectedLifecycle, appliedLifecycle: expectedCount,
+  const { purchase: expectedPurchase, lifecycle: expectedLifecycle, appliedLifecycle: expectedCount, appliedStripe: expectedStripe,
     releaseDirectory: expectedDirectory, ...expectedCatalog } = expected
-  const { purchase: actualPurchase, lifecycle: actualLifecycle, appliedLifecycle: actualCount,
+  const { purchase: actualPurchase, lifecycle: actualLifecycle, appliedLifecycle: actualCount, appliedStripe: actualStripe,
     releaseDirectory: actualDirectory, ...actualCatalog } = actual
   const samePurchase = hash(expectedPurchase ?? null) === hash(actualPurchase ?? null) ||
     ['absent', 'upgrade'].includes(expectedPurchase?.state) && actualPurchase?.state === 'verified' && expectedPurchase.sha256 === actualPurchase.sha256
   const sameDirectory = hash(expectedDirectory ?? null) === hash(actualDirectory ?? null) ||
     expectedDirectory?.record === 'absent' && actualDirectory?.schema === 'verified' &&
       (expectedDirectory.schema === 'absent' || actualDirectory.record === 'verified')
-  return samePurchase && sameDirectory && (expectedLifecycle === actualLifecycle && expectedCount === actualCount ||
+  return samePurchase && sameDirectory && (expectedStripe === actualStripe || actualStripe === stripeBillingMigrations.length) &&
+    (expectedLifecycle === actualLifecycle && expectedCount === actualCount ||
     ['pending', 'upgrade'].includes(expectedLifecycle) && actualLifecycle === 'verified') &&
     (expected.mode === 'initialize' || hash(expectedCatalog) === hash(actualCatalog))
 }

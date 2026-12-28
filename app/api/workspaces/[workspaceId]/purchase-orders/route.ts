@@ -3,7 +3,6 @@ import {
   managementErrorResponse,
   readJsonBody,
 } from "@/lib/admin/http";
-import { ManagementError } from "@/lib/admin/management";
 import { getApiAccount } from "@/lib/auth/account";
 import {
   createCustomerPurchaseCheckout,
@@ -13,10 +12,12 @@ import { validateCustomerPurchaseInput } from "@/lib/purchases/validation";
 import { readSandboxPurchaseOrder, sandboxFirstPurchaseConfig, sandboxFirstPurchaseSelected,
   sandboxPurchaseCheckout } from "@/lib/purchases/sandbox-first-purchase-runtime";
 import { SANDBOX_PURCHASE_ORIGIN } from "@/lib/purchases/sandbox-first-purchase-config";
-import { portableFirstPurchaseConfig, portableFirstPurchaseSelected, portablePurchaseCheckout,
-  readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
+import { portableFirstPurchaseConfig, portableFirstPurchaseSelected, portablePurchaseCheckout, readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
 import {
   hasStripePaymentConfiguration,
+  platformStripeConfiguration,
+  stripeCheckoutOrigin,
+  stripePaymentDiagnostic,
   StripeGatewayError,
 } from "@/lib/payments/stripe";
 
@@ -39,7 +40,7 @@ export async function GET(_request: Request, context: RouteContext) {
       { status: 403 },
     );
   }
-  if (portableFirstPurchaseSelected()) {
+  if (platformStripeConfiguration().status === "legacy" && portableFirstPurchaseSelected()) {
     const order = await readPortablePurchaseOrder(workspaceId, account.user.id);
     return Response.json(apiSuccess(order ? [order] : []), { headers: { "cache-control": "no-store" } });
   }
@@ -74,28 +75,27 @@ export async function POST(request: Request, context: RouteContext) {
       { status: 403 },
     );
   }
-  const sandbox = sandboxFirstPurchaseSelected();
+  const stripe = platformStripeConfiguration();
+  const sandbox = stripe.status === "legacy" && sandboxFirstPurchaseSelected();
   const portable = portableFirstPurchaseSelected();
-  if (portable) {
-    const config = portableFirstPurchaseConfig();
-    if (!config) return Response.json(apiError("STRIPE_NOT_CONFIGURED", "在线支付尚未配置，请联系平台管理员。"), { status: 503 });
-    const origin = `https://${config.environment.platformHost}`;
-    if (new URL(request.url).origin !== origin || request.headers.get("origin") !== origin) {
-      return Response.json(apiError("INVALID_CHECKOUT_ORIGIN", "在线付款必须从平台发起。"), { status: 403 });
-    }
-  }
   if (sandbox && (sandboxFirstPurchaseConfig()?.workspaceId !== workspaceId ||
       new URL(request.url).origin !== SANDBOX_PURCHASE_ORIGIN)) {
     return Response.json(apiError("SANDBOX_PURCHASE_SCOPE", "不在本次 Sandbox 测试购买范围内。"), { status: 403 });
   }
-  if (!portable && !sandbox && !hasStripePaymentConfiguration()) {
+  if (!sandbox && !hasStripePaymentConfiguration() && !(stripe.status === "legacy" && portableFirstPurchaseConfig())) {
     return Response.json(
       apiError(
-        "STRIPE_NOT_CONFIGURED",
-        "在线支付尚未配置，请联系平台管理员。",
+        stripePaymentDiagnostic(),
+        "在线支付当前不可用，请联系平台管理员。",
       ),
       { status: 503 },
     );
+  }
+  const origin = stripeCheckoutOrigin(request);
+  if (!origin) return Response.json(apiError("INVALID_CHECKOUT_ORIGIN", "在线付款必须从平台发起。"), { status: 403 });
+  const fulfillment = portable ? portableFirstPurchaseConfig() : null;
+  if (fulfillment && (origin !== `https://${fulfillment.environment.platformHost}` || request.headers.get("origin") !== origin)) {
+    return Response.json(apiError("INVALID_CHECKOUT_ORIGIN", "在线付款必须从平台发起。"), { status: 403 });
   }
 
   try {
@@ -108,7 +108,13 @@ export async function POST(request: Request, context: RouteContext) {
         { status: 400 },
       );
     }
-    if (portable || sandbox) {
+    if (stripe.status === "legacy" && portable && result.data.renewalSubscriptionId) {
+      return Response.json(apiError("STRIPE_PLATFORM_CONFIGURATION_REQUIRED", "请先启用独立的平台在线支付配置，再从原订阅续费。"), { status: 503 });
+    }
+    if (!result.data.renewalSubscriptionId && stripe.status === "ready" && stripe.native && !portable) {
+      return Response.json(apiError("PURCHASE_FULFILLMENT_NOT_READY", "该套餐尚缺少经核验的履约配置，暂不能收款。"), { status: 409 });
+    }
+    if (sandbox || (portable && !result.data.renewalSubscriptionId)) {
       const start = portable ? portablePurchaseCheckout : sandboxPurchaseCheckout;
       const checkout = await start({
         workspaceId, actor: account.user.id, customerEmail: account.user.email, purchase: result.data,
@@ -116,14 +122,14 @@ export async function POST(request: Request, context: RouteContext) {
       return checkout
         ? Response.json(apiSuccess(checkout), { status: checkout.reused ? 200 : 201, headers: { "cache-control": "no-store" } })
         : Response.json(portable
-          ? apiError("FIRST_PURCHASE_UNAVAILABLE", "首单购买不可开始，请先核对已有订单。")
+          ? apiError("FIRST_PURCHASE_UNAVAILABLE", "该套餐缺少有效发布或已有订阅或订单，请核对购买条件。")
           : apiError("SANDBOX_PURCHASE_UNAVAILABLE", "本次 Sandbox 购买不可开始，请先核对原订单。"), { status: 409 });
     }
     const checkout = await createCustomerPurchaseCheckout({
       workspaceId,
       initiatedByUserId: account.user.id,
       customerEmail: account.user.email,
-      origin: checkoutOrigin(request.url),
+      origin,
       purchase: result.data,
     });
     return Response.json(
@@ -145,18 +151,4 @@ export async function POST(request: Request, context: RouteContext) {
     }
     return managementErrorResponse(error);
   }
-}
-
-function checkoutOrigin(requestUrl: string): string {
-  const url = new URL(requestUrl);
-  const local =
-    url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  if (url.protocol !== "https:" && !local) {
-    throw new ManagementError(
-      "INVALID_CHECKOUT_ORIGIN",
-      "在线付款必须通过 HTTPS 发起。",
-      400,
-    );
-  }
-  return url.origin;
 }

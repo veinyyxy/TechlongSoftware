@@ -193,6 +193,12 @@ CREATE TABLE payment_records (
   reference text,
   note text,
   failure_reason text,
+  stripe_subscription_snapshot text,
+  stripe_period_start bigint,
+  stripe_period_end bigint,
+  stripe_settlement_confirmation text,
+  stripe_review_reason text CHECK (stripe_review_reason IN ('order_ended', 'checkout_ended', 'checkout_subscription_changed')),
+  stripe_original_event_sha256 text CHECK (stripe_original_event_sha256 ~ '^[0-9a-f]{64}$'),
   recorded_by_user_id text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
   created_at bigint NOT NULL,
   updated_at bigint NOT NULL
@@ -310,7 +316,7 @@ CREATE TABLE subscription_purchase_orders (
 CREATE UNIQUE INDEX subscription_purchase_orders_provider_session_unique
   ON subscription_purchase_orders (provider, provider_session_id);
 CREATE UNIQUE INDEX subscription_purchase_orders_subscription_unique
-  ON subscription_purchase_orders (subscription_id);
+  ON subscription_purchase_orders (subscription_id) WHERE order_type = 'new_subscription';
 CREATE UNIQUE INDEX subscription_purchase_orders_workspace_product_inflight_unique
   ON subscription_purchase_orders (workspace_id, product_id)
   WHERE status IN ('draft', 'checkout_pending');

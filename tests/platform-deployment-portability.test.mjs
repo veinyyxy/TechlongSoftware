@@ -1473,7 +1473,7 @@ test('foundation:init from PowerShell materials recovers a lost start and commit
   const finished = await io.read()
   const initialized = current(finished)
   assert.equal(initialized.controlSim.writes, 1)
-  assert.equal(initialized.controlSim.ledger.length, 14)
+  assert.equal(initialized.controlSim.ledger.length, 19)
   assert.equal(finished.calls.filter(row => row.operation === 'ecs:run-task').length, 2)
   verifyPrivateInitCleanup(finished, initialized)
   const webPath = join(folder, 'deploy-web.json')
@@ -1698,14 +1698,14 @@ test('foundation:init applies the approved existing control database lifecycle u
   await writeFile(join(directory, 'deploy-control.json'), JSON.stringify(config))
   await io.save(state)
   const preview = await io.initNpm(directory)
-  assert.equal(preview.plan.live.ledger.length, 24)
+  assert.equal(preview.plan.live.ledger.length, 29)
   const result = await io.initNpm(directory, ['--apply'])
   assert.equal(result.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
   const final = await io.read()
   const db = final.environments[io.byName('second')]
   assert.equal(db.controlSim.writes, baseline.writes + 1)
-  assert.deepEqual(db.controlSim.ledger.slice(0, baseline.ledger.length), baseline.ledger)
-  assert.equal(db.controlSim.ledger.length, 24)
+  assert.deepEqual(db.controlSim.ledger.filter(row => baseline.ledger.some(old => old.filename === row.filename)), baseline.ledger)
+  assert.equal(db.controlSim.ledger.length, 29)
   assert.deepEqual(db.controlSim.record, baseline.record)
   assert.deepEqual(db.controlSim.session, baseline.session)
   verifyPrivateInitCleanup(final, db)
@@ -2338,7 +2338,7 @@ test('control setup keeps the baseline in public and independently reads the tar
   const config = await io.materials(normal)
   const approved = await io.plan(control, config)
   assert.equal(approved.manifest.details.catalog.mode, 'initialize')
-  assert.equal(approved.manifest.details.ledger.length, 14)
+  assert.equal(approved.manifest.details.ledger.length, 19)
   const before = writes(await io.read()).length
   await io.fault('second', 'nonempty')
   assert.equal((await io.apply(control, config, approved, 2)).code, 'CONTROL_EMPTY_CATALOG_REQUIRED')
@@ -2373,6 +2373,76 @@ test('control setup keeps the baseline in public and independently reads the tar
     `活动目标 ${deploymentEnvironment.account}/${deploymentEnvironment.region}/${deploymentEnvironment.cellKey}/${deploymentEnvironment.tenantDomain}，` +
     `Web ${deploymentEnvironment.platformDomain}。历史 Sandbox ${deploymentEnvironment.historicalSandboxStatus}。初始化写入 ${applied.writes}，复核写入 ${verified.writes}。`)
   assert.deepEqual(facts.unexpected, [])
+  // Older installations retained the original full index after migration 0025.
+  database.ledger.splice(-4)
+  database.stripeIndex = 'all'
+  delete database.stripeWebAcl
+  delete database.stripeWebhookAcl
+  await io.save(facts)
+  const billingUpgrade = await io.plan(control, config)
+  assert.equal(billingUpgrade.manifest.details.catalog.appliedStripe, 1)
+  const migrated = await io.apply(control, config, billingUpgrade)
+  assert.equal(migrated.writes, 1)
+  const migratedState = await io.read()
+  const upgraded = migratedState.environments[io.byName('second')].controlSim
+  assert.deepEqual(upgraded.ledger, approved.manifest.details.ledger)
+  assert.equal(upgraded.stripeIndex, 'partial')
+  assert.equal(upgraded.orderWrites, database.orderWrites)
+  assert.equal(upgraded.stripeConfirmationAcl, true)
+  assert.equal((await io.apply(control, config, billingUpgrade)).writes, 0)
+  upgraded.stripeWebhookAcl = false
+  await io.save(migratedState)
+  assert.equal((await io.plan(control, config, 2)).code, 'CONTROL_STRIPE_COLUMN_ACL')
+  assert.equal((await io.read()).environments[io.byName('second')].controlSim.writes, upgraded.writes)
+  t.diagnostic('0025 full index → 0026 partial index, migration commits=1 repeat writes=0, missing webhook column ACL refused')
+  upgraded.stripeWebhookAcl = true
+  upgraded.stripeConfirmationAcl = false
+  await io.save(migratedState)
+  assert.equal((await io.plan(control, config, 2)).code, 'CONTROL_STRIPE_CONFIRMATION_ACL')
+  upgraded.stripeConfirmationAcl = true
+  upgraded.ledger.splice(-2)
+  delete upgraded.stripeOriginalEventAcl
+  delete upgraded.stripeReviewAcl
+  await io.save(migratedState)
+  const reviewUpgrade = await io.plan(control, config)
+  assert.equal(reviewUpgrade.manifest.details.catalog.appliedStripe, 3)
+  assert.equal((await io.apply(control, config, reviewUpgrade)).writes, 1)
+  assert.equal((await io.apply(control, config, reviewUpgrade)).writes, 0)
+  const currentState = await io.read()
+  const current = currentState.environments[io.byName('second')].controlSim
+  assert.deepEqual(current.ledger, approved.manifest.details.ledger)
+  assert.deepEqual([current.user, current.record, current.orderWrites], [upgraded.user, upgraded.record, upgraded.orderWrites])
+  for (const [field, bad] of [['stripeOriginalEventAcl', false], ['stripeReviewAcl', false], ['stripeWebReviewWrite', true]]) {
+    const original = current[field]
+    current[field] = bad
+    await io.save(currentState)
+    assert.equal((await io.plan(control, config, 2)).code, 'CONTROL_STRIPE_ORIGINAL_EVENT_REVIEW_ACL')
+    assert.equal((await io.read()).environments[io.byName('second')].controlSim.writes, current.writes)
+    current[field] = original
+  }
+  t.diagnostic('0027 → 0028/0029: one upgrade commit, no repeat writes, history retained; missing Webhook or excess Web privilege rejected')
+  current.ledger.pop()
+  delete current.stripeSignedEventAcl
+  delete current.stripeSignedPurchaseExecute
+  await io.save(currentState)
+  const signedEventUpgrade = await io.plan(control, config)
+  assert.equal(signedEventUpgrade.manifest.details.catalog.appliedStripe, 4)
+  assert.equal((await io.apply(control, config, signedEventUpgrade)).writes, 1)
+  assert.equal((await io.apply(control, config, signedEventUpgrade)).writes, 0)
+  const signedState = await io.read()
+  const signed = signedState.environments[io.byName('second')].controlSim
+  assert.deepEqual(signed.ledger, approved.manifest.details.ledger)
+  assert.deepEqual([signed.user, signed.record, signed.orderWrites], [current.user, current.record, current.orderWrites])
+  for (const [field, bad] of [['stripeSignedEventAcl', false], ['stripeSignedPurchaseExecute', false],
+    ['stripeSignedWebAccess', true], ['stripeSignedPublicExecute', true]]) {
+    const original = signed[field]
+    signed[field] = bad
+    await io.save(signedState)
+    assert.equal((await io.plan(control, config, 2)).code, 'CONTROL_STRIPE_SIGNED_EVENT_ACL')
+    assert.equal((await io.read()).environments[io.byName('second')].controlSim.writes, signed.writes)
+    signed[field] = original
+  }
+  t.diagnostic('0028 → 0029: one upgrade commit, zero repeat writes, history retained; missing Webhook and excess Web or PUBLIC access denied')
 })
 
 test('expired acceptance cookie is rejected, rotating it reuses the same order and release without republishing', async t => {
@@ -2548,7 +2618,7 @@ test('portable opening trusts only the target and observed bindings from the for
   const tool = 'prepare-platform-control.mjs'
   const config = await io.materials(normal)
   const plan = await io.plan(tool, config)
-  assert.equal(plan.manifest.details.ledger.length, 16)
+  assert.equal(plan.manifest.details.ledger.length, 21)
   const before = (await io.read()).environments[io.byName('second')].controlSim
   await io.fault('second', 'wrong-tenant-image')
   const rejected = await io.apply(tool, config, plan, 2)
@@ -2625,12 +2695,13 @@ test('portable opening trusts only the target and observed bindings from the for
   assert.ok(db.resourceMigration)
   assert.ok(db.resourceBindingRoutine)
   assert.equal(Object.keys(db.purchase.routines).length, 6)
-  assert.deepEqual(db.ledger.slice(-10).map(row => row.filename),
+  assert.deepEqual(db.ledger.slice(-15).map(row => row.filename),
     ['0015_first_open_resource_bindings.sql', '0016_first_open_write_resource_binding.sql',
       '0017_first_open_approval_snapshots.sql', '0018_tenant_payment_authorizations.sql',
       '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql',
       '0022_first_open_payment_reapproval.sql', '0023_first_open_writer_lifecycle_claim.sql',
-      '0024_first_open_tenant_namespace.sql'])
+      '0024_first_open_tenant_namespace.sql', '0025_platform_stripe_billing.sql', '0026_stripe_subscription_settlement.sql',
+      '0027_stripe_settlement_confirmation.sql', '0028_stripe_original_event_and_review.sql', '0029_stripe_signed_payment_event.sql'])
   assert.ok(db.tenantPaymentAuthorization && db.tenantRetirements && db.failedTenantRetirementGuard)
   assert.ok(db.paymentRecovery && db.tenantNamespaceGuard && db.writerSelect['public.first_open_executions'].includes('approved_scope'))
   const { actual: claimFields } = await writerClaimFields()
@@ -2638,7 +2709,7 @@ test('portable opening trusts only the target and observed bindings from the for
   assert.deepEqual(facts.unexpected, [])
   // Resume the previously installed 0017–0018 lifecycle and preserve its exact ledger prefix.
   const completeLedger = db.ledger;
-  db.ledger = completeLedger.slice(0, -6);
+  db.ledger = completeLedger.filter(row => !/^002[0-4]_|^0019_/.test(row.filename));
   delete db.purchase
   db.roles = db.roles.filter(role => role.name !== 'techlong_platform_first_purchase_definer')
   db.modelTables = db.modelTables.filter(name => name !== 'platform_first_purchase.order_scope')
@@ -2831,7 +2902,7 @@ test('R01 PG16 release constraints survive formal initialization, compatible upg
   assert.deepEqual(repeated.controlReceipt.tenantRelease, upgraded.controlReceipt.tenantRelease)
   const final = await io.read()
   const upgradedDatabase = final.environments[io.byName('second')].controlSim
-  assert.deepEqual(upgradedDatabase.ledger.slice(0, database.ledger.length), database.ledger)
+  assert.deepEqual(upgradedDatabase.ledger.filter(row => database.ledger.some(old => old.filename === row.filename)), database.ledger)
   assert.deepEqual(Object.values(upgradedDatabase.releaseDirectory.tables).flatMap(table => table.constraints), historical)
   assert.deepEqual(upgradedDatabase.releases, database.releases)
   assert.equal(upgradedDatabase.releaseWrites, 1)
@@ -2840,7 +2911,7 @@ test('R01 PG16 release constraints survive formal initialization, compatible upg
   t.diagnostic('R01 PG16 named init commits=1 registrations=1, automatic-name upgrade commits=1 registrations=0, repeat commits=0, invalid constraint commits=0 readiness receipts=0')
 })
 
-test('both zero-order CLI installations carry their bound Web and tenant images through three dynamic openings', { timeout: 350_000 }, async t => {
+async function verifyZeroOrderInstallations(t, independentStripe = false) {
   const keys = ['sandbox', 'second']
   const section8 = process.env.TEST_FIRST_OPEN_SECTION8 === '1'
   const nativeControlEnabled = process.env.TEST_FIRST_OPEN_NATIVE_CONTROL === '1'
@@ -2926,7 +2997,8 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
         imageDigest: published.runtime.imageDigest, tenantRelease, section8, tenantStackParameters: controlSim.cellBinding.parameters,
         secretBindings: task.ContainerDefinitions[0].Secrets, ...(nativeControl && { nativeControl }),
         ...(nativeBaseline && { nativeBaseline, nativeFoundation }),
-        ...(verifyTenantIsolation && { isolation: { config } }) } }
+        ...(verifyTenantIsolation && { isolation: { config } }),
+        ...(independentStripe && { independentStripe, providerLedgerPath: io.statePath, foundationStackName: io.byName(key) }) } }
   }))
   assert.equal(results[0].hosting.imageDigest, results[1].hosting.imageDigest)
   assert.equal(results[0].bound.tenantImage.split('@')[1], results[1].bound.tenantImage.split('@')[1])
@@ -2943,6 +3015,7 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
   if (!section8) assert.ok(stdout.includes('eu-west-1 tenant-payment-denied=6 runtime-secret-write=0 workload-stack-write=0 activation=0'))
   for (const { io, key, config, before, bound, targetFile, targetSha256, hosting } of results) {
     assert.ok(stdout.includes(`${bound.region} reused formal deployment ${hosting.taskDefinitionArn}`))
+    if (independentStripe) assert.match(stdout, new RegExp(`INDEPENDENT_STRIPE_CHAIN {"region":"${bound.region}"`))
     const formalTenantHandlers = webProcessEnv.TEST_TENANT_BACKEND_ROOT ? 3 : 0
     assert.ok(stdout.includes(`${bound.region} purchase-http=3 approval-snapshot=3 cross-environment-write=0 formal-tenant-handler=${formalTenantHandlers}`))
     const testPayments = section8 && key === 'sandbox'
@@ -2980,5 +3053,11 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
     row.includes('formal-tenant-handler=') || row.includes('authorized-tenant-payment=') ||
     row.includes('tenant-payment-denied=') || row.includes('sandbox-test-payment=') || row.includes('tenant-isolation') || row.includes('lifecycle-orders') ||
     row.includes('lifecycle-isolation') || row.includes('lifecycle-wait') || row.includes('native-baseline') || row.includes('expired-tenant-tls') ||
-    /# [a-z]+-[a-z]+-\d R\d\d\b/.test(row))) t.diagnostic(row.slice(2))
-})
+    row.includes('INDEPENDENT_STRIPE_CHAIN') || /# [a-z]+-[a-z]+-\d R\d\d\b/.test(row))) t.diagnostic(row.slice(2))
+}
+
+test('both zero-order CLI installations carry their bound Web and tenant images through three dynamic openings',
+  { timeout: 350_000 }, t => verifyZeroOrderInstallations(t))
+
+test('independent Stripe dual-environment CLI installations open three tenants and renew the same subscription',
+  { timeout: 350_000 }, t => verifyZeroOrderInstallations(t, true))

@@ -10,6 +10,10 @@ import {
   getWorkspaceProductCurrentSubscription,
 } from "@/lib/billing/management";
 import { getDeploymentProfile } from "@/lib/deployments/profiles";
+import { hasStripePaymentConfiguration, platformStripeConfiguration, stripePaymentDiagnostic } from "@/lib/payments/stripe";
+import { portableFirstPurchaseConfig, portableFirstPurchaseSelected } from "@/lib/purchases/portable-first-purchase-runtime";
+import { sandboxFirstPurchaseConfig, sandboxFirstPurchaseSelected } from "@/lib/purchases/sandbox-first-purchase-runtime";
+import { SANDBOX_PURCHASE_PRODUCT } from "@/lib/purchases/sandbox-first-purchase-config";
 
 export const metadata: Metadata = { title: "确认套餐购买" };
 export const dynamic = "force-dynamic";
@@ -52,6 +56,14 @@ export default async function PurchasePage({
     plan.productId,
   );
   const blockedByCurrent = current && !validRenewal;
+  const stripe = platformStripeConfiguration();
+  const portable = portableFirstPurchaseConfig();
+  const sandbox = stripe.status === "legacy" && sandboxFirstPurchaseSelected() ? sandboxFirstPurchaseConfig() : null;
+  const stripeReady = hasStripePaymentConfiguration();
+  const scopedNewPurchase = Boolean(portable && plan.productId === SANDBOX_PURCHASE_PRODUCT &&
+    plan.deploymentProfileKey === "standard-v1" || sandbox?.planId === plan.id && sandbox.workspaceId === account.workspace.id);
+  const newPurchaseReady = portableFirstPurchaseSelected() || stripe.status === "ready" && stripe.native ||
+    stripe.status === "legacy" && sandboxFirstPurchaseSelected() ? scopedNewPurchase : stripeReady;
   const initialConfiguration = validRenewal
     ? validRenewal.instanceConfiguration
     : {
@@ -102,6 +114,11 @@ export default async function PurchasePage({
           <div className="notice notice-warning billing-alert">
             <strong>当前账号只有查看权限</strong>
             <span>只有工作区 Owner 可以购买或续费套餐。</span>
+          </div>
+        ) : !(query.renew ? validRenewal && stripeReady : newPurchaseReady) ? (
+          <div className="notice notice-warning billing-alert">
+            {stripeReady && !query.renew ? "该套餐尚缺少经核验的开通配置，暂不能购买。"
+              : `当前无法创建该笔在线付款（${stripePaymentDiagnostic()}）。请联系平台管理员。`}
           </div>
         ) : (
           <CustomerPurchaseForm

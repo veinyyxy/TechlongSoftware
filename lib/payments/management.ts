@@ -21,9 +21,13 @@ import {
 import {
   createStripeCheckoutSession,
   expireStripeCheckoutSession,
+  matchesStripePayment,
+  platformStripeConfiguration,
   retrieveStripeCheckoutSession,
+  stripeOriginalEventSha256,
   type StripeWebhookEvent,
 } from "./stripe";
+import { checkedStripeWrite, readStripeSubscriptionSettlement, stripeSubscriptionSnapshot, verifyStripeSubscriptionSnapshot } from "./subscription-settlement";
 
 export type CheckoutStatus =
   | "creating"
@@ -92,9 +96,10 @@ const checkoutSelect = `
     cs.completed_at, cs.created_at,
     cs.payment_record_id, cs.initiated_by_user_id, p.billing_interval
   FROM payment_checkout_sessions cs
-  INNER JOIN subscriptions s ON s.id = cs.subscription_id
+  INNER JOIN subscriptions s ON s.id = cs.subscription_id AND s.workspace_id = cs.workspace_id
   INNER JOIN plans p ON p.id = cs.plan_id AND p.product_id = s.product_id
-  INNER JOIN payment_records pr ON pr.id = cs.payment_record_id
+  INNER JOIN payment_records pr ON pr.id = cs.payment_record_id AND pr.workspace_id = cs.workspace_id
+    AND pr.provider = cs.provider AND pr.subscription_id = cs.subscription_id
   INNER JOIN products product ON product.id = s.product_id`;
 
 function toCheckoutView(row: CheckoutRow): PaymentCheckoutView {
@@ -146,6 +151,7 @@ export async function reconcilePaymentCheckoutFromStripe(
 ): Promise<PaymentCheckoutView | null> {
   const checkout = await getCheckoutRow(checkoutId);
   if (!checkout || checkout.workspace_id !== workspaceId) return null;
+  if (platformStripeConfiguration().status !== "legacy") return toCheckoutView(checkout);
   if (checkout.status === "completed" || checkout.payment_status === "paid") {
     return toCheckoutView(checkout);
   }
@@ -234,6 +240,12 @@ export async function createPaymentCheckout(input: {
       409,
     );
   }
+  const stripe = platformStripeConfiguration();
+  if (subscription.status === "past_due" && stripe.status === "ready") {
+    // Keep both checkout routes from creating separate payments against this period.
+    const existing = await getReusableOpenCheckout(input.workspaceId, subscription.id);
+    if (!existing) throw new ManagementError("RENEWAL_REQUIRED", "请从原订阅的续费入口完成逾期付款。", 409);
+  }
   if (subscription.productStatus !== "active") {
     throw new ManagementError(
       "PRODUCT_NOT_AVAILABLE",
@@ -274,9 +286,9 @@ export async function createPaymentCheckout(input: {
           `INSERT INTO payment_records (
             id, workspace_id, subscription_id, amount, currency, status, paid_at,
             payment_method, provider, provider_payment_id, provider_event_id,
-            reference, note, failure_reason, recorded_by_user_id, created_at, updated_at
+            reference, note, failure_reason, recorded_by_user_id, created_at, updated_at, stripe_subscription_snapshot
           ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, 'Stripe Checkout', 'stripe',
-            NULL, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+            NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
         )
         .bind(
           paymentRecordId,
@@ -287,6 +299,7 @@ export async function createPaymentCheckout(input: {
           input.initiatedByUserId,
           now,
           now,
+          stripeSubscriptionSnapshot(subscription),
         ),
       db
         .prepare(
@@ -320,6 +333,8 @@ export async function createPaymentCheckout(input: {
   try {
     const stripeSession = await createStripeCheckoutSession({
       checkoutId,
+      workspaceId: input.workspaceId,
+      subscriptionId: subscription.id,
       planName: plan.name,
       planDescription: plan.description,
       amount: plan.priceAmount,
@@ -344,7 +359,12 @@ export async function createPaymentCheckout(input: {
         .bind(stripeSession.id, Date.now(), paymentRecordId),
     ]);
   } catch (error) {
-    const message = error instanceof Error ? error.message.slice(0, 500) : "无法创建在线支付页面。";
+    const observed = await getPaymentCheckout(input.workspaceId, checkoutId).catch(() => null);
+    if (observed?.status === "open" && observed.checkoutUrl) return { checkout: observed, checkoutUrl: observed.checkoutUrl, reused: true };
+    if (platformStripeConfiguration().status !== "legacy") {
+      throw new ManagementError("CHECKOUT_ATTACHMENT_UNCONFIRMED", "付款会话尚未确认，请保留原付款记录并联系管理员。", 503);
+    }
+    const message = "无法确认在线付款会话。";
     await db.batch([
       db
         .prepare(
@@ -380,6 +400,9 @@ export async function cancelPaymentCheckout(
   if (checkout.status === "completed" || checkout.payment_status === "paid") {
     return toCheckoutView(checkout);
   }
+  if (!checkout.provider_session_id && checkout.status === "creating" && platformStripeConfiguration().status !== "legacy") {
+    throw new ManagementError("CHECKOUT_ATTACHMENT_UNCONFIRMED", "原付款会话尚未核对，暂不能取消。", 409);
+  }
   if (checkout.provider_session_id) {
     const session = await expireStripeCheckoutSession(
       checkout.provider_session_id,
@@ -392,7 +415,7 @@ export async function cancelPaymentCheckout(
       );
     }
     if (session.paymentStatus === "paid") {
-      await completeCheckout(checkout, {
+      if (platformStripeConfiguration().status === "legacy") await completeCheckout(checkout, {
         id: `stripe_checkout_cancel_sync_${session.id}`,
         type: "checkout.session.completed",
         data: {
@@ -437,24 +460,64 @@ export async function cancelPaymentCheckout(
   return getPaymentCheckout(workspaceId, checkoutId);
 }
 
+export class StripeFulfillmentUnavailable extends Error {}
+
 export async function processStripeWebhookEvent(input: {
   event: StripeWebhookEvent;
   payloadHash: string;
-}): Promise<{ duplicate: boolean; handled: boolean }> {
-  const claimedAt = Date.now();
-  const staleClaimBefore = claimedAt - 5 * 60 * 1000;
+  billingOnly?: boolean;
+  strict?: boolean;
+}): Promise<{ duplicate: boolean; handled: boolean; reviewRequired?: boolean }> {
+  const object = input.event.data.object;
+  if (!["checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed",
+    "checkout.session.expired", "payment_intent.payment_failed"].includes(input.event.type)) return { duplicate: false, handled: false };
   const existing = await getDatabase()
     .prepare(
-      `SELECT id, processing_status, received_at
+      `SELECT id, processing_status, received_at, payload_hash, event_type
        FROM payment_webhook_events
        WHERE provider = 'stripe' AND provider_event_id = ?
        LIMIT 1`,
     )
     .bind(input.event.id)
-    .first<{ id: string; processing_status: string; received_at: number }>();
+    .first<{ id: string; processing_status: string; received_at: number; payload_hash: string; event_type: string }>();
+  if (existing && (existing.payload_hash !== input.payloadHash || existing.event_type !== input.event.type)) {
+    throw Error("STRIPE_DELIVERY_CHANGED");
+  }
+  const purchaseOrder = await findPurchaseOrderForStripeObject(object);
+  const checkout = purchaseOrder ? null : await findCheckoutForStripeObject(object);
+  if (!purchaseOrder && !checkout) return { duplicate: false, handled: false };
+  if (input.strict) {
+    const order = purchaseOrder ?? checkout!;
+    if (!matchesStripePayment(input.event, { id: order.id, workspaceId: order.workspace_id,
+      subscriptionId: purchaseOrder ? purchaseOrder.renewal_subscription_id : checkout!.subscription_id,
+      sessionId: order.provider_session_id, intentId: order.provider_payment_id, amount: Number(order.amount),
+      currency: order.currency, metadataKey: purchaseOrder ? "subscription_purchase_order_id" : "payment_checkout_id" })) {
+      return { duplicate: false, handled: false };
+    }
+    // Native first purchases use the release-bound admission and fulfillment writer.
+    if (input.billingOnly && purchaseOrder?.order_type === "new_subscription" &&
+        isSuccessfulCheckoutEvent(input.event.type, object)) throw new StripeFulfillmentUnavailable();
+  }
+  // A successful replay cannot manufacture a lost or unfinished original receipt.
+  const payment = purchaseOrder ?? checkout!;
+  if (existing?.processing_status !== "processed" && payment.payment_status === "paid" &&
+      isSuccessfulCheckoutEvent(input.event.type, object)) {
+    const linked = await getDatabase().prepare("SELECT provider_event_id FROM public.payment_records WHERE id = ?")
+      .bind(payment.payment_record_id).first<{ provider_event_id: string | null }>();
+    if (!linked?.provider_event_id || linked.provider_event_id === input.event.id || existing?.processing_status === "ignored") {
+      throw Error("STRIPE_ORIGINAL_EVENT_UNCONFIRMED");
+    }
+  }
+  const verifyHttpSettlement = () => isSuccessfulCheckoutEvent(input.event.type, object)
+    ? readStripeSubscriptionSettlement(getDatabase(), purchaseOrder ? "order" : "checkout",
+      payment.id, String(object.id), String(object.payment_intent), { ...input.event, payloadHash: input.payloadHash }) : {};
+  const claimedAt = Date.now();
+  const staleClaimBefore = claimedAt - 5 * 60 * 1000;
 
   if (existing?.processing_status === "processed" || existing?.processing_status === "ignored") {
-    return { duplicate: true, handled: false };
+    const settlement = !input.billingOnly && existing.processing_status === "processed"
+      ? await verifyHttpSettlement() : {};
+    return { duplicate: true, handled: false, ...settlement };
   }
 
   const eventId = existing?.id ?? randomId("evt");
@@ -463,7 +526,7 @@ export async function processStripeWebhookEvent(input: {
       existing.processing_status === "pending" &&
       existing.received_at > staleClaimBefore
     ) {
-      return { duplicate: true, handled: false };
+      throw Error("STRIPE_DELIVERY_IN_PROGRESS");
     }
     const claim = await getDatabase()
       .prepare(
@@ -485,40 +548,35 @@ export async function processStripeWebhookEvent(input: {
       )
       .run();
     if (!claim.meta.changes) {
-      return { duplicate: true, handled: false };
+      throw Error("STRIPE_DELIVERY_IN_PROGRESS");
     }
   } else {
-    try {
-      await getDatabase()
-        .prepare(
-          `INSERT INTO payment_webhook_events (
-            id, provider, provider_event_id, event_type, payload_hash,
-            processing_status, received_at
-          ) VALUES (?, 'stripe', ?, ?, ?, 'pending', ?)`,
-        )
-        .bind(eventId, input.event.id, input.event.type, input.payloadHash, claimedAt)
-        .run();
-    } catch {
-      return { duplicate: true, handled: false };
-    }
+    const claim = await getDatabase()
+      .prepare(
+        `INSERT INTO payment_webhook_events (
+          id, provider, provider_event_id, event_type, payload_hash,
+          processing_status, received_at
+        ) VALUES (?, 'stripe', ?, ?, ?, 'pending', ?)
+        ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+      )
+      .bind(eventId, input.event.id, input.event.type, input.payloadHash, claimedAt)
+      .run();
+    if (!claim.meta.changes) throw Error("STRIPE_DELIVERY_IN_PROGRESS");
   }
-
-  const purchaseOrder = await findPurchaseOrderForStripeObject(
-    input.event.data.object,
-  );
-  const checkout = purchaseOrder
-    ? null
-    : await findCheckoutForStripeObject(input.event.data.object);
   try {
-    let handled = false;
-    if (purchaseOrder) {
+    // An alternate notification can record delivery of a settled payment.
+    // Entitlement and billing writes belong to the first payment transition.
+    let handled = isSuccessfulCheckoutEvent(input.event.type, object) && payment.payment_status === "paid" &&
+      (purchaseOrder?.status === "paid" || checkout?.status === "completed");
+    if (!handled && purchaseOrder) {
       handled = await processPurchaseOrderStripeEvent(
         purchaseOrder,
         input.event,
+        input.payloadHash,
       );
-    } else if (checkout) {
+    } else if (!handled && checkout) {
       if (isSuccessfulCheckoutEvent(input.event.type, input.event.data.object)) {
-        await completeCheckout(checkout, input.event);
+        await completeCheckout(checkout, input.event, input.payloadHash, input.billingOnly || input.strict);
         handled = true;
       } else if (isFailedPaymentEvent(input.event.type)) {
         await failCheckout(checkout, input.event);
@@ -529,6 +587,7 @@ export async function processStripeWebhookEvent(input: {
       }
     }
 
+    const status = handled ? "processed" : "ignored";
     await getDatabase()
       .prepare(
         `UPDATE payment_webhook_events
@@ -539,11 +598,20 @@ export async function processStripeWebhookEvent(input: {
       .bind(
         checkout?.id ?? null,
         purchaseOrder?.id ?? null,
-        handled ? "processed" : "ignored",
+        status,
         Date.now(),
         eventId,
       )
       .run();
+    if (!input.billingOnly) {
+      // Neon HTTP queries do not share the transaction used by the billing batch.
+      const confirmed = await getDatabase().prepare(`SELECT processing_status FROM payment_webhook_events
+        WHERE id = ? AND provider_event_id = ? AND payload_hash = ? AND event_type = ? LIMIT 1`)
+        .bind(eventId, input.event.id, input.payloadHash, input.event.type).first<{ processing_status: string }>();
+      if (confirmed?.processing_status !== status) throw Error("STRIPE_DELIVERY_UNCONFIRMED");
+      const settlement = handled ? await verifyHttpSettlement() : {};
+      return { duplicate: false, handled, ...settlement };
+    }
     return { duplicate: false, handled };
   } catch (error) {
     await getDatabase()
@@ -552,8 +620,8 @@ export async function processStripeWebhookEvent(input: {
          SET processing_status = 'failed', last_error = ?
          WHERE id = ? AND processing_status = 'pending'`,
       )
-      .bind(error instanceof Error ? error.message.slice(0, 500) : "Webhook processing failed.", eventId)
-      .run();
+      .bind("STRIPE_DELIVERY_UNCONFIRMED", eventId)
+      .run().catch(() => undefined);
     throw error;
   }
 }
@@ -585,6 +653,11 @@ async function getReusableOpenCheckout(
     }>();
   if (!row) return null;
   if (row.expires_at && row.expires_at <= Date.now()) {
+    if (platformStripeConfiguration().status !== "legacy") {
+      const confirmed = await cancelPaymentCheckout(workspaceId, row.id);
+      if (confirmed?.status !== "canceled") throw new ManagementError("CHECKOUT_ATTACHMENT_UNCONFIRMED", "原付款尚待回调核对，请勿重复付款。", 409);
+      return null;
+    }
     await expireCheckoutById(row.id);
     return null;
   }
@@ -648,13 +721,16 @@ async function findCheckoutForStripeObject(
 async function completeCheckout(
   checkout: CheckoutRow,
   event: StripeWebhookEvent,
+  payloadHash: string | null = null,
+  billingOnly = false,
 ): Promise<void> {
   const paymentAlreadyRecorded =
     checkout.status === "completed" || checkout.payment_status === "paid";
   const checkoutWasEnded =
     checkout.status === "canceled" || checkout.status === "expired";
-  const paymentRequiresReview =
-    checkoutWasEnded || Boolean(checkout.payment_note);
+  const db = getDatabase();
+  const previousReview = paymentAlreadyRecorded && await db.prepare("SELECT stripe_review_reason FROM public.payment_records WHERE id = ?")
+    .bind(checkout.payment_record_id).first<{ stripe_review_reason: string | null }>();
   if (!paymentAlreadyRecorded) {
     assertStripeCheckoutAmountMatches(checkout, event.data.object);
   }
@@ -677,66 +753,53 @@ async function completeCheckout(
     !paymentAlreadyRecorded &&
     !checkoutWasEnded &&
     isCurrentSubscription &&
+    subscription.planId === checkout.plan_id &&
     (subscription.status === "manual_pending" ||
       subscription.status === "past_due");
+  const reviewReason = activationRequested
+    ? null
+    : checkoutWasEnded ? "checkout_ended" : "checkout_subscription_changed";
   const attentionNote = activationRequested
     ? null
     : checkoutWasEnded
       ? "Stripe 在付款会话取消或过期后确认收款；系统未自动激活订阅，请管理员核对退款或人工处理。"
       : "Stripe 已确认收款，但付款对应的订阅已不处于待付款状态，请平台管理员人工核对。";
-  const db = getDatabase();
   if (!paymentAlreadyRecorded) {
     const periodEnd = addBillingPeriod(now, checkout.billing_interval);
     const statements: DatabasePreparedStatement[] = [];
+    statements.push(checkedStripeWrite(db, `UPDATE payment_records
+      SET subscription_id = ?, status = 'paid', paid_at = ?, provider_payment_id = ?,
+          provider_event_id = ?, reference = ?, note = COALESCE(?, note),
+          failure_reason = NULL, stripe_review_reason = ?, stripe_original_event_sha256 = ?,
+          updated_at = ?, stripe_period_start = ?, stripe_period_end = ?
+      WHERE id = ? AND status <> 'paid' AND workspace_id = ? AND provider = 'stripe'`,
+    [subscription.id, now, providerPaymentId, event.id, providerSessionId, attentionNote, reviewReason,
+      payloadHash === null ? null : await stripeOriginalEventSha256(event, payloadHash), now,
+      activationRequested ? now : null, activationRequested ? periodEnd : null, checkout.payment_record_id, checkout.workspace_id],
+    checkout.payment_record_id));
     if (activationRequested) {
+      await verifyStripeSubscriptionSnapshot(db, checkout.payment_record_id, subscription);
       statements.push(
-        db
-          .prepare(
-            `UPDATE subscriptions
+        checkedStripeWrite(db, `UPDATE subscriptions
              SET plan_id = ?, status = 'active', current_period_start = ?,
                  current_period_end = ?, cancel_at_period_end = 0, updated_at = ?
              WHERE id = ? AND workspace_id = ? AND product_id = ?
-               AND status IN ('manual_pending', 'past_due')`,
-          )
-          .bind(
-            checkout.plan_id,
-            now,
-            periodEnd,
-            now,
-            subscription.id,
-            checkout.workspace_id,
-            subscription.productId,
-          ),
+               AND plan_id = ? AND status = ? AND current_period_start = ?
+               AND current_period_end = ? AND cancel_at_period_end = ?`,
+        [checkout.plan_id, now, periodEnd, now, subscription.id, checkout.workspace_id, subscription.productId,
+          subscription.planId, subscription.status, subscription.currentPeriodStart, subscription.currentPeriodEnd,
+          Number(subscription.cancelAtPeriodEnd)], subscription.id, { start: now, end: periodEnd }),
         syncWorkspaceSubscriptionSummaryStatement(checkout.workspace_id, now),
       );
     }
     statements.push(
-      db
-        .prepare(
-          `UPDATE payment_records
-           SET subscription_id = ?, status = 'paid', paid_at = ?, provider_payment_id = ?,
-               provider_event_id = ?, reference = ?, note = COALESCE(?, note),
-               failure_reason = NULL, updated_at = ?
-           WHERE id = ? AND status <> 'paid'`,
-        )
-        .bind(
-          subscription.id,
-          now,
-          providerPaymentId,
-          event.id,
-          providerSessionId,
-          attentionNote,
-          now,
-          checkout.payment_record_id,
-        ),
-      db
-        .prepare(
-          `UPDATE payment_checkout_sessions
+      checkedStripeWrite(db, `UPDATE payment_checkout_sessions
            SET provider_session_id = ?, provider_payment_id = ?, status = 'completed',
                completed_at = ?, updated_at = ?
-           WHERE id = ? AND status <> 'completed'`,
-        )
-        .bind(providerSessionId, providerPaymentId, now, now, checkout.id),
+           WHERE id = ? AND status = ? AND workspace_id = ? AND payment_record_id = ?
+             AND provider_session_id IS NOT DISTINCT FROM ?`,
+      [providerSessionId, providerPaymentId, now, now, checkout.id, checkout.status,
+        checkout.workspace_id, checkout.payment_record_id, checkout.provider_session_id], checkout.id),
     );
     await db.batch(statements);
   }
@@ -749,15 +812,15 @@ async function completeCheckout(
       )
     : null;
   const canPrepareApplication =
-    !paymentRequiresReview &&
+    !(paymentAlreadyRecorded ? previousReview && previousReview.stripe_review_reason : reviewReason) &&
     confirmedSubscription?.status === "active" &&
     confirmedCurrentSubscription?.id === confirmedSubscription.id;
   if (activationRequested && !canPrepareApplication) {
     await db
       .prepare(
         `UPDATE payment_records
-         SET note = COALESCE(note, ?), updated_at = ?
-         WHERE id = ? AND status = 'paid'`,
+         SET note = COALESCE(note, ?), stripe_review_reason = 'checkout_subscription_changed', updated_at = ?
+         WHERE id = ? AND status = 'paid' AND stripe_review_reason IS NULL`,
       )
       .bind(
         "Stripe 已确认收款，但订阅在付款确认期间发生变化，请平台管理员人工核对。",
@@ -767,7 +830,7 @@ async function completeCheckout(
       .run();
   }
 
-  if (canPrepareApplication) {
+  if (canPrepareApplication && !billingOnly) {
     const pendingInstanceStatement = await preparePendingAppInstance({
       workspaceId: checkout.workspace_id,
       workspaceName: await getWorkspaceName(checkout.workspace_id),
@@ -842,9 +905,8 @@ async function getWorkspaceName(workspaceId: string): Promise<string> {
 async function failCheckout(checkout: CheckoutRow, event: StripeWebhookEvent): Promise<void> {
   if (checkout.status === "completed" || checkout.payment_status === "paid") return;
   const now = Date.now();
-  const stripeObject = event.data.object;
   const { providerSessionId, providerPaymentId } = providerIdentifiers(event, checkout);
-  const failureReason = getFailureReason(stripeObject) ?? "Stripe 未能完成这笔付款。";
+  const failureReason = "Stripe 未能完成这笔付款。";
   await getDatabase().batch([
     getDatabase()
       .prepare(
@@ -897,8 +959,8 @@ async function expireCheckoutById(checkoutId: string): Promise<void> {
 
 function isSuccessfulCheckoutEvent(type: string, object: Record<string, unknown>): boolean {
   return (
-    (type === "checkout.session.completed" && object.payment_status === "paid") ||
-    type === "checkout.session.async_payment_succeeded"
+    (type === "checkout.session.completed" || type === "checkout.session.async_payment_succeeded") &&
+    object.payment_status === "paid" && object.status === "complete"
   );
 }
 
@@ -944,12 +1006,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function asString(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
-}
-
-function getFailureReason(object: Record<string, unknown>): string | null {
-  const lastPaymentError = asRecord(object.last_payment_error);
-  const message = asString(lastPaymentError.message) ?? asString(object.failure_message);
-  return message ? message.slice(0, 500) : null;
 }
 
 function providerIdentifiers(

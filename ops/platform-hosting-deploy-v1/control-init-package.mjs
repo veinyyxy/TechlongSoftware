@@ -17,8 +17,8 @@ export async function controlInitFiles({ importData = false } = {}) {
   const { metafile } = await build({ absWorkingDir: root,
     entryPoints: [importData ? 'ops/platform-hosting-deploy-v1/control-import-worker.mjs' : worker], bundle: true,
     format: 'esm', platform: 'node', packages: 'external', write: false, metafile: true, logLevel: 'silent' })
-  const sql = (await readdir(resolve(root, 'db/postgres-migrations'))).filter(name => /^00(?:0[1-9]|1[0-9]|2[0-4])_[-a-z0-9_]+\.sql$/.test(name))
-  requireState(sql.length === 24, 'CONTROL_INIT_MIGRATION_PACKAGE_CHANGED')
+  const sql = (await readdir(resolve(root, 'db/postgres-migrations'))).filter(name => /^00(?:0[1-9]|[12][0-9])_[-a-z0-9_]+\.sql$/.test(name))
+  requireState(sql.length === 29, 'CONTROL_INIT_MIGRATION_PACKAGE_CHANGED')
   const files = [...new Set([...Object.keys(metafile.inputs), 'db/postgres-schema.sql', 'ops/releases/schema.draft.sql',
     ...sql.map(name => 'db/postgres-migrations/' + name)])].sort()
   requireState(files.every(file => /^(ops|lib|db|scripts|config)\/[A-Za-z0-9_./-]+$/.test(file) && !file.split('/').includes('..') &&

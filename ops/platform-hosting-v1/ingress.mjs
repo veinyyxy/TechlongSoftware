@@ -1,4 +1,4 @@
-import {must,readPortablePurchaseMode} from './contract.mjs';
+import {independentStripeMode,must,readPortablePurchaseMode} from './contract.mjs';
 import {firstOpenBuyerWire,hasFirstOpenBuyerSigningMaterial} from '../../lib/buyer-forward/wire.mjs';
 
 export const PUBLIC_ORIGIN=firstOpenBuyerWire.consoleOrigin;
@@ -20,7 +20,7 @@ export function ingressPolicy(env,options){
   if(!mode&&!origin)return Object.freeze({mode:'loopback',host:`127.0.0.1:${options.port}`,origin:`http://127.0.0.1:${options.port}`});
   must(mode==='alb-https-v1'&&options.host==='0.0.0.0','INGRESS_CONFIG');
   return Object.freeze({mode,...platformPublicOrigin(origin),
-    ...(env.TECHLONG_SANDBOX_FIRST_PURCHASE==='true'||readPortablePurchaseMode(env)?{stripeWebhook:true}:{}),
+    ...(env.TECHLONG_SANDBOX_FIRST_PURCHASE==='true'||readPortablePurchaseMode(env)||independentStripeMode(env)?{stripeWebhook:true}:{}),
     ...(origin===PUBLIC_ORIGIN&&hasFirstOpenBuyerSigningMaterial(env[firstOpenBuyerWire.signerEnvName])?{sandboxBuyerForward:true}:{})});
 }
 

@@ -114,6 +114,10 @@ sequenceDiagram
 
 ### 支付与租户运行 Secret
 
+平台 Stripe 独立支付第一阶段将收款就绪和租户开通分开。已有订阅付款和续费不创建实例或开通执行。需要部署租户的新购沿用环境、模板、已核验发布和付款的先后门禁。支付回调仍只登记本单事实，审批和资源创建沿用后续开通流程。已有 `firstOpen.stripe` 安装材料属于兼容接线，新的部署注入由第二阶段处理。 [应用运行契约](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约) · [验收记录](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+签名有效且已核对归属的首购付款，在原履约绑定暂不可用时由 Stripe 重送。绑定恢复后，同一付款只入账一次并产生一个待审批实例。续费只更新原订阅，事务按工作区、产品、原状态和计费周期核对目标，提交后独立回读。自动开通关闭时已有合法履约的首购仍可支付，后续启动权仍由管理员审批控制。
+
 正式租户的工作区所有者在同一平台 HTTPS 来源使用 `/api/workspaces/<workspaceId>/tenant-payment-authorization`。`GET` 仅返回授权状态与版本回执，`POST` 明确授权该工作区当前由凭据管理端确认的版本。请求不带正文，平台从受信部署绑定与工作区 ID 派生 Secret 名称。`DELETE` 使用 `GET` 或 `POST` 返回的 `ETag` 作为 `If-Match`，避免旧请求撤销新授权。授权与撤销仅登记固定版本和摘要，接口不返回 Secret ARN 或凭据。
 
 获准的凭据管理端保存租户自己的收款材料，并为同一环境、工作区和所有者确认准确版本。元数据使用 `ManagedBy=techlong-tenant-payment`、`EnvironmentId`、`WorkspaceId`、`AuthorizedOwnerId`、`PaymentMode=live` 及 `AuthorizedVersionId`。只有唯一当前版本与这些元数据相符，才允许所有者授权。Web 授权路径只查询元数据。子进程继续在有效领取范围内读取成交订单对应的固定凭据版本。授权前已有的手工引用保留追溯，正式读取要求所有者授权证据。

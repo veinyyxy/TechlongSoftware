@@ -85,3 +85,56 @@ export function createRdsPostgresDatabase(pool: Pool): ApplicationDatabase {
     },
   });
 }
+
+/** Run a signed delivery on its own role and verify the commit on a different connection. */
+export function createRdsStripeWebhookDatabase(pool: Pool, role: string, database: string, readPool = () => pool) {
+  const scoped = (client: Queryable) => createPostgresDatabase({
+    query: statement => execute(client, statement),
+    async batch(statements) {
+      const results = [];
+      for (const statement of statements) results.push(await execute(client, statement));
+      return results;
+    },
+  });
+  async function verifyIdentity(client: Queryable) {
+    const { rows } = await client.query("SELECT current_user AS role, current_database() AS database");
+    if (rows.length !== 1 || rows[0].role !== role || rows[0].database !== database) throw Error("STRIPE_WEBHOOK_DATABASE_IDENTITY");
+  }
+  return Object.assign(createRdsPostgresDatabase(pool), {
+    async verifyDelivery<T>(key: string, apply: (db: ApplicationDatabase) => Promise<T>,
+      read: (db: ApplicationDatabase, result?: T) => Promise<T>): Promise<T> {
+      const client = await pool.connect();
+      let state: "begin" | "transaction" | "commit" | "done" = "begin";
+      let result: T | undefined;
+      let discard = false;
+      try {
+        await verifyIdentity(client);
+        await client.query("BEGIN");
+        state = "transaction";
+        await client.query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))", [key]);
+        result = await apply(scoped(client));
+        state = "commit";
+        await client.query("COMMIT");
+        state = "done";
+      } catch (error) {
+        discard = state !== "transaction";
+        if (state === "transaction") {
+          try { await client.query("ROLLBACK"); } catch { discard = true; }
+        }
+        if (state !== "commit") throw error;
+      } finally {
+        // Keep a confirmed writer checked out until readback obtains a different session.
+        if (state !== "done") client.release(discard);
+      }
+      try {
+        const reader = await readPool().connect();
+        try {
+          await verifyIdentity(reader);
+          return await read(scoped(reader), result);
+        } finally { reader.release(); }
+      } finally {
+        if (state === "done") client.release();
+      }
+    },
+  });
+}

@@ -2,7 +2,27 @@
 
 2026-10-27，America/Winnipeg。本手册将用户已确认的讨论固化为后续工作的执行准则；不是新的生产读取、数据库写入、权限安装、调度、部署或删除许可。未来明确的用户指示可调整主线，但必须先记录调整，不静默扩展范围。
 
-## 当前工作：部署工具与租户开通架构独立改造
+## 当前工作：SaaS 平台 Stripe 独立支付第一阶段
+
+**当前检查点｜第一阶段 SaaS 平台 Stripe 独立支付离线验收通过。** E09 和 E12 修复完成，E01–E15、M01–M12、H01–H15、原 157 个测试及两套环境完整开通和续费均重新通过。合计 165 项通过，失败、跳过和取消均为零。唯一下一步是等待独立审核。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+以下保留上一轮 157 项通过回执。
+
+**当前检查点｜SaaS 平台 Stripe 独立支付第一阶段结算证据审核修正完成，全部离线验收通过。** 原事件关联和人工核对修复完成，E01–E15、M01–M12、H01–H15 及双环境完整业务链均通过。157 项通过，失败、跳过和取消均为零。唯一下一步是等待用户确认是否进入第二阶段 AWS Stripe 配置改造。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+以下保留 151 项、145 项及 116 项历史回执。
+
+**当前检查点｜SaaS 平台 Stripe 独立支付第一阶段最终离线验收通过。** H01–H15、新版双环境各三单开通及各三次连续续费均通过，最终 151 项通过，失败、跳过和取消均为零。下一步等待用户确认是否进入第二阶段 AWS Stripe 配置改造。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+以下保留 145 项及 116 项历史回执。
+
+**当前检查点｜SaaS 平台 Stripe 独立支付第一阶段审核修正完成，离线验收通过。** 四项审核反例已修正，最终 145 项通过，失败、跳过和取消均为零。唯一下一步是第二阶段改造 AWS 部署工具，接入独立的平台 Stripe 配置、Secrets Manager 固定版本、IAM 权限及 ECS Web 部署注入。T4.3 正式数据库切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+以下为本轮审核前的回执。
+
+**当前检查点｜SaaS 平台 Stripe 独立支付功能已实现，第一阶段离线验收通过。** 加拿大和爱尔兰均复验新购、已有订阅付款、续费与原开通链路。最终 116 项通过，失败、跳过与取消均为零。唯一下一步是第二阶段改造 AWS 部署工具，接入独立的平台 Stripe 配置、Secrets Manager 固定版本、IAM 权限和 ECS Web 部署注入。真实部署材料保持原样，T4.3 正式数据库切换继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+## 历史：部署工具与租户开通架构独立改造
 
 **当前检查点｜原 Web 验收恢复，离线验收通过。** `deploy.mjs recover-acceptance` 沿原计划和协调锁续发同一合成订单会话，独立回读后自动释放锁。10 项通过、0 失败，模拟 Web 发布写入为零。现场锁未变更。唯一下一步是在获准范围运行原恢复命令，成功释放锁后继续导入预览。T4.3 继续暂停。[第 6.1 节](saas-first-open-ecs-migration-plan.md#control-test-data-import-fargate)
 

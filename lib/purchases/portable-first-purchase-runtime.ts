@@ -9,9 +9,14 @@ import { SANDBOX_PURCHASE_PRODUCT, SANDBOX_PURCHASE_WEB_ROLE, SANDBOX_PURCHASE_W
 import { portablePurchaseOrderId, PORTABLE_PURCHASE_SQL, PortableCheckoutRecoveryError, receivePortableFirstPurchase,
   startPortableFirstCheckout } from "./portable-first-purchase";
 import type { CustomerPurchaseInput } from "./validation";
+import { platformStripeConfiguration } from "../payments/stripe";
 
 const bindings = env as unknown as Record<string, unknown>;
-export const portableFirstPurchaseSelected = () => bindings.TECHLONG_PLATFORM_FIRST_PURCHASE === "enabled-v1";
+export const portableFirstPurchaseSelected = () => {
+  const stripe = platformStripeConfiguration();
+  return stripe.status === "legacy" ? bindings.TECHLONG_PLATFORM_FIRST_PURCHASE === "enabled-v1" :
+    stripe.status === "ready" && stripe.native && Boolean(bindings[FIRST_OPEN_ENVIRONMENT_ENV]);
+};
 const text = (key: string) => typeof bindings[key] === "string" ? bindings[key] as string : undefined;
 
 export function portableFirstPurchaseConfig() {
@@ -19,13 +24,14 @@ export function portableFirstPurchaseConfig() {
       bindings.TECHLONG_SANDBOX_FIRST_PURCHASE === "true" || bindings.NODE_USE_ENV_PROXY === "1" ||
       bindings.TECHLONG_SAAS_CONTROL_DATABASE_MODE !== "rds-postgresql" ||
       bindings.TECHLONG_PLATFORM_INGRESS !== "alb-https-v1") return null;
-  const mode = bindings.TECHLONG_PLATFORM_STRIPE_MODE;
-  const stripeKey = text("TECHLONG_PLATFORM_STRIPE_SECRET_KEY");
-  const signingSecret = text("TECHLONG_PLATFORM_STRIPE_WEBHOOK_SECRET");
-  if ((mode !== "test" && mode !== "live") || !stripeKey || !signingSecret ||
-      !new RegExp(`^(?:sk|rk)_${mode}_[A-Za-z0-9_]{8,}$`).test(stripeKey) ||
-      !/^whsec_[A-Za-z0-9_]{8,}$/.test(signingSecret)) return null;
   try {
+    const platform = platformStripeConfiguration();
+    const mode = platform.status === "ready" ? platform.mode : bindings.TECHLONG_PLATFORM_STRIPE_MODE;
+    const stripeKey = platform.status === "ready" ? platform.key : text("TECHLONG_PLATFORM_STRIPE_SECRET_KEY");
+    const signingSecret = platform.status === "ready" ? platform.signingSecret : text("TECHLONG_PLATFORM_STRIPE_WEBHOOK_SECRET");
+    if ((mode !== "test" && mode !== "live") || !stripeKey || !signingSecret ||
+        !new RegExp(`^(?:sk|rk)_${mode}_[A-Za-z0-9_]{8,}$`).test(stripeKey) ||
+        !/^whsec_[A-Za-z0-9_]{8,}$/.test(signingSecret)) return null;
     const environment = readFirstOpenEnvironment({
       [FIRST_OPEN_ENVIRONMENT_ENV]: text(FIRST_OPEN_ENVIRONMENT_ENV),
       [FIRST_OPEN_ENVIRONMENT_SHA_ENV]: text(FIRST_OPEN_ENVIRONMENT_SHA_ENV),
@@ -34,7 +40,7 @@ export function portableFirstPurchaseConfig() {
     const webhook = readRdsControlDatabaseTarget(bindings, SANDBOX_PURCHASE_WEBHOOK_URL);
     if (environment.region !== bindings.AWS_REGION || bindings.TECHLONG_PLATFORM_PUBLIC_ORIGIN !== `https://${environment.platformHost}` ||
         web.host !== environment.rds.host || web.user !== SANDBOX_PURCHASE_WEB_ROLE ||
-        webhook.user !== SANDBOX_PURCHASE_WEBHOOK_ROLE || webhook.password === web.password) return null;
+        webhook.host !== web.host || webhook.user !== SANDBOX_PURCHASE_WEBHOOK_ROLE || webhook.password === web.password) return null;
     return { environment, mode, stripeKey, signingSecret } as const;
   } catch {
     return null;
@@ -50,7 +56,8 @@ export async function portablePurchaseCheckout(input: {
   workspaceId: string; actor: string; customerEmail: string; purchase: CustomerPurchaseInput;
 }) {
   const config = portableFirstPurchaseConfig();
-  if (!config || input.purchase.renewalSubscriptionId) return null;
+  if (!config) throw new ManagementError("PURCHASE_FULFILLMENT_NOT_READY", "该套餐尚缺少经核验的履约配置，暂不能收款。", 409);
+  if (input.purchase.renewalSubscriptionId) return null; // Renewals use the existing subscription order entry.
   const plan = await getPlan(input.purchase.planId);
   if (!plan || plan.productId !== SANDBOX_PURCHASE_PRODUCT || plan.deploymentProfileKey !== "standard-v1" ||
       plan.status !== "active" || plan.productStatus !== "active" ||
@@ -92,10 +99,10 @@ export async function readPortablePurchaseOrder(workspaceId: string, actor: stri
     ? order.checkoutUrl : null };
 }
 
-export async function portablePurchaseWebhook(payload: string, signature: string | null) {
+export async function portablePurchaseWebhook(payload: string, signature: string | null, transaction?: ApplicationDatabase) {
   const config = portableFirstPurchaseConfig();
   if (!config) return null;
-  const db = bindings.TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB as Partial<ApplicationDatabase> | undefined;
+  const db = transaction ?? bindings.TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB as Partial<ApplicationDatabase> | undefined;
   if (typeof db?.prepare !== "function") throw Error("SAAS_CONTROL_RDS_WEBHOOK_BINDING_UNAVAILABLE");
   return receivePortableFirstPurchase({
     scope: config, payload, signature, signingSecret: config.signingSecret,

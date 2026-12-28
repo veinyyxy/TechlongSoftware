@@ -24,7 +24,9 @@ RDS 新环境默认采用 `aws-managed-default`，首先只读查询 `alias/aws/
 
 开通输入在同一份 `target.json` 的 `firstOpen` 下登记。操作者提供拟用角色、租户镜像和既有外部资源的引用。平台与 Cell 的栈 ID、集群、VPC、ALB、RDS 实际端点与资源 ID 来自部署回读。运行时将部署绑定与控制库 `deployment_environments.policy.firstOpenEnvironment` 精确对照，审批、单次领取与原子激活沿用同一绑定。环境配置完整性、已验证发布目录和逐单资源交接属于独立验收条件。 [环境配置校验](../ops/platform-hosting-deploy-v1/permanent-target.mjs) · [开通绑定](../ops/platform-hosting-v1/first-open-environment.ts)
 
-`firstOpen.stripe` 固定平台收费凭据，`firstOpen.installation` 只保存环境级引用和策略。正式运行根据同环境的已付款作业和不可变审批快照取得本单范围，根据独立回读登记实际资源。新增订单不会成为部署输入。旧逐单安装同批更新的记录仍可追溯。当前候选的启用门禁及两环境验收范围见第 6.1 节。 [付款与首开材料](saas-platform-aws-deploy-and-delete.md#正式-web-付款与首开材料) · [本轮检查点](saas-first-open-ecs-migration-plan.md#tenant-opening-separation-local-audit)
+部署工具旧版使用 `firstOpen.stripe` 固定平台收费凭据。第一阶段应用支持独立 Stripe 运行配置，同一 Web 镜像可用各环境自己的 HTTPS 域名、控制库登录和 Stripe 模式。第二阶段才在同一份 `target.json` 接入固定版本 Secret 和 Web 注入。`firstOpen.installation` 仍保存环境级履约材料，审批及领取继续以同环境已付款作业和不可变快照为依据，新增订单不会成为部署输入。 [独立支付运行变量](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约) · [当前检查点](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+
+支付库使用相同的迁移顺序和列级授权适配各环境。0026 保留首次购买的唯一订阅绑定，允许同一订阅保存多条续费历史。0027 保存经独立核验的结算确认摘要。0028 补齐原始 Stripe 事件列级权限和人工核对原因。0029 在首次付款事务内固定已验签的事件 ID、事件类型和原始载荷摘要。空库与旧库通过正式入口校验账本、有效部分索引、支付列级权限和原生首购函数权限。续费和已有订阅付款只依赖本环境的控制库及平台支付配置。
 
 两份 IAM 边界随环境配置。部署计划回读 Web 的实际身份、信任及托管策略版本。每单领取后只为本租户固定 Secret 版本配置专属 ECS 执行角色，Management、Inspector、轮换和单租户退役均核对同一物理角色。正式租户支付授权查找同环境、同工作区的批准版本，轮换和退役的资源归属也来自本环境独立回读。 [操作与审核](saas-platform-aws-deploy-and-delete.md#单租户退役)
 

@@ -9,15 +9,13 @@ import {
 import {
   cancelPaymentCheckout,
   getPaymentCheckout,
-  reconcilePaymentCheckoutFromStripe,
 } from "@/lib/payments/management";
 import {
   cancelWorkspacePurchaseOrder,
   getWorkspacePurchaseOrder,
-  reconcilePurchaseOrderFromStripe,
 } from "@/lib/purchases/management";
 import { readSandboxPurchaseOrder, sandboxFirstPurchaseSelected } from "@/lib/purchases/sandbox-first-purchase-runtime";
-import { portableFirstPurchaseSelected, readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
+import { platformStripeConfiguration } from "@/lib/payments/stripe";
 
 export const metadata: Metadata = { title: "付款结果" };
 export const dynamic = "force-dynamic";
@@ -39,21 +37,16 @@ export default async function PaymentResultPage({
   const checkoutId =
     typeof query.checkout_id === "string" ? query.checkout_id : "";
   const orderId = typeof query.order_id === "string" ? query.order_id : "";
-  const portable = portableFirstPurchaseSelected();
-  if (portable || sandboxFirstPurchaseSelected()) {
-    const readOrder = portable ? readPortablePurchaseOrder : readSandboxPurchaseOrder;
-    const order = await readOrder(account.workspace.id, account.user.id, orderId);
+  if (platformStripeConfiguration().status === "legacy" && sandboxFirstPurchaseSelected()) {
+    const order = await readSandboxPurchaseOrder(account.workspace.id, account.user.id, orderId);
     return (
       <section className="empty-state standalone-empty">
-        <strong>{order?.status === "paid" ? `${portable ? "" : "测试"}付款已确认，首开任务待审`
-          : `尚未确认${portable ? "" : "测试"}付款`}</strong>
-        <p>{order ? "本页只显示签名回调确认的结果。未确认时请勿重新购买。" : `未找到当前工作区的${portable ? "" : "验收"}订单。`}</p>
+        <strong>{order?.status === "paid" ? "测试付款已确认，首开任务待审" : "尚未确认测试付款"}</strong>
+        <p>{order ? "本页显示 Stripe 回调确认的结果。" : "未找到当前工作区的验收订单。"}</p>
         <Link className="button button-dark button-small" href="/dashboard/plans">返回套餐列表</Link>
       </section>
     );
   }
-  const sessionId =
-    typeof query.session_id === "string" ? query.session_id : "";
   const cancelled = query.status === "cancelled";
 
   const purchaseOrder = orderId
@@ -64,15 +57,7 @@ export default async function PaymentResultPage({
         ).catch(() =>
           getWorkspacePurchaseOrder(account.workspace.id, orderId),
         )
-      : sessionId
-        ? await reconcilePurchaseOrderFromStripe(
-            account.workspace.id,
-            orderId,
-            sessionId,
-          ).catch(() =>
-            getWorkspacePurchaseOrder(account.workspace.id, orderId),
-          )
-        : await getWorkspacePurchaseOrder(account.workspace.id, orderId)
+      : await getWorkspacePurchaseOrder(account.workspace.id, orderId)
     : null;
   const checkout = !purchaseOrder && checkoutId
     ? cancelled && account.membership.role === "owner"
@@ -82,15 +67,7 @@ export default async function PaymentResultPage({
         ).catch(() =>
           getPaymentCheckout(account.workspace.id, checkoutId),
         )
-      : sessionId
-        ? await reconcilePaymentCheckoutFromStripe(
-            account.workspace.id,
-            checkoutId,
-            sessionId,
-          ).catch(() =>
-            getPaymentCheckout(account.workspace.id, checkoutId),
-          )
-        : await getPaymentCheckout(account.workspace.id, checkoutId)
+      : await getPaymentCheckout(account.workspace.id, checkoutId)
     : null;
 
   if (!purchaseOrder && !checkout) {
@@ -152,7 +129,7 @@ export default async function PaymentResultPage({
         ? "Stripe 尚未完成这笔付款。您可以返回后重新发起付款，或联系平台管理员。"
         : wasCancelled
           ? "您没有完成本次付款，订阅和应用实例都不会被自动开通。"
-          : "系统正在通过 Stripe 支付通知和服务器端查询核对最终付款状态，请稍后刷新此页面。";
+          : "系统正在等待 Stripe 付款通知，请稍后刷新此页面。";
   const refreshHref = purchaseOrder
     ? `/dashboard/billing/payment-result?order_id=${purchaseOrder.id}`
     : `/dashboard/billing/payment-result?checkout_id=${checkout!.id}`;

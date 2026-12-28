@@ -14,33 +14,31 @@ import {
   subscriptionStatusTone,
 } from "@/lib/billing/presentation";
 import { getCustomerSubscriptionNotice } from "@/lib/customer-dashboard/presentation";
-import { hasStripePaymentConfiguration } from "@/lib/payments/stripe";
+import { hasStripePaymentConfiguration, platformStripeConfiguration, stripePaymentDiagnostic } from "@/lib/payments/stripe";
 import {
   listPurchaseOrders,
   reconcileWorkspaceExpiredSubscriptions,
 } from "@/lib/purchases/management";
 import { readSandboxPurchaseBillingOrder, sandboxFirstPurchaseSelected } from "@/lib/purchases/sandbox-first-purchase-runtime";
-import { portableFirstPurchaseSelected, readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
+import { portableFirstPurchaseConfig, readPortablePurchaseOrder } from "@/lib/purchases/portable-first-purchase-runtime";
 
 export const metadata: Metadata = { title: "订阅与账单" };
 export const dynamic = "force-dynamic";
 
 export default async function BillingPage() {
   const account = await getDashboardAccount();
-  const portable = portableFirstPurchaseSelected();
-  if (portable || sandboxFirstPurchaseSelected()) {
-    const readOrder = portable ? readPortablePurchaseOrder : readSandboxPurchaseBillingOrder;
+  if (platformStripeConfiguration().status === "legacy" && sandboxFirstPurchaseSelected()) {
     const order = account.membership.role === "owner" && !account.user.isPlatformAdmin
-      ? await readOrder(account.workspace.id, account.user.id)
+      ? await readSandboxPurchaseBillingOrder(account.workspace.id, account.user.id)
       : null;
     return (
       <>
         <header className="page-header">
           <h1>订阅与账单</h1>
-          <p>{portable ? "查看首单付款情况，或返回套餐列表发起购买。" : "Sandbox 验收只使用已有订单，不会重新发起购买。"}</p>
+          <p>Sandbox 验收只使用已有订单。</p>
         </header>
         <section className="data-panel">
-          <h2>{portable ? "首单购买" : "Sandbox 测试订单"}</h2>
+          <h2>Sandbox 测试订单</h2>
           {order ? (
             <>
               <p>{formatMoney(order.amount, order.currency)} · {order.status === "paid" ? "已付款" : "尚未确认付款"}</p>
@@ -48,19 +46,13 @@ export default async function BillingPage() {
                 <a className="button button-dark button-small" href={order.checkoutUrl} rel="noreferrer">
                   继续 Stripe 付款
                 </a>
-              ) : portable && order.status === "draft" ? (
-                <>
-                  <p>付款会话未确认。若刚才付款中断，请在原下单后的 10 分钟内用原套餐和原配置重试。提示需要核对时，请联系平台管理员。</p>
-                  <Link className="button button-ghost button-small" href="/dashboard/plans">返回套餐页</Link>
-                </>
               ) : (
                 <p>这笔订单没有可继续使用的付款链接，请勿重新下单。</p>
               )}
             </>
           ) : (
-            <p>{portable ? "当前账号没有首单购买记录。" : "当前账号没有可继续的 Sandbox 订单。"}</p>
+            <p>当前账号没有可继续的 Sandbox 订单。</p>
           )}
-          {portable && !order && <Link href="/dashboard/plans">选择套餐</Link>}
         </section>
       </>
     );
@@ -84,6 +76,8 @@ export default async function BillingPage() {
       .map((plan) => [plan.id, plan]),
   );
   const onlinePaymentEnabled = hasStripePaymentConfiguration();
+  const scopedCheckout = account.membership.role === "owner" && platformStripeConfiguration().status === "legacy" &&
+    portableFirstPurchaseConfig() ? await readPortablePurchaseOrder(account.workspace.id, account.user.id) : null;
   const latestFailed = billing.recentPayment?.status === "failed";
 
   return (
@@ -185,14 +179,20 @@ export default async function BillingPage() {
                     {order.failureReason}
                   </div>
                 ) : null}
-                {account.membership.role === "owner" ? (
+                {account.membership.role === "owner" && onlinePaymentEnabled && order.checkoutUrl ? (
                   <PendingPurchaseOrderActions
                     checkoutUrl={order.checkoutUrl}
                     endpoint={`/api/workspaces/${account.workspace.id}/purchase-orders/${order.id}`}
                   />
+                ) : scopedCheckout?.orderId === order.id && scopedCheckout.checkoutUrl ? (
+                  <a className="button button-dark button-small" href={scopedCheckout.checkoutUrl} rel="noreferrer">
+                    继续 Stripe 付款
+                  </a>
                 ) : (
                   <div className="notice notice-warning compact-notice">
-                    仅工作区 Owner 可以继续付款或取消订单。
+                    {account.membership.role !== "owner" ? "仅工作区 Owner 可以操作订单。" : order.status === "draft"
+                      ? "付款会话尚未确认。请使用原套餐和原配置核对付款，或联系平台管理员。"
+                      : "在线付款当前不可用，请联系管理员。"}
                   </div>
                 )}
               </article>
@@ -296,7 +296,7 @@ export default async function BillingPage() {
                     </div>
                   ) : (legacyPayable || renewable) && !onlinePaymentEnabled ? (
                     <div className="notice notice-warning compact-notice">
-                      Stripe 在线付款正在配置中，请暂时使用人工付款流程。
+                      在线付款当前不可用（{stripePaymentDiagnostic()}）。请联系管理员办理人工付款。
                     </div>
                   ) : (legacyPayable || renewable) && account.membership.role !== "owner" ? (
                     <div className="notice notice-warning compact-notice">
@@ -316,18 +316,18 @@ export default async function BillingPage() {
                       >
                         {subscription.status === "past_due" ? "续费并恢复" : "续费"}
                       </Link>
-                      {subscription.status === "active" ? (
-                        <CancelAtPeriodEndButton
-                          cancelAtPeriodEnd={subscription.cancelAtPeriodEnd}
-                          endpoint={`/api/workspaces/${account.workspace.id}/subscriptions/${subscription.id}/cancel-at-period-end`}
-                        />
-                      ) : null}
                     </div>
                   ) : (
                     <div className="notice notice-neutral compact-notice">
                       当前状态无需发起在线付款。
                     </div>
                   )}
+                  {subscription.status === "active" && account.membership.role === "owner" ? (
+                    <CancelAtPeriodEndButton
+                      cancelAtPeriodEnd={subscription.cancelAtPeriodEnd}
+                      endpoint={`/api/workspaces/${account.workspace.id}/subscriptions/${subscription.id}/cancel-at-period-end`}
+                    />
+                  ) : null}
                 </article>
               );
             })}
@@ -426,7 +426,7 @@ export default async function BillingPage() {
       </section>
 
       <div className="notice notice-neutral billing-disclaimer">
-        在线付款通过 Stripe Checkout 完成；付款结果仅由支付 Webhook 写入。验证付款后，系统会自动创建订阅、pending 应用实例和 AWS plan-only 部署计划；本阶段不会调用 AWS。
+        在线付款通过 Stripe Checkout 完成，付款结果以平台收到的 Stripe 回调为准。购买新套餐时按履约条件登记待开通，续费沿用原订阅。
         <Link href="/dashboard/billing/payment-result">查看最近一次付款返回状态</Link>
       </div>
     </>

@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { stripeCheckoutSessionIdFromUrl } from "../purchases/sandbox-first-purchase-config.ts";
+import { readPlatformStripe } from "./platform-stripe-config.ts";
 
 const STRIPE_API_BASE = "https://api.stripe.com/v1";
 const DEFAULT_SIGNATURE_TOLERANCE_SECONDS = 300;
@@ -22,6 +23,8 @@ export class StripeGatewayError extends Error {
 export interface StripeCheckoutSessionInput {
   checkoutId: string;
   metadataKey?: "payment_checkout_id" | "subscription_purchase_order_id";
+  workspaceId?: string;
+  subscriptionId?: string | null;
   planName: string;
   planDescription: string;
   amount: number;
@@ -54,21 +57,72 @@ export interface StripeWebhookEvent {
   data: { object: Record<string, unknown> };
 }
 
+export function stripePaymentSucceeded(event: StripeWebhookEvent) {
+  return (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") &&
+    event.data.object.payment_status === "paid" && event.data.object.status === "complete";
+}
+
+export function matchesStripePayment(event: StripeWebhookEvent, order: {
+  id: string; workspaceId: string; subscriptionId: string | null; sessionId: string | null; intentId: string | null;
+  amount: number; currency: string; metadataKey: "payment_checkout_id" | "subscription_purchase_order_id";
+}) {
+  const object = event.data.object;
+  const metadata = object.metadata as Record<string, unknown> | undefined;
+  if (!order.sessionId || metadata?.[order.metadataKey] !== order.id ||
+      (metadata.workspace_id !== undefined && metadata.workspace_id !== order.workspaceId) ||
+      (metadata.subscription_id !== undefined && metadata.subscription_id !== order.subscriptionId)) return false;
+  if (event.type === "payment_intent.payment_failed") {
+    return typeof object.id === "string" && /^pi_[A-Za-z0-9]+$/.test(object.id) &&
+      order.intentId === object.id && object.amount === order.amount && object.currency === order.currency.toLowerCase();
+  }
+  const intent = object.payment_intent;
+  return object.id === order.sessionId && object.client_reference_id === order.id && object.mode === "payment" &&
+    object.amount_total === order.amount && object.currency === order.currency.toLowerCase() &&
+    (!order.intentId || intent === order.intentId || (event.type === "checkout.session.expired" && intent === null)) &&
+    (!stripePaymentSucceeded(event) || (typeof intent === "string" && /^pi_[A-Za-z0-9]+$/.test(intent)));
+}
+
 function binding(name: string): string | null {
   const value = (env as unknown as Record<string, unknown>)[name];
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 export function getStripeWebhookSecret(): string | null {
-  return binding("STRIPE_WEBHOOK_SECRET");
+  const configured = platformStripeConfiguration();
+  return configured.status === "ready" ? configured.signingSecret :
+    configured.status === "legacy" ? binding("STRIPE_WEBHOOK_SECRET") : null;
+}
+
+export function platformStripeConfiguration() {
+  return (env.TECHLONG_PLATFORM_STRIPE_CONFIGURATION as ReturnType<typeof readPlatformStripe> | undefined) ?? readPlatformStripe(env);
+}
+
+export function stripePaymentDiagnostic(): string {
+  const config = platformStripeConfiguration();
+  return config.status === "invalid" ? config.reason :
+    config.status === "disabled" ? "STRIPE_DISABLED" : "STRIPE_NOT_CONFIGURED";
+}
+
+function gatewayCredentials() {
+  const config = platformStripeConfiguration();
+  return config.status === "ready" ? { key: config.key, mode: config.mode } :
+    { key: config.status === "legacy" ? binding("STRIPE_SECRET_KEY") : null, mode: undefined };
 }
 
 export function hasStripeSecretKey(): boolean {
-  return Boolean(binding("STRIPE_SECRET_KEY"));
+  return Boolean(gatewayCredentials().key);
 }
 
 export function hasStripePaymentConfiguration(): boolean {
   return hasStripeSecretKey() && Boolean(getStripeWebhookSecret());
+}
+
+export function stripeCheckoutOrigin(request: Request): string | null {
+  const { origin, hostname, protocol } = new URL(request.url);
+  const config = platformStripeConfiguration();
+  if (config.status === "ready" && config.origin &&
+      (origin !== config.origin || request.headers.get("origin") !== config.origin)) return null;
+  return protocol === "https:" || hostname === "localhost" || hostname === "127.0.0.1" ? origin : null;
 }
 
 export function stripeCheckoutRequestBody(input: StripeCheckoutSessionInput, scoped: boolean): string {
@@ -92,6 +146,12 @@ export function stripeCheckoutRequestBody(input: StripeCheckoutSessionInput, sco
   const metadataKey = input.metadataKey ?? "payment_checkout_id";
   body.set(`metadata[${metadataKey}]`, input.checkoutId);
   body.set(`payment_intent_data[metadata][${metadataKey}]`, input.checkoutId);
+  for (const [key, value] of [["workspace_id", input.workspaceId], ["subscription_id", input.subscriptionId]]) {
+    if (value) {
+      body.set(`metadata[${key}]`, value);
+      body.set(`payment_intent_data[metadata][${key}]`, value);
+    }
+  }
   return body.toString();
 }
 
@@ -99,9 +159,10 @@ export async function createStripeCheckoutSession(
   input: StripeCheckoutSessionInput,
   scope?: { testKey: string } | { key: string; mode: "test" | "live"; verifyOrder?: boolean },
 ): Promise<StripeCheckoutSession> {
-  const mode = scope && ("testKey" in scope ? "test" : scope.mode);
-  const strictOrder = scope && "verifyOrder" in scope && scope.verifyOrder === true;
-  const secretKey = scope ? ("testKey" in scope ? scope.testKey : scope.key) : binding("STRIPE_SECRET_KEY");
+  const configured = gatewayCredentials();
+  const mode = scope ? ("testKey" in scope ? "test" : scope.mode) : configured.mode;
+  const strictOrder = scope ? "verifyOrder" in scope && scope.verifyOrder === true : mode !== undefined;
+  const secretKey = scope ? ("testKey" in scope ? scope.testKey : scope.key) : configured.key;
   if (!secretKey || (mode && (!/^(?:sk|rk)_(?:test|live)_[A-Za-z0-9_]{8,}$/.test(secretKey) ||
       secretKey.split("_")[1] !== mode))) {
     throw new StripeGatewayError(
@@ -115,14 +176,14 @@ export async function createStripeCheckoutSession(
   try {
     response = await fetch(`${STRIPE_API_BASE}/checkout/sessions`, {
       method: "POST",
-      ...(scope ? { redirect: "error" as const } : {}),
+      redirect: "error",
       ...(strictOrder ? { signal: AbortSignal.timeout(15_000) } : {}),
       headers: {
         authorization: `Bearer ${secretKey}`,
         "content-type": "application/x-www-form-urlencoded",
         "idempotency-key": `checkout_${input.checkoutId}`,
       },
-      body: stripeCheckoutRequestBody(input, Boolean(scope)),
+      body: stripeCheckoutRequestBody(input, Boolean(scope || mode)),
     });
   } catch {
     throw new StripeGatewayError(
@@ -161,7 +222,7 @@ export async function createStripeCheckoutSession(
 export async function retrieveStripeCheckoutSession(
   sessionId: string,
 ): Promise<StripeCheckoutSessionStatus> {
-  const secretKey = binding("STRIPE_SECRET_KEY");
+  const { key: secretKey, mode } = gatewayCredentials();
   if (!secretKey) {
     throw new StripeGatewayError(
       "STRIPE_NOT_CONFIGURED",
@@ -169,7 +230,7 @@ export async function retrieveStripeCheckoutSession(
       503,
     );
   }
-  if (!isStripeCheckoutSessionId(sessionId)) {
+  if (!isStripeCheckoutSessionId(sessionId) || (mode && !sessionId.startsWith(`cs_${mode}_`))) {
     throw new StripeGatewayError(
       "STRIPE_CHECKOUT_FAILED",
       "Stripe 付款会话编号无效。",
@@ -181,7 +242,7 @@ export async function retrieveStripeCheckoutSession(
   try {
     response = await fetch(
       `${STRIPE_API_BASE}/checkout/sessions/${encodeURIComponent(sessionId)}`,
-      { headers: { authorization: `Bearer ${secretKey}` } },
+      { redirect: "error", signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${secretKey}` } },
     );
   } catch {
     throw new StripeGatewayError(
@@ -192,7 +253,7 @@ export async function retrieveStripeCheckoutSession(
   }
 
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!response.ok || payload?.id !== sessionId) {
+  if (!response.ok || payload?.id !== sessionId || (mode && payload.livemode !== (mode === "live"))) {
     throw new StripeGatewayError(
       "STRIPE_CHECKOUT_FAILED",
       "暂时无法核对 Stripe 付款状态，请稍后重试。",
@@ -206,7 +267,7 @@ export async function retrieveStripeCheckoutSession(
 export async function expireStripeCheckoutSession(
   sessionId: string,
 ): Promise<StripeCheckoutSessionStatus> {
-  const secretKey = binding("STRIPE_SECRET_KEY");
+  const { key: secretKey, mode } = gatewayCredentials();
   if (!secretKey) {
     throw new StripeGatewayError(
       "STRIPE_NOT_CONFIGURED",
@@ -214,7 +275,7 @@ export async function expireStripeCheckoutSession(
       503,
     );
   }
-  if (!isStripeCheckoutSessionId(sessionId)) {
+  if (!isStripeCheckoutSessionId(sessionId) || (mode && !sessionId.startsWith(`cs_${mode}_`))) {
     throw new StripeGatewayError(
       "STRIPE_CHECKOUT_FAILED",
       "Stripe 付款会话编号无效。",
@@ -228,6 +289,8 @@ export async function expireStripeCheckoutSession(
       `${STRIPE_API_BASE}/checkout/sessions/${encodeURIComponent(sessionId)}/expire`,
       {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
         headers: {
           authorization: `Bearer ${secretKey}`,
           "content-type": "application/x-www-form-urlencoded",
@@ -243,7 +306,7 @@ export async function expireStripeCheckoutSession(
   const payload = response
     ? ((await response.json().catch(() => null)) as Record<string, unknown> | null)
     : null;
-  if (response?.ok && payload?.id === sessionId) {
+  if (response?.ok && payload?.id === sessionId && (!mode || payload.livemode === (mode === "live"))) {
     return stripeCheckoutSessionStatus(payload, sessionId);
   }
 
@@ -316,6 +379,16 @@ export async function verifyStripeWebhook(
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return toHex(new Uint8Array(digest));
+}
+
+export async function readStripeWebhookPayload(request: Request): Promise<string> {
+  // Reject invalid UTF-8 and retain a BOM, so encoding the string for signature
+  // and payload hashing uses the exact request bytes.
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await request.arrayBuffer());
+}
+
+export function stripeOriginalEventSha256(event: StripeWebhookEvent, payloadHash: string): Promise<string> {
+  return sha256Hex(`stripe-original-payment/v1:${event.id}:${event.type}:${payloadHash}`);
 }
 
 function isStripeCheckoutUrl(value: string): boolean {

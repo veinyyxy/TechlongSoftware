@@ -24,7 +24,9 @@ import {
 import {
   createStripeCheckoutSession,
   expireStripeCheckoutSession,
+  platformStripeConfiguration,
   retrieveStripeCheckoutSession,
+  stripeOriginalEventSha256,
   type StripeWebhookEvent,
 } from "@/lib/payments/stripe";
 import {
@@ -32,6 +34,7 @@ import {
   type TemplateConfiguration,
 } from "@/lib/templates/validation";
 import type { CustomerPurchaseInput } from "./validation";
+import { checkedStripeWrite, stripeSubscriptionSnapshot, verifyStripeSubscriptionSnapshot } from "@/lib/payments/subscription-settlement";
 
 export type PurchaseOrderStatus =
   | "draft"
@@ -290,6 +293,7 @@ export async function createCustomerPurchaseCheckout(input: {
 
   let orderType: PurchaseOrderType = "new_subscription";
   let renewalSubscriptionId: string | null = null;
+  let subscriptionSnapshot: string | null = null;
   let configuration: TemplateConfiguration;
   if (input.purchase.renewalSubscriptionId) {
     const subscription = await getSubscription(
@@ -319,8 +323,13 @@ export async function createCustomerPurchaseCheckout(input: {
         409,
       );
     }
+    const pendingCheckout = await getDatabase().prepare(`SELECT id FROM payment_checkout_sessions
+      WHERE subscription_id = ? AND workspace_id = ? AND status IN ('creating', 'open') LIMIT 1`)
+      .bind(subscription.id, input.workspaceId).first<{ id: string }>();
+    if (pendingCheckout) throw new ManagementError("CHECKOUT_ALREADY_OPEN", "该订阅已有待确认的付款，请先继续或核销原付款。", 409);
     orderType = "renewal";
     renewalSubscriptionId = subscription.id;
+    subscriptionSnapshot = stripeSubscriptionSnapshot(subscription);
     configuration = subscription.instanceConfiguration;
   } else {
     await reconcileEndedSubscription(input.workspaceId, plan.productId);
@@ -421,9 +430,9 @@ export async function createCustomerPurchaseCheckout(input: {
             id, workspace_id, subscription_id, amount, currency, status,
             paid_at, payment_method, provider, provider_payment_id,
             provider_event_id, reference, note, failure_reason,
-            recorded_by_user_id, created_at, updated_at
+            recorded_by_user_id, created_at, updated_at, stripe_subscription_snapshot
           ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, 'Stripe Checkout',
-            'stripe', NULL, NULL, NULL, '客户自助购买', NULL, ?, ?, ?)`,
+            'stripe', NULL, NULL, NULL, '客户自助购买', NULL, ?, ?, ?, ?)`,
         )
         .bind(
           paymentRecordId,
@@ -434,6 +443,7 @@ export async function createCustomerPurchaseCheckout(input: {
           input.initiatedByUserId,
           now,
           now,
+          subscriptionSnapshot,
         ),
       db
         .prepare(
@@ -479,6 +489,8 @@ export async function createCustomerPurchaseCheckout(input: {
     const stripeSession = await createStripeCheckoutSession({
       checkoutId: orderId,
       metadataKey: "subscription_purchase_order_id",
+      workspaceId: input.workspaceId,
+      subscriptionId: renewalSubscriptionId,
       planName: `${plan.productName} · ${plan.name}`,
       planDescription: plan.description,
       amount: plan.priceAmount,
@@ -511,10 +523,12 @@ export async function createCustomerPurchaseCheckout(input: {
         .bind(stripeSession.id, Date.now(), paymentRecordId),
     ]);
   } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message.slice(0, 500)
-        : "无法创建在线支付页面。";
+    const observed = await getWorkspacePurchaseOrder(input.workspaceId, orderId).catch(() => null);
+    if (observed?.status === "checkout_pending" && observed.checkoutUrl) return { order: observed, checkoutUrl: observed.checkoutUrl, reused: true };
+    if (platformStripeConfiguration().status !== "legacy") {
+      throw new ManagementError("CHECKOUT_ATTACHMENT_UNCONFIRMED", "付款会话尚未确认，请保留原订单并联系管理员。", 503);
+    }
+    const message = "无法确认在线付款会话。";
     await db.batch([
       db
         .prepare(
@@ -558,6 +572,9 @@ export async function cancelWorkspacePurchaseOrder(
   if (order.status === "paid" || order.payment_status === "paid") {
     return toPurchaseOrderView(order);
   }
+  if (!order.provider_session_id && order.status === "draft" && platformStripeConfiguration().status !== "legacy") {
+    throw new ManagementError("CHECKOUT_ATTACHMENT_UNCONFIRMED", "原付款会话尚未核对，暂不能取消。", 409);
+  }
   if (order.provider_session_id) {
     const session = await expireStripeCheckoutSession(
       order.provider_session_id,
@@ -572,7 +589,7 @@ export async function cancelWorkspacePurchaseOrder(
       );
     }
     if (session.paymentStatus === "paid") {
-      await completePurchaseOrder(order, {
+      if (platformStripeConfiguration().status === "legacy") await completePurchaseOrder(order, {
         id: `stripe_order_cancel_sync_${session.id}`,
         type: "checkout.session.completed",
         data: {
@@ -628,6 +645,7 @@ export async function reconcilePurchaseOrderFromStripe(
 ): Promise<PurchaseOrderView | null> {
   const order = await getPurchaseOrderRow(purchaseOrderId);
   if (!order || order.workspace_id !== workspaceId) return null;
+  if (platformStripeConfiguration().status !== "legacy") return toPurchaseOrderView(order);
   if (order.status === "paid" || order.payment_status === "paid") {
     await ensureApplicationEntitlement(order);
     return getWorkspacePurchaseOrder(workspaceId, purchaseOrderId);
@@ -691,9 +709,10 @@ export async function findPurchaseOrderForStripeObject(
 export async function processPurchaseOrderStripeEvent(
   order: PurchaseOrderRow,
   event: StripeWebhookEvent,
+  payloadHash: string,
 ): Promise<boolean> {
   if (isSuccessfulCheckoutEvent(event.type, event.data.object)) {
-    await completePurchaseOrder(order, event);
+    await completePurchaseOrder(order, event, payloadHash);
     return true;
   }
   if (isFailedPaymentEvent(event.type)) {
@@ -710,8 +729,11 @@ export async function processPurchaseOrderStripeEvent(
 async function completePurchaseOrder(
   order: PurchaseOrderRow,
   event: StripeWebhookEvent,
+  payloadHash: string | null = null,
 ): Promise<void> {
   const fresh = (await getPurchaseOrderRow(order.id)) ?? order;
+  const paymentId = fresh.payment_record_id;
+  if (!paymentId) throw Error("STRIPE_PAYMENT_RECORD_MISSING");
   if (fresh.status === "canceled" || fresh.status === "expired") {
     if (fresh.payment_status !== "paid") {
       assertStripeAmountMatches(fresh, event.data.object);
@@ -727,7 +749,8 @@ async function completePurchaseOrder(
             `UPDATE payment_records
              SET status = 'paid', paid_at = ?, provider_payment_id = ?,
                  provider_event_id = ?, reference = ?, note = ?,
-                 failure_reason = ?, updated_at = ?
+                 failure_reason = ?, stripe_review_reason = 'order_ended',
+                 stripe_original_event_sha256 = ?, updated_at = ?
              WHERE id = ? AND status <> 'paid'`,
           )
           .bind(
@@ -737,8 +760,9 @@ async function completePurchaseOrder(
             providerSessionId,
             reviewNote,
             reviewNote,
+            payloadHash === null ? null : await stripeOriginalEventSha256(event, payloadHash),
             now,
-            fresh.payment_record_id,
+            paymentId,
           ),
         getDatabase()
           .prepare(
@@ -768,6 +792,9 @@ async function completePurchaseOrder(
       providerIdentifiers(event, fresh);
     let subscriptionId = fresh.renewal_subscription_id;
     const statements: DatabasePreparedStatement[] = [];
+    let renewalUpdate: DatabasePreparedStatement | undefined;
+    let appliedPeriod: { start: number; end: number } | undefined;
+    const db = getDatabase();
 
     if (fresh.order_type === "renewal") {
       const subscription = subscriptionId
@@ -779,7 +806,8 @@ async function completePurchaseOrder(
         subscription.productId !== fresh.product_id ||
         subscription.planId !== fresh.plan_id ||
         (subscription.status !== "active" &&
-          subscription.status !== "past_due")
+          subscription.status !== "past_due") ||
+        (await getWorkspaceProductCurrentSubscription(fresh.workspace_id, fresh.product_id))?.id !== subscription.id
       ) {
         throw new ManagementError(
           "RENEWAL_SUBSCRIPTION_CHANGED",
@@ -787,31 +815,22 @@ async function completePurchaseOrder(
           409,
         );
       }
+      await verifyStripeSubscriptionSnapshot(db, paymentId, subscription);
       const periodAnchor = Math.max(now, subscription.currentPeriodEnd);
       const periodStart =
         subscription.currentPeriodEnd > now
           ? subscription.currentPeriodStart
           : now;
-      statements.push(
-        getDatabase()
-          .prepare(
-            `UPDATE subscriptions
-             SET status = 'active', current_period_start = ?,
-                 current_period_end = ?, cancel_at_period_end = 0,
-                 deployment_profile_key = ?, updated_at = ?
-             WHERE id = ? AND workspace_id = ? AND product_id = ?
-               AND status IN ('active', 'past_due')`,
-          )
-          .bind(
-            periodStart,
-            addBillingPeriod(periodAnchor, fresh.billing_interval),
-            fresh.deployment_profile_key,
-            now,
-            subscription.id,
-            fresh.workspace_id,
-            fresh.product_id,
-          ),
-      );
+      appliedPeriod = { start: periodStart, end: addBillingPeriod(periodAnchor, fresh.billing_interval) };
+      renewalUpdate = checkedStripeWrite(db, `UPDATE subscriptions
+        SET status = 'active', current_period_start = ?, current_period_end = ?, cancel_at_period_end = 0,
+            deployment_profile_key = ?, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND product_id = ? AND plan_id = ?
+          AND status = ? AND current_period_start = ? AND current_period_end = ? AND cancel_at_period_end = ?`,
+      [appliedPeriod.start, appliedPeriod.end, fresh.deployment_profile_key, now, subscription.id,
+        fresh.workspace_id, fresh.product_id, subscription.planId, subscription.status,
+        subscription.currentPeriodStart, subscription.currentPeriodEnd, Number(subscription.cancelAtPeriodEnd)],
+      subscription.id, appliedPeriod);
     } else {
       const current = await getWorkspaceProductCurrentSubscription(
         fresh.workspace_id,
@@ -861,46 +880,31 @@ async function completePurchaseOrder(
       );
     }
     statements.push(
-      getDatabase()
-        .prepare(
-          `UPDATE payment_records
+      checkedStripeWrite(db, `UPDATE payment_records
            SET subscription_id = ?, status = 'paid', paid_at = ?,
                provider_payment_id = ?, provider_event_id = ?,
-               reference = ?, failure_reason = NULL, updated_at = ?
-           WHERE id = ? AND status <> 'paid'`,
-        )
-        .bind(
-          subscriptionId,
-          now,
-          providerPaymentId,
-          event.id,
-          providerSessionId,
-          now,
-          fresh.payment_record_id,
-        ),
-      getDatabase()
-        .prepare(
-          `UPDATE subscription_purchase_orders
+               reference = ?, failure_reason = NULL, updated_at = ?,
+               stripe_period_start = ?, stripe_period_end = ?, stripe_original_event_sha256 = ?
+           WHERE id = ? AND status <> 'paid' AND workspace_id = ? AND provider = 'stripe'`,
+      [subscriptionId, now, providerPaymentId, event.id, providerSessionId, now, appliedPeriod?.start ?? null,
+        appliedPeriod?.end ?? null, payloadHash === null ? null : await stripeOriginalEventSha256(event, payloadHash),
+        paymentId, fresh.workspace_id], paymentId),
+      ...(renewalUpdate ? [renewalUpdate] : []),
+      checkedStripeWrite(db, `UPDATE subscription_purchase_orders
            SET subscription_id = ?, provider_session_id = ?,
                provider_payment_id = ?, status = 'paid',
                completed_at = ?, failure_reason = NULL, updated_at = ?
-           WHERE id = ? AND status <> 'paid'`,
-        )
-        .bind(
-          subscriptionId,
-          providerSessionId,
-          providerPaymentId,
-          now,
-          now,
-          fresh.id,
-        ),
+           WHERE id = ? AND status = ? AND workspace_id = ? AND payment_record_id = ?
+             AND provider_session_id IS NOT DISTINCT FROM ?`,
+      [subscriptionId, providerSessionId, providerPaymentId, now, now, fresh.id, fresh.status,
+        fresh.workspace_id, paymentId, fresh.provider_session_id], fresh.id),
       syncWorkspaceSubscriptionSummaryStatement(fresh.workspace_id, now),
     );
     await getDatabase().batch(statements);
   }
 
   const confirmed = await getPurchaseOrderRow(fresh.id);
-  if (confirmed && !confirmed.failure_reason) {
+  if (confirmed?.order_type === "new_subscription" && !confirmed.failure_reason) {
     await ensureApplicationEntitlement(confirmed);
   }
 }
@@ -910,7 +914,7 @@ async function ensureApplicationEntitlement(
 ): Promise<void> {
   const subscriptionId =
     order.subscription_id ?? order.renewal_subscription_id;
-  if (!subscriptionId) return;
+  if (!subscriptionId || order.order_type === "renewal") return;
   const subscription = await getSubscription(subscriptionId);
   if (!subscription || subscription.status !== "active") return;
   const workspace = await getDatabase()
@@ -987,8 +991,7 @@ async function failPurchaseOrder(
   const now = Date.now();
   const { providerSessionId, providerPaymentId } =
     providerIdentifiers(event, order);
-  const failureReason =
-    getFailureReason(event.data.object) ?? "Stripe 未能完成这笔付款。";
+  const failureReason = "Stripe 未能完成这笔付款。";
   await getDatabase().batch([
     getDatabase()
       .prepare(
@@ -1083,6 +1086,11 @@ async function getReusableOrder(
     }>();
   if (!row) return null;
   if (row.expires_at && row.expires_at <= Date.now()) {
+    if (platformStripeConfiguration().status !== "legacy") {
+      const confirmed = await cancelWorkspacePurchaseOrder(workspaceId, row.id);
+      if (confirmed?.status !== "canceled") throw new ManagementError("CHECKOUT_ATTACHMENT_UNCONFIRMED", "原付款尚待回调核对，请勿重复付款。", 409);
+      return null;
+    }
     const order = await getPurchaseOrderRow(row.id);
     if (order) {
       await expirePurchaseOrder(order, {
@@ -1201,9 +1209,8 @@ function isSuccessfulCheckoutEvent(
   object: Record<string, unknown>,
 ): boolean {
   return (
-    (type === "checkout.session.completed" &&
-      object.payment_status === "paid") ||
-    type === "checkout.session.async_payment_succeeded"
+    (type === "checkout.session.completed" || type === "checkout.session.async_payment_succeeded") &&
+    object.payment_status === "paid" && object.status === "complete"
   );
 }
 
@@ -1235,14 +1242,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function asString(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
-}
-
-function getFailureReason(object: Record<string, unknown>): string | null {
-  const lastPaymentError = asRecord(object.last_payment_error);
-  const message =
-    asString(lastPaymentError.message) ??
-    asString(object.failure_message);
-  return message ? message.slice(0, 500) : null;
 }
 
 function providerIdentifiers(

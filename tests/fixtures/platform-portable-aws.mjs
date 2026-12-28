@@ -825,7 +825,27 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           public_objects: tx.ledger ? '42' : current.fault === 'nonempty' ? '1' : '0' }] }
         if (sql.startsWith('SELECT rolname')) return { rows: tx.roles.filter(row => args[0].includes(row.name)) }
         if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] }
-        if (sql.startsWith('SELECT filename, checksum')) return { rows: tx.ledger }
+        if (sql.startsWith('SELECT filename, checksum')) return { rows: [...tx.ledger].sort((a, b) => a.filename.localeCompare(b.filename)) }
+        if (sql.includes('AS "validKey"') && sql.includes('pg_catalog.pg_index')) return { rows: [{
+          validKey: tx.stripeIndex !== 'missing', predicate: tx.stripeIndex === 'partial' ? "(order_type = 'new_subscription'::text)" : null,
+        }] }
+        if (sql.includes('AS "stripeWebAcl"') && sql.includes('AS "stripeWebhookAcl"')) {
+          if (args[0] !== 'techlong_platform_web_acceptance_v1' || args[1] !== 'techlong_sandbox_first_purchase_webhook') {
+            throw Error('OFFLINE_CONTROL_STRIPE_ROLE_BINDINGS')
+          }
+          return { rows: [{ stripeWebAcl: tx.stripeWebAcl === true, stripeWebhookAcl: tx.stripeWebhookAcl === true }] }
+        }
+        if (sql.includes('AS "confirmationAcl"')) return { rows: [{ confirmationAcl: tx.stripeConfirmationAcl === true }] }
+        if (sql.includes('AS "originalEventAcl"') && sql.includes('AS "reviewAcl"')) {
+          assert.deepEqual(args, ['techlong_platform_web_acceptance_v1', 'techlong_sandbox_first_purchase_webhook'])
+          return { rows: [{ originalEventAcl: tx.stripeOriginalEventAcl === true,
+            reviewAcl: tx.stripeReviewAcl === true && tx.stripeWebReviewWrite !== true }] }
+        }
+        if (sql.includes('AS "signedEventAcl"')) {
+          assert.deepEqual(args, ['techlong_platform_web_acceptance_v1', 'techlong_sandbox_first_purchase_webhook'])
+          return { rows: [{ signedEventAcl: tx.stripeSignedEventAcl === true &&
+            tx.stripeSignedPurchaseExecute === true && tx.stripeSignedWebAccess !== true && tx.stripeSignedPublicExecute !== true }] }
+        }
         if (sql.startsWith('SELECT\n  pg_catalog.to_regnamespace(\'deployment_release\')')) return { rows: [{
           present: Boolean(tx.releaseDirectory), ownerExists: tx.roles.some(row => row.name === args[0]),
           owner: tx.releaseDirectory?.owner, ownerRestricted: tx.roles.some(row => row.name === args[0] && !row.login),
@@ -972,6 +992,25 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           all.controlReleaseDdlMutationOutcome = 'submitted'
         }
         modelControlReleaseAndGrants(tx, submittedSql, current.fault)
+        if (sql.includes('DROP INDEX IF EXISTS public.subscription_purchase_orders_subscription_unique')) {
+          if (!/CREATE UNIQUE INDEX subscription_purchase_orders_subscription_unique\s+ON public\.subscription_purchase_orders \(subscription_id\)\s+WHERE order_type = 'new_subscription'/.test(sql) ||
+              !/CREATE FUNCTION public\.require_stripe_billing_write/.test(sql)) throw Error('OFFLINE_CONTROL_STRIPE_INDEX_DDL')
+          tx.stripeIndex = 'partial'
+          tx.stripeWebAcl = /GRANT INSERT \(stripe_subscription_snapshot\) ON public\.payment_records TO techlong_platform_web_acceptance_v1/.test(sql)
+          tx.stripeWebhookAcl = /GRANT SELECT \(stripe_subscription_snapshot, stripe_period_start, stripe_period_end\),\s+UPDATE \(stripe_period_start, stripe_period_end\) ON public\.payment_records TO techlong_sandbox_first_purchase_webhook/.test(sql)
+        }
+        if (sql.includes('ADD COLUMN IF NOT EXISTS stripe_settlement_confirmation')) {
+          tx.stripeConfirmationAcl = /GRANT SELECT \(stripe_settlement_confirmation\), UPDATE \(stripe_settlement_confirmation\)\s+ON public\.payment_records TO techlong_sandbox_first_purchase_webhook/.test(sql)
+        }
+        if (sql.includes('ADD COLUMN IF NOT EXISTS stripe_review_reason')) {
+          tx.stripeOriginalEventAcl = /GRANT SELECT \(event_type\) ON public\.payment_webhook_events TO techlong_sandbox_first_purchase_webhook/.test(sql)
+          tx.stripeReviewAcl = /GRANT SELECT \(stripe_review_reason\), UPDATE \(stripe_review_reason\)\s+ON public\.payment_records TO techlong_sandbox_first_purchase_webhook/.test(sql)
+        }
+        if (sql.includes('ADD COLUMN IF NOT EXISTS stripe_original_event_sha256')) {
+          assert.match(sql, /CHECK \(stripe_original_event_sha256 ~ '\^\[0-9a-f\]\{64\}\$'\)/)
+          tx.stripeSignedEventAcl = /GRANT SELECT \(stripe_original_event_sha256\), UPDATE \(stripe_original_event_sha256\)\s+ON public\.payment_records TO techlong_sandbox_first_purchase_webhook/.test(sql)
+          tx.stripeSignedPurchaseExecute = /CREATE FUNCTION public\.complete_portable_stripe_purchase[\s\S]+SECURITY INVOKER[\s\S]+REVOKE ALL ON FUNCTION public\.complete_portable_stripe_purchase[^;]+FROM PUBLIC;[\s\S]+GRANT EXECUTE ON FUNCTION public\.complete_portable_stripe_purchase[^;]+TO techlong_sandbox_first_purchase_webhook;/.test(sql)
+        }
         if (sql.startsWith('insert into deployment_release.releases(')) {
           assert.equal(role, 'techlongadmin')
           assert.ok(tx.releaseDirectory?.tables.releases, 'OFFLINE_CONTROL_RELEASE_TABLE_MISSING')
@@ -989,6 +1028,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           return { rows: [{ result: record }] }
         }
         if (/^CREATE TABLE users\s*\(/m.test(sql)) {
+          tx.stripeIndex = /CREATE UNIQUE INDEX subscription_purchase_orders_subscription_unique\s+ON subscription_purchase_orders \(subscription_id\)\s+WHERE order_type = 'new_subscription'/.test(sql) ? 'partial' : 'all'
           tx.tables = modelControlBaselineTables(sql, explicitPath)
           const seed = sql.match(/^INSERT INTO deployment_environments \([\s\S]*?\) VALUES \(([\s\S]*?)^\);/m)
           assert.ok(seed, 'the original baseline includes the historical environment row')
@@ -1033,6 +1073,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
         if (sql.startsWith('INSERT INTO public.schema_migrations(filename, checksum, applied_at) VALUES')) {
           assert.ok(!tx.ledger.some(row => row.filename === args[0]))
           tx.ledger.push({ filename: args[0], checksum: args[1] })
+          tx.ledger.sort((a, b) => a.filename.localeCompare(b.filename))
         }
         if (sql.startsWith('CREATE TABLE public.deployment_first_open_resource_bindings')) tx.resourceMigration = true
         if (sql.startsWith('CREATE FUNCTION public.persist_first_open_resource_binding')) tx.resourceBindingRoutine = true

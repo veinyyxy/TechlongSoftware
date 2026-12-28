@@ -210,6 +210,12 @@ export const paymentRecords = sqliteTable(
     reference: text("reference"),
     note: text("note"),
     failureReason: text("failure_reason"),
+    stripeSubscriptionSnapshot: text("stripe_subscription_snapshot"),
+    stripePeriodStart: integer("stripe_period_start"),
+    stripePeriodEnd: integer("stripe_period_end"),
+    stripeSettlementConfirmation: text("stripe_settlement_confirmation"),
+    stripeOriginalEventSha256: text("stripe_original_event_sha256"),
+    stripeReviewReason: text("stripe_review_reason"),
     recordedByUserId: text("recorded_by_user_id")
       .notNull()
       .references(() => users.id, { onDelete: "restrict" }),
@@ -544,9 +550,9 @@ export const subscriptionPurchaseOrders = sqliteTable(
       table.provider,
       table.providerSessionId,
     ),
-    uniqueIndex("subscription_purchase_orders_subscription_unique").on(
-      table.subscriptionId,
-    ),
+    uniqueIndex("subscription_purchase_orders_subscription_unique")
+      .on(table.subscriptionId)
+      .where(sql`order_type = 'new_subscription'`),
     uniqueIndex("subscription_purchase_orders_workspace_product_inflight_unique")
       .on(table.workspaceId, table.productId)
       .where(sql`${table.status} in ('draft', 'checkout_pending')`),

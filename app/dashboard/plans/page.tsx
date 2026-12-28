@@ -5,7 +5,7 @@ import { formatMoney } from "@/lib/admin/presentation";
 import { getDashboardAccount } from "@/lib/auth/account";
 import { getWorkspaceBillingSummary } from "@/lib/billing/management";
 import { subscriptionStatusLabels } from "@/lib/billing/presentation";
-import { hasStripePaymentConfiguration } from "@/lib/payments/stripe";
+import { hasStripePaymentConfiguration, platformStripeConfiguration, stripePaymentDiagnostic } from "@/lib/payments/stripe";
 import { reconcileWorkspaceExpiredSubscriptions } from "@/lib/purchases/management";
 import { getDeploymentProfile } from "@/lib/deployments/profiles";
 import { sandboxFirstPurchaseConfig, sandboxFirstPurchaseSelected } from "@/lib/purchases/sandbox-first-purchase-runtime";
@@ -17,10 +17,11 @@ export const dynamic = "force-dynamic";
 
 export default async function CustomerPlansPage() {
   const account = await getDashboardAccount();
-  const sandbox = sandboxFirstPurchaseSelected();
+  const stripe = platformStripeConfiguration();
+  const sandbox = stripe.status === "legacy" && sandboxFirstPurchaseSelected();
   const portable = portableFirstPurchaseSelected();
   const scoped = sandboxFirstPurchaseConfig();
-  if (!portable && !sandbox) await reconcileWorkspaceExpiredSubscriptions(account.workspace.id);
+  if (!sandbox) await reconcileWorkspaceExpiredSubscriptions(account.workspace.id);
   const [plans, billing] = await Promise.all([
     listPlans({ status: "active" }),
     getWorkspaceBillingSummary(account.workspace.id),
@@ -30,7 +31,6 @@ export default async function CustomerPlansPage() {
       plan.productStatus === "active" &&
       plan.templateStatus === "active" &&
       plan.templateVersionStatus === "published" &&
-      (!portable || (plan.productId === SANDBOX_PURCHASE_PRODUCT && plan.deploymentProfileKey === "standard-v1")) &&
       plan.priceAmount > 0,
   );
   const products = new Map<
@@ -51,8 +51,11 @@ export default async function CustomerPlansPage() {
       subscription,
     ]),
   );
-  const onlinePaymentEnabled = portable ? Boolean(portableFirstPurchaseConfig())
-    : sandbox ? scoped?.workspaceId === account.workspace.id : hasStripePaymentConfiguration();
+  const fulfillment = portableFirstPurchaseConfig();
+  const onlinePaymentEnabled = sandbox ? scoped?.workspaceId === account.workspace.id :
+    hasStripePaymentConfiguration() || Boolean(fulfillment);
+  const requiresRelease = portable || (stripe.status === "ready" && stripe.native);
+  const fulfillmentReady = !requiresRelease || Boolean(fulfillment);
 
   return (
     <>
@@ -66,8 +69,8 @@ export default async function CustomerPlansPage() {
 
       {!onlinePaymentEnabled ? (
         <div className="notice notice-warning billing-alert">
-          <strong>Stripe 在线付款正在配置中</strong>
-          <span>当前暂不能创建真实付款订单，请联系平台管理员。</span>
+          <strong>在线付款当前不可用</strong>
+          <span>请联系平台管理员办理人工付款（{stripePaymentDiagnostic()}）。</span>
         </div>
       ) : null}
 
@@ -145,6 +148,9 @@ export default async function CustomerPlansPage() {
                         <span className="muted-copy">
                           仅工作区 Owner 可以购买
                         </span>
+                      ) : onlinePaymentEnabled && requiresRelease && (!fulfillmentReady ||
+                        plan.productId !== SANDBOX_PURCHASE_PRODUCT || plan.deploymentProfileKey !== "standard-v1") ? (
+                        <span className="muted-copy">该套餐尚缺少经核验的开通配置，暂不能购买。</span>
                       ) : onlinePaymentEnabled && (!sandbox || plan.id === scoped?.planId) ? (
                         <Link
                           className="button button-dark button-small"

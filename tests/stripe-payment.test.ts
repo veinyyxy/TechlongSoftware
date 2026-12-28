@@ -108,7 +108,7 @@ test("keeps Stripe checkout authority on the server and verifies raw webhook pay
   assert.doesNotMatch(paymentManagement, /SELECT id, status FROM subscriptions WHERE workspace_id = \? LIMIT 1/);
   assert.match(paymentManagement, /staleClaimBefore/);
   assert.match(paymentManagement, /WHERE id = \? AND status <> 'paid'/);
-  assert.match(paymentManagement, /WHERE id = \? AND status <> 'completed'/);
+  assert.match(paymentManagement, /checkedStripeWrite\(db, `UPDATE payment_checkout_sessions[\s\S]*?WHERE id = \? AND status = \? AND workspace_id = \? AND payment_record_id = \?[\s\S]*?provider_session_id IS NOT DISTINCT FROM \?/);
   assert.match(paymentManagement, /reconcilePaymentCheckoutFromStripe/);
   assert.match(paymentManagement, /retrieveStripeCheckoutSession/);
   assert.match(paymentManagement, /session\.paymentStatus === "paid"/);
@@ -117,7 +117,8 @@ test("keeps Stripe checkout authority on the server and verifies raw webhook pay
   assert.match(paymentManagement, /!checkoutWasEnded/);
   assert.match(stripeGateway, /checkout\/sessions\/\$\{encodeURIComponent\(sessionId\)\}/);
   assert.match(stripeGateway, /"idempotency-key": `checkout_\$\{input\.checkoutId\}`/);
-  assert.match(webhookRoute, /request\.text\(\)/);
+  assert.match(webhookRoute, /readStripeWebhookPayload\(request\)/);
+  assert.match(stripeGateway, /new TextDecoder\("utf-8", \{ fatal: true, ignoreBOM: true \}\)\.decode\(await request\.arrayBuffer\(\)\)/);
   assert.match(webhookRoute, /verifyStripeWebhook/);
   assert.match(webhookRoute, /processStripeWebhookEvent/);
 });

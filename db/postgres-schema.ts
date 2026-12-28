@@ -279,6 +279,12 @@ export const paymentRecords = pgTable("payment_records", {
 	reference: text(),
 	note: text(),
 	failureReason: text("failure_reason"),
+	stripeSubscriptionSnapshot: text("stripe_subscription_snapshot"),
+	stripePeriodStart: bigint("stripe_period_start", { mode: "number" }),
+	stripePeriodEnd: bigint("stripe_period_end", { mode: "number" }),
+	stripeSettlementConfirmation: text("stripe_settlement_confirmation"),
+	stripeOriginalEventSha256: text("stripe_original_event_sha256"),
+	stripeReviewReason: text("stripe_review_reason"),
 	recordedByUserId: text("recorded_by_user_id").notNull(),
 	// You can use { mode: "bigint" } if numbers are exceeding js number limitations
 	createdAt: bigint("created_at", { mode: "number" }).notNull(),
@@ -458,7 +464,7 @@ export const subscriptionPurchaseOrders = pgTable("subscription_purchase_orders"
 	index("subscription_purchase_orders_product_id_idx").using("btree", table.productId.asc().nullsLast().op("text_ops")),
 	uniqueIndex("subscription_purchase_orders_provider_session_unique").using("btree", table.provider.asc().nullsLast().op("text_ops"), table.providerSessionId.asc().nullsLast().op("text_ops")),
 	index("subscription_purchase_orders_status_idx").using("btree", table.status.asc().nullsLast().op("text_ops")),
-	uniqueIndex("subscription_purchase_orders_subscription_unique").using("btree", table.subscriptionId.asc().nullsLast().op("text_ops")),
+	uniqueIndex("subscription_purchase_orders_subscription_unique").on(table.subscriptionId).where(sql`order_type = 'new_subscription'`),
 	index("subscription_purchase_orders_workspace_id_idx").using("btree", table.workspaceId.asc().nullsLast().op("text_ops")),
 	uniqueIndex("subscription_purchase_orders_workspace_product_inflight_unique").using("btree", table.workspaceId.asc().nullsLast().op("text_ops"), table.productId.asc().nullsLast().op("text_ops")).where(sql`(status = ANY (ARRAY['draft'::text, 'checkout_pending'::text]))`),
 	foreignKey({

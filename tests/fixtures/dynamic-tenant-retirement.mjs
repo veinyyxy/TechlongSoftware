@@ -122,7 +122,7 @@ export async function runDynamicTenantRetirement(t, { target: targetInput, envir
   assert.equal(other.length, 2);
   assert.equal(new Set([subject, ...other].map(order => order.control.instanceId)).size, 3);
   const parentStacks = Object.fromEntries(Object.entries(targetDocument.stackIds).map(([side, StackId]) => [StackId, {
-    stack: { StackId, StackName: target.names[side], RoleARN: target.roles[side], StackStatus: 'CREATE_COMPLETE',
+    stack: { StackId, StackName: target.names[side], ...(target.roles[side] && { RoleARN: target.roles[side] }), StackStatus: 'CREATE_COMPLETE',
       Tags: tags({ [OWNER_TAG]: target.owner }), Outputs: [{ OutputKey: 'FirstOpenPostgresResourceId', OutputValue: environment.rds.resourceId }] },
   }]));
   const all = [subject, ...other];

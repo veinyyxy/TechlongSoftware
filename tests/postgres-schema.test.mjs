@@ -771,7 +771,7 @@ test("S3 execution repository binds immutable templates and tenant lifecycle wri
   );
   assert.match(
     repository,
-    /recordTenantResourceLifecycle[\s\S]*?assertTenantExternalOperationFenceInput\(input\.externalFence\)[\s\S]*?operation\.epoch = resource\.external_operation_epoch[\s\S]*?operation\.intent = 'provision'[\s\S]*?operation\.state = 'active'[\s\S]*?FOR UPDATE OF resource, operation[\s\S]*?resource\.owner_deployment_id = \$1[\s\S]*?resource\.generation = \$6[\s\S]*?resource\.ownership_marker = \$7[\s\S]*?resource\.external_operation_epoch = \$26/,
+    /recordTenantResourceLifecycle[\s\S]*?assertTenantExternalOperationFenceInput\(input\.externalFence, this\.firstOpenEnvironment\)[\s\S]*?operation\.epoch = resource\.external_operation_epoch[\s\S]*?operation\.epoch = \$26 AND operation\.intent = 'provision'[\s\S]*?operation\.state = 'active'[\s\S]*?FOR UPDATE OF resource, operation[\s\S]*?resource\.owner_deployment_id = \$1[\s\S]*?resource\.generation = \$6[\s\S]*?resource\.ownership_marker = \$7[\s\S]*?resource\.external_operation_epoch = \$26/,
   );
   assert.match(
     repository,
@@ -846,6 +846,23 @@ test("purchase-order queries avoid PostgreSQL reserved aliases", async () => {
   assert.match(purchases, /INNER JOIN users creator ON creator\.id/);
   assert.match(purchases, /creator\.name AS created_by_name/);
   assert.doesNotMatch(purchases, /INNER JOIN users user\b/);
+});
+
+test("Stripe signed payment binding is nullable for history and written only by the webhook role", async () => {
+  const [migration, schema, drizzle, appSchema] = await Promise.all([
+    read("db/postgres-migrations/0029_stripe_signed_payment_event.sql"),
+    read("db/postgres-schema.sql"), read("db/postgres-schema.ts"), read("db/schema.ts"),
+  ]);
+  assert.match(migration, /ADD COLUMN IF NOT EXISTS stripe_original_event_sha256 text\s+CHECK/);
+  assert.match(schema, /stripe_original_event_sha256 text CHECK/);
+  assert.match(drizzle, /stripeOriginalEventSha256: text\("stripe_original_event_sha256"\)/);
+  assert.match(appSchema, /stripeOriginalEventSha256: text\("stripe_original_event_sha256"\)/);
+  assert.match(migration, /SECURITY INVOKER SET search_path = pg_catalog/);
+  assert.match(migration, /platform_first_purchase\.complete\([\s\S]+IF outcome = 'accepted' THEN\s+UPDATE public\.payment_records p/);
+  assert.match(migration, /p\.provider_event_id = p_event[\s\S]+p\.stripe_original_event_sha256 IS NULL/);
+  assert.match(migration, /REVOKE ALL ON FUNCTION public\.complete_portable_stripe_purchase[^;]+FROM PUBLIC/);
+  assert.match(migration, /GRANT SELECT \(stripe_original_event_sha256\), UPDATE \(stripe_original_event_sha256\)\s+ON public\.payment_records TO techlong_sandbox_first_purchase_webhook/);
+  assert.doesNotMatch(migration, /FROM public\.payment_webhook_events|GRANT [^;]+ TO techlong_platform_web_acceptance_v1/);
 });
 
 test("J5g-j2 persists fail-closed Shared Cell author compensation operations", async () => {

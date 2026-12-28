@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { stableId } from '../../lib/domain/ids.ts';
 import { SANDBOX_PURCHASE_PRODUCT } from '../../lib/purchases/sandbox-first-purchase-config.ts';
 import { getTemplateVersionPreset } from '../../lib/templates/presets.ts';
@@ -12,6 +12,12 @@ const historicalFixtureReleaseId = 'release_' + 'a'.repeat(32);
 const orderKey = workspaceId => `lifecycle:${workspaceId}`;
 const checkoutPath = workspaceId => `/api/workspaces/${workspaceId}/purchase-orders`;
 
+export const independentStripeKeys = region => ({
+  STRIPE_PUBLISHABLE_KEY: `pk_test_${region.replaceAll('-', '_')}_synthetic`,
+  STRIPE_SECRET_KEY: `sk_test_${region.replaceAll('-', '_')}_synthetic`,
+  STRIPE_WEBHOOK_SECRET: `whsec_${region.replaceAll('-', '_')}_synthetic`,
+});
+
 export const nativeControlTemplate = (() => {
   const preset = getTemplateVersionPreset('restaurant-order-system');
   assert.ok(preset);
@@ -22,9 +28,9 @@ function nativeOrderConfiguration(index) {
   return { defaultStoreName: `Fixture store ${index}`, firstOwnerUsername: `owner.${index}`, firstOwnerDisplayName: `Owner ${index}` };
 }
 
-export async function payOverHttp(http, environment, origin, mode, index, waitedMs, nativeControl = false) {
+export async function payOverHttp(http, environment, origin, mode, index, waitedMs, nativeControl = false, independent = false) {
   const workspaceId = await stableId('wsp', `${environment.environmentId}:opening:${index}`);
-  const fault = ['provider-reply', 'attach-before-commit', 'attach-reply'][index - 1];
+  const fault = independent ? undefined : ['provider-reply', 'attach-before-commit', 'attach-reply'][index - 1];
   const headers = { origin, 'content-type': 'application/json', 'x-fixture-owner': orderKey(workspaceId),
     ...(fault && { 'x-fixture-checkout-fault': fault }) };
   const start = origin => http(checkoutPath(workspaceId), { method: 'POST', headers: { ...headers, origin },
@@ -47,7 +53,8 @@ export async function payOverHttp(http, environment, origin, mode, index, waited
       status: 'complete', payment_status: 'paid', metadata: { subscription_purchase_order_id: data.purchaseOrderId },
       payment_intent: `pi_Fixture${index}`, amount_total: 1500, currency: 'cad' } } });
   const stamp = Math.floor(Date.now() / 1000);
-  const signature = createHmac('sha256', 'whsec_synthetic_hosted_fixture').update(`${stamp}.${event}`).digest('hex');
+  const secret = independent ? independentStripeKeys(environment.region).STRIPE_WEBHOOK_SECRET : 'whsec_synthetic_hosted_fixture';
+  const signature = createHmac('sha256', secret).update(`${stamp}.${event}`).digest('hex');
   const deliver = async (signed, expectedStatus) => {
     const response = await http('/api/stripe/webhook', { method: 'POST', body: event, headers: {
       'content-type': 'application/json', 'stripe-signature': `t=${stamp},v1=${signed}`,
@@ -57,16 +64,24 @@ export async function payOverHttp(http, environment, origin, mode, index, waited
     return response.json();
   };
   assert.equal((await deliver('0'.repeat(64), 400)).received, false);
-  assert.equal((await deliver(signature, 200)).outcome, 'accepted');
-  assert.equal((await deliver(signature, 200)).outcome, 'duplicate');
+  const accepted = await deliver(signature, 200);
+  const duplicate = await deliver(signature, 200);
+  if (independent) {
+    assert.equal(accepted.handled, true);
+    assert.equal(duplicate.duplicate, true);
+  } else {
+    assert.equal(accepted.outcome, 'accepted');
+    assert.equal(duplicate.outcome, 'duplicate');
+  }
   const orders = await http(checkoutPath(workspaceId), { method: 'GET', headers });
   assert.equal(orders.status, 200);
   const { data: listed } = await orders.json();
   assert.equal(listed.length, 1);
-  assert.equal(listed[0].orderId, data.purchaseOrderId);
+  assert.equal(independent ? listed[0].id : listed[0].orderId, data.purchaseOrderId);
   assert.equal(listed[0].status, 'paid');
   const { payments, sessions } = await (await http('/api/health')).json();
-  return { instanceId: await stableId('app', data.purchaseOrderId), payments, sessions };
+  return { instanceId: await stableId('app', data.purchaseOrderId), payments, sessions,
+    ...(independent && { workspaceId, subscriptionId: listed[0].subscriptionId, event }) };
 }
 
 export async function purchaseWithoutCatalogRelease(http, environment, origin, nativeControl = false) {
@@ -78,6 +93,55 @@ export async function purchaseWithoutCatalogRelease(http, environment, origin, n
   assert.equal(result.status, 409, await result.clone().text());
   assert.equal((await result.json()).error.code, 'FIRST_PURCHASE_UNAVAILABLE');
   assert.deepEqual(await (await http('/api/health')).json(), before);
+}
+
+export async function deliverIndependentPayment(http, region, event) {
+  const timestamp = Math.floor(Date.now() / 1_000);
+  const signature = createHmac('sha256', independentStripeKeys(region).STRIPE_WEBHOOK_SECRET)
+    .update(`${timestamp}.${event}`).digest('hex');
+  const response = await http('/api/stripe/webhook', { method: 'POST', body: event, headers: {
+    'content-type': 'application/json', 'stripe-signature': `t=${timestamp},v1=${signature}`,
+  } });
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.json();
+}
+
+export async function renewOverHttp(http, region, origin, { workspaceId, subscriptionId }, ordinal) {
+  const headers = { origin, 'content-type': 'application/json', 'x-fixture-owner': orderKey(workspaceId) };
+  const readBilling = async () => {
+    const response = await http(`/api/workspaces/${workspaceId}/billing`, { method: 'GET', headers });
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json()).data;
+  };
+  const before = await readBilling();
+  assert.equal(before.subscriptions.length, 1);
+  assert.equal(before.subscriptions[0].id, subscriptionId);
+  const response = await http(checkoutPath(workspaceId), { method: 'POST', headers,
+    body: JSON.stringify({ planId, renewalSubscriptionId: subscriptionId }) });
+  assert.equal(response.status, 201, await response.clone().text());
+  const { data } = await response.json();
+  const session = /\/c\/pay\/(cs_test_[A-Za-z0-9]+)#/.exec(data.checkoutUrl)?.[1];
+  assert.ok(session);
+  const event = JSON.stringify({ id: `evt_Renewal${ordinal}`, type: 'checkout.session.completed', livemode: false,
+    data: { object: { id: session, client_reference_id: data.purchaseOrderId, livemode: false, mode: 'payment',
+      status: 'complete', payment_status: 'paid', metadata: { subscription_purchase_order_id: data.purchaseOrderId,
+        workspace_id: workspaceId, subscription_id: subscriptionId },
+      payment_intent: `pi_Renewal${ordinal}`, amount_total: 1500, currency: 'cad' } } });
+  const settled = await deliverIndependentPayment(http, region, event);
+  assert.equal(settled.handled, true);
+  const after = await readBilling();
+  const [prior] = before.subscriptions;
+  const [current] = after.subscriptions;
+  assert.equal(after.subscriptions.length, 1);
+  assert.equal(current.id, subscriptionId);
+  assert.equal(current.planBillingInterval, 'month');
+  const expected = new Date(prior.currentPeriodEnd);
+  expected.setUTCMonth(expected.getUTCMonth() + 1);
+  assert.deepEqual([current.currentPeriodStart, current.currentPeriodEnd], [prior.currentPeriodStart, expected.getTime()]);
+  assert.equal(after.payments.length, before.payments.length + 1);
+  assert.equal(after.payments.filter(payment => payment.status === 'paid').length,
+    before.payments.filter(payment => payment.status === 'paid').length + 1);
+  return { event, period: { before: [prior.currentPeriodStart, prior.currentPeriodEnd], after: [current.currentPeriodStart, current.currentPeriodEnd] } };
 }
 
 export function createPurchaseHttpFixture({ environment, environmentKind = environment.region === 'ca-central-1' ? 'aws_sandbox' : 'aws_production',
@@ -146,7 +210,7 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
       return record && { ...record, planId, environmentKind };
     }
     assert.equal(statement, sql.complete);
-    const [, , orderId, sessionId, , amount, currency] = args;
+    const [eventId, eventType, orderId, sessionId, intent, amount, currency, hash] = args;
     const record = orders.get(orderId);
     assert.ok(record);
     assert.deepEqual([sessionId, amount, currency], [record.sessionId, record.amount, record.currency.toLowerCase()]);
@@ -163,12 +227,30 @@ export function createPurchaseHttpFixture({ environment, environmentKind = envir
       configuration: record.configuration, templateVersionId: record.templateVersionId, releaseId: record.releaseId,
     }), true);
     record.status = 'paid';
+    record.original = { eventId, eventType, hash, intent,
+      proof: createHash('sha256').update(`stripe-original-payment/v1:${eventId}:${eventType}:${hash}`).digest('hex') };
     return 'accepted';
   }
 
-  const database = role => ({ prepare(statement) {
-    return { bind: (...args) => ({ first: async () => ({ value: await query(role, statement, args) }) }) };
-  } });
+  const database = role => ({
+    async verifyDelivery(key, apply, read) {
+      assert.equal(role, 'stripe');
+      assert.match(key, /^platform-stripe:ord_[a-f0-9]{24}$/);
+      return read(database('stripe-read'), await apply(database('stripe')));
+    },
+    prepare(statement) {
+      return { bind: (...args) => ({ first: async () => {
+        if (role !== 'stripe-read') return { value: await query(role, statement, args) };
+        assert.match(statement, /^SELECT 1 AS confirmed/);
+        assert.match(statement, /p\.stripe_original_event_sha256/);
+        const [eventId, eventType, hash, orderId, session, intent] = args;
+        const record = orders.get(orderId);
+        if (record?.status !== 'paid' || record.sessionId !== session || record.original.intent !== intent) return null;
+        const proof = createHash('sha256').update(`stripe-original-payment/v1:${eventId}:${eventType}:${hash}`).digest('hex');
+        return record.original.proof === proof ? { confirmed: 1 } : null;
+      } }) };
+    },
+  });
   return {
     configure(purchase) { ({ PORTABLE_PURCHASE_SQL: sql, portablePurchaseOrderId: createOrderId } = purchase); },
     isWebStatement(statement) { return [sql.reserve, sql.attach, sql.read].includes(statement); },

@@ -67,15 +67,29 @@ test("published first-purchase HTTP routes recover the same checkout in both env
     let paid = false;
     let attachAttempts = 0;
     let completed = 0;
+    let original;
     let requestSha256;
     let expiresAt;
     let now = Date.now();
     let planName = "Standard";
     const losesCreateReply = ["create-reply-lost", "concurrent-replay", "expired-draft", "legacy-draft", "changed-checkout", "changed-key"].includes(scenario);
     const bindDb = role => ({
+      async verifyDelivery(key, apply, read) {
+        assert.equal(role, "stripe");
+        assert.ok(orderIds.some(id => key === `platform-stripe:${id}`));
+        return read(bindDb("stripe-read"), await apply(bindDb("stripe")));
+      },
       prepare(statement) {
         return { bind(...args) { return { async first() {
           trace.push([role, statement]);
+          if (role === "stripe-read") {
+            assert.match(statement, /^SELECT 1 AS confirmed/);
+            assert.match(statement, /original\.event_type/);
+            assert.match(statement, /p\.stripe_original_event_sha256/);
+            assert.deepEqual(args, [...original, orderId, session, "pi_StubOnly"]);
+            assert.equal(paid, true);
+            return { confirmed: 1 };
+          }
           switch (statement) {
             case sql.reserve:
               assert.equal(role, "web");
@@ -126,6 +140,7 @@ test("published first-purchase HTTP routes recover the same checkout in both env
               assert.equal(plan.safety.applyEnabled, false);
               if (paid) return { value: "duplicate" };
               assert.equal(attached, true);
+              original = [args[0], args[1], args[7]];
               paid = true;
               completed++;
               return { value: "accepted" };
@@ -157,6 +172,7 @@ test("published first-purchase HTTP routes recover the same checkout in both env
       "@/lib/templates/validation": { resolveTemplateConfiguration: () => ({ data: {} }) },
       "../../db/postgres-rds-target.ts": rds, "../../ops/platform-hosting-v1/first-open-environment.ts": environmentBinding,
       "./sandbox-first-purchase-config": checkoutConfig, "./portable-first-purchase": purchase,
+      "../payments/stripe": stripe,
     });
     const sandbox = { sandboxFirstPurchaseSelected: () => false };
     const apiResponse = await load("../lib/api/response.ts", {});
@@ -171,8 +187,11 @@ test("published first-purchase HTTP routes recover the same checkout in both env
       "@/lib/purchases/sandbox-first-purchase-runtime": sandbox, "@/lib/purchases/sandbox-first-purchase-config": checkoutConfig,
       "@/lib/purchases/portable-first-purchase-runtime": app, "@/lib/purchases/portable-first-purchase": purchase, "@/lib/payments/stripe": stripe,
     });
+    const settlement = await load("../lib/payments/subscription-settlement.ts", {});
     const webhook = await load("../app/api/stripe/webhook/route.ts", {
-      "@/lib/payments/stripe": stripe, "@/lib/payments/management": { processStripeWebhookEvent: () => assert.fail("ordinary webhook selected") },
+      "cloudflare:workers": { env }, "@/db": { withStripeWebhookDatabase: () => assert.fail("unexpected native billing transaction") },
+      "@/lib/payments/stripe": stripe, "@/lib/payments/management": { StripeFulfillmentUnavailable: Error, processStripeWebhookEvent: () => assert.fail("ordinary webhook selected") },
+      "@/lib/payments/subscription-settlement": { ...settlement, readStripeSubscriptionSettlement: () => assert.fail("ordinary webhook selected") },
       "@/lib/purchases/sandbox-first-purchase-runtime": sandbox, "@/lib/purchases/portable-first-purchase-runtime": app,
     });
     const stripeSessions = new Map();
@@ -290,6 +309,7 @@ test("published first-purchase HTTP routes recover the same checkout in both env
     assert.equal((await callback()).status, 503);
     assert.ok(trace.filter(([role]) => role === "web").every(([, query]) => [sql.reserve, sql.attach, sql.read].includes(query)));
     assert.ok(trace.filter(([role]) => role === "stripe").every(([, query]) => [sql.webhookOrder, sql.complete].includes(query)));
+    assert.equal(trace.filter(([role]) => role === "stripe-read").length, trace.filter(([, query]) => query === sql.complete).length);
   });
 });
 
