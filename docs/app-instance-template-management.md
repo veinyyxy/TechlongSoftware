@@ -91,4 +91,3 @@
 ## 当前部署边界
 
 `deployment_driver` 当前只允许 `manual`。`deployment_workflow_version` 只是受控版本标识。现阶段只生成和冻结配置，并提供严格的 JSON 编译器；平台不会发送控制请求、执行任意脚本、创建云资源、调用 Docker/Kubernetes 或自动修改餐饮订单系统代码。
- 
