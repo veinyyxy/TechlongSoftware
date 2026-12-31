@@ -66,6 +66,7 @@ COPY --from=build --chown=node:node /app/lib/deployments/execution/first-open-te
 COPY --from=build --chown=node:node /app/ops/platform-hosting-v1/first-open-environment.ts ./ops/platform-hosting-v1/
 COPY --from=build --chown=node:node /app/lib/buyer-forward/wire.mjs ./lib/buyer-forward/
 COPY --from=build --chown=node:node /app/lib/purchases/sandbox-first-purchase-config.ts ./lib/purchases/
+COPY --from=build --chown=node:node /app/lib/payments/platform-stripe-config.ts ./lib/payments/
 COPY --from=build --chown=node:node /app/db/postgres-rds-target.ts ./db/
 COPY --from=build --chown=node:node /app/ops/platform-recovery-control-v1/binding.mjs ./ops/platform-recovery-control-v1/
 COPY --from=build --chown=node:node /app/ops/platform-cloud-v6/contract.mjs ./ops/platform-cloud-v6/

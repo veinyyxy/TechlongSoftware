@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {copyFile,mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer,request} from 'node:http';
@@ -268,6 +268,37 @@ test('RDS trust bundle pins the three official Canada Central roots',async()=>{
   assert.equal(evidence.region,'ca-central-1');
   assert.equal(evidence.rootCount,3);
   await assert.rejects(checkRdsCaBundle(new URL('Dockerfile',root)),/PLATFORM_IMAGE_RDS_CA_DIGEST/);
+});
+test('candidate COPY list supplies the files needed by the standalone Node entry and sanity check',async t=>{
+  const repo=new URL('../',import.meta.url);
+  const dockerfile=await readFile(new URL('ops/platform-hosting-v1/Dockerfile',repo),'utf8');
+  const prefix=path.join(tmpdir(),'platform-runtime-copy-');
+  const directory=await mkdtemp(prefix);
+  t.after(async()=>{
+    assert(directory.startsWith(prefix)&&path.dirname(directory)===path.resolve(tmpdir()));
+    await rm(directory,{recursive:true,force:true});
+  });
+
+  const candidate=dockerfile.split(/^FROM base AS candidate\r?$/m)[1];
+  assert.ok(candidate,'candidate stage is missing');
+  for(const line of candidate.match(/^COPY --from=build .+$/gm)??[]){
+    const files=line.replace(/^COPY --from=build (?:--chown=node:node )?/,'').split(/\s+/);
+    const destination=files.pop().replace(/^\/app\//,'');
+    for(const source of files.filter(file=>/^\/app\/(ops|lib|db)\/.+\.(mjs|ts|crt)$/.test(file))){
+      const installed=path.join(directory,destination,destination.endsWith('/')?path.posix.basename(source):'');
+      await mkdir(path.dirname(installed),{recursive:true});
+      await copyFile(new URL(source.slice('/app/'.length),repo),installed);
+    }
+  }
+
+  const result=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','-e',`
+    import {assertRuntimeEnvironment} from './ops/platform-hosting-v1/contract.mjs';
+    import {checkRdsCaBundle} from './ops/platform-hosting-v1/rds-ca.mjs';
+    import './ops/platform-hosting-v1/start.mjs';
+    assertRuntimeEnvironment({});
+    await checkRdsCaBundle('./certs/amazon-rds.pem');
+  `],{cwd:directory,env:buildEnvironment(process.env),encoding:'utf8',timeout:15000});
+  assert.equal(result.status,0,result.error?.message??result.stderr);
 });
 test('CI has no AWS/OIDC/Secrets/deployment authority; tests actual built image without external network',async()=>{
   const y=load(await readFile(new URL('../.github/workflows/platform-hosting-candidate.yml',import.meta.url),'utf8'));
