@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { portableWebInjectedSecrets } from './platform-portable-web-secrets.mjs';
+import { portableWebInjectedSecrets, resolvePortableWebTaskSecrets } from './platform-portable-web-secrets.mjs';
 import { registerHooks } from 'node:module';
 import { Socket } from 'node:net';
 import { delimiter, dirname } from 'node:path';
@@ -83,7 +83,10 @@ function deploymentChildEnvironment() {
   const ca = readFileSync(new URL(deployedEnvironment.region === 'ca-central-1'
     ? '../../ops/platform-hosting-v1/amazon-rds-ca-central-1.crt' : './platform-foundation-eu-west-1-test-ca.crt', import.meta.url), 'utf8');
   assert.equal(createHash('sha256').update(ca).digest('hex'), variables.TECHLONG_PLATFORM_RDS_CA_SHA256);
-  const injected = portableWebInjectedSecrets(variables, names);
+  const injected = deployed.independentStripe ? {
+    ...resolvePortableWebTaskSecrets(deployed, name => /^TECHLONG_FIRST_OPEN_CONTROL_(?:READ|WRITE)_RDS_URL$/.test(name)),
+    AWS_EXECUTION_ENV: 'AWS_ECS_FARGATE', ECS_CONTAINER_METADATA_URI_V4: 'http://169.254.170.2/v4/offline-fixture',
+  } : portableWebInjectedSecrets(variables, names);
   return { ...variables, ...injected, TECHLONG_SAAS_CONTROL_RDS_URL: injected.TECHLONG_FIRST_OPEN_CONTROL_WRITE_RDS_URL,
     TECHLONG_PLATFORM_RDS_CA_PEM: ca,
     AWS_REGION: deployedEnvironment.region, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/v2/credentials/offline-fixture' };

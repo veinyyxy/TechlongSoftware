@@ -28,6 +28,7 @@
     "auth:bootstrap-admin": "node --env-file-if-exists=.env.local scripts/bootstrap-local-admin.mjs",
     "foundation:config": "node ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs",
     "foundation:prepare": "node ops/platform-hosting-deploy-v1/prepare-foundation.mjs",
+    "foundation:stripe-status": "node ops/platform-hosting-deploy-v1/platform-stripe-status.mjs",
     "foundation:control": "node --experimental-strip-types ops/platform-hosting-deploy-v1/prepare-foundation-control.mjs",
     "foundation:init": "node --experimental-strip-types ops/platform-hosting-deploy-v1/prepare-foundation-init.mjs",
     "foundation:import-data": "node --experimental-strip-types ops/platform-hosting-deploy-v1/prepare-control-import.mjs",

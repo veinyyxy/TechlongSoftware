@@ -4,14 +4,17 @@ import { readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs
 import { checkFoundationPreparationReceipt } from './foundation-prepare-receipt.mjs'
 import { checkManagedControlPreparation, managedAcceptanceToken } from './control-preparation-runtime.mjs'
 import { reconcileControlInit } from './prepare-foundation-init.mjs'
+import { assertIncrementalTarget, deploymentHistoryStatus, preserveDeployment, recordVerifiedDeployment } from './deployment-history.mjs'
+import { dirname } from 'node:path'
 
 async function createDeploymentAdapter({ config, scope, request, transport }) {
   const { createPermanentCloud } = await import('./permanent-cloud.mjs')
   const {
-    bindControlReceipt, validateControlReceiptTarget, verifyControlSecretPins, verifyPlatformWebsite,
+    bindControlReceipt, validateControlReceiptTarget, verifyControlSecretPins, verifyPlatformWebsite, verifyStripeDrainingPayments,
   } = await import('./permanent-acceptance.mjs')
   const target = config.target && readPermanentTarget(config.target)
   requireState(target || transport, 'LEGACY_PLATFORM_DEPLOYMENT_HISTORICAL_ONLY')
+  requireState(transport || target.mode !== 'update' || config.controlPreparation, 'DEPLOYMENT_UPDATE_CONTROL_PREPARATION_REQUIRED')
   const inputs = target ? { network: target.network, databases: target.rds, roles: target.roles,
     ...targetReleaseInputs(config.target, target) } : config.inputs
   if (target) validateControlReceiptTarget(config.controlReceipt, target, inputs.control)
@@ -19,7 +22,16 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
   requireState(!initialization || initialization.webDeploymentAllowed === true, 'CONTROL_INIT_WEB_DEPLOYMENT_BLOCKED')
   const managed = target && checkManagedControlPreparation(config, target)
   const prepared = config.foundationPreparation && checkFoundationPreparationReceipt(config.foundationPreparation, target)
-  const cloud = createPermanentCloud({ scope, inputs, target, request, sleep: transport?.sleep, foundationPreparation: prepared })
+  const websiteOptions = async nonce => ({
+    fetch: transport?.fetch,
+    sessionCookie: managed && config.controlReceipt?.acceptanceNonce ? 'saas_session=' + await managedAcceptanceToken(request, target, inputs.control, managed,
+      nonce ?? config.controlReceipt.acceptanceNonce) : transport?.sessionCookie,
+    configuredOrigin: target && 'https://' + target.edge.domain,
+  })
+  const cloud = createPermanentCloud({ scope, inputs, target, request, sleep: transport?.sleep, now: transport?.now, foundationPreparation: prepared,
+    verifyStripeDrain: async ({ mode, taskArn, taskDefinitionArn }) => verifyStripeDrainingPayments({
+      domain: target.edge.domain, record: config.controlReceipt.record, mode, taskArn, taskDefinitionArn,
+    }, await websiteOptions()) })
   return {
     ...cloud,
     identity: () => readAwsIdentity(request),
@@ -29,10 +41,7 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
       if (binding) await verifyControlSecretPins({ request, scope, control: args.control, target, enableOpening: Boolean(target?.firstOpen) })
       return binding
     },
-    verifyWebsite: async (params, nonce) => verifyPlatformWebsite(params, { fetch: transport?.fetch,
-      sessionCookie: managed && config.controlReceipt?.acceptanceNonce ? 'saas_session=' + await managedAcceptanceToken(request, target, inputs.control, managed,
-        nonce ?? config.controlReceipt.acceptanceNonce) : transport?.sessionCookie,
-      configuredOrigin: target && 'https://' + target.edge.domain }),
+    verifyWebsite: async (params, nonce) => verifyPlatformWebsite(params, await websiteOptions(nonce)),
   }
 }
 
@@ -50,27 +59,84 @@ function sameDatabase(left, right) {
   return Boolean(left?.rds && right?.rds && left.stackId === right.stackId && hash(left.rds) === hash(right.rds))
 }
 
-async function planDeployment({ adapter }) {
+const actions = { noop: 'NO_CHANGE', create: 'CREATE', update: 'UPDATE', Add: 'CREATE', Modify: 'UPDATE', Remove: 'DELETE' }
+function previewResources(scope, foundation, web) {
+  const entries = [...foundation.stacks, ...(web ? [web] : [])]
+  return entries.flatMap(stage => {
+    const ids = new Set([...Object.keys(stage.target.Resources), ...Object.keys(stage.changes)])
+    return [...ids].sort().map(id => ({ stack: stage.name, stage: stage.kind, resource: id, environment: scope.environment,
+      action: stage.kind === 'web' && id === 'Service' && stage.changes[id] === 'Modify' ? 'ROLLING_UPDATE' : actions[stage.changes[id]] ?? 'NO_CHANGE',
+      actual: stage.before?.bindings?.[id] ?? null, target: stage.target.Resources[id] ?
+        { type: stage.target.Resources[id].Type, sha256: hash(stage.target.Resources[id]) } : null,
+      reason: stage.changes[id] ? 'APPROVED_TEMPLATE_COMPARISON' : 'OBSERVED_MATCH',
+      replacement: stage.kind === 'web' && id === 'TaskDefinition' && stage.changes[id] === 'Modify' ? 'ECS_REVISION' : null,
+      serviceImpact: stage.kind === 'web' && id === 'Service' && stage.changes[id] === 'Modify' ? 'ROLLING' : null,
+      cost: !stage.changes[id] ? 'NO_INCREMENT' : stage.kind === 'web' ? 'ROLLING_USAGE_ONLY' : 'CHECK_RESOURCE_PRICING' }))
+  })
+}
+
+function incrementalBlockers(foundation, web, active) {
+  if (!active) return []
+  const outside = foundation.stacks.filter(stage => stage.action !== 'noop').flatMap(stage =>
+    (Object.keys(stage.changes).length ? Object.keys(stage.changes) : ['stack']).map(id => ({ id: `${stage.name}/${id}`, code: 'INCREMENTAL_INFRASTRUCTURE_CHANGE' })))
+  if (web) for (const [id, action] of Object.entries(web.changes)) {
+    if (!['Service', 'TaskDefinition'].includes(id) || action !== 'Modify') outside.push({ id, code: 'INCREMENTAL_WEB_RESOURCE_CHANGE' })
+  }
+  return outside
+}
+
+function actualReleaseMatches(history, environment, release) {
+  return Boolean(history && release) && history.taskDefinitionArn === release.taskDefinitionArn && history.serviceArn === release.serviceArn &&
+    history?.imageDigest === release?.imageDigest && history?.rdsResourceId === environment?.rds?.resourceId
+}
+
+async function planDeployment({ adapter, scope, config, followup }) {
   const prerequisites = await adapter.preflight?.()
   if (prerequisites?.blockers.length) return { blocked: true, prerequisites, blockers: prerequisites.blockers }
   const { environment, release } = await adapter.inspect()
   const foundation = await adapter.prepareEnvironment()
+  const active = Boolean(release && config.controlPreparation)
+  const blockers = incrementalBlockers(foundation, null, active)
+  if (active && !followup?.historyVersion) blockers.push({ id: 'history', code: 'DEPLOYMENT_HISTORY_BASELINE_REQUIRED' })
+  if (active && followup?.priorWeb && !actualReleaseMatches(followup.priorWeb, environment, release)) {
+    blockers.push({ id: 'web', code: 'DEPLOYMENT_HISTORY_LIVE_RELEASE_CHANGED' })
+  }
+  if (blockers.length) return { blocked: true, prerequisites, blockers, resources: previewResources(scope, foundation, null) }
   const binding = environment?.ready ? await adapter.bindControl(environment) : null
   const web = binding && foundation.action === 'noop'
     ? await adapter.prepareWeb({ environment, receipt: binding })
     : null
+  const webBlockers = incrementalBlockers(foundation, web, active)
+  const tracked = config.target && { deploymentMode: config.target.mode === 'install' || config.controlPreparation && !active ? 'INSTALL' :
+    web?.action === 'noop' && foundation.action === 'noop' ? 'ALREADY_READY' : 'UPDATE', resources: previewResources(scope, foundation, web),
+    ...(followup?.historyVersion && { historyVersion: followup.historyVersion }) }
+  if (webBlockers.length) return { blocked: true, prerequisites, blockers: webBlockers, ...tracked }
   return {
     environment, previousRelease: release, foundation, binding, web, ...(prerequisites && { prerequisites }),
+    ...tracked,
     next: web ? 'VERIFY_OR_PUBLISH_WEB' : 'PREPARE_ENVIRONMENT_AND_CHECK_CONTROL_READINESS',
   }
 }
 
-async function confirmDeploymentPlan({ adapter, approval }, approved) {
+async function confirmDeploymentPlan({ adapter, approval, config, followup }, approved) {
   if (!adapter.preflight) return
   const current = await adapter.preflight({ foundation: approved.foundation, token: approval })
   requireState(!current.blockers.length && hash(current.evidence) === hash(approved.prerequisites?.evidence ?? null),
     'APPROVED_PREREQUISITES_CHANGED')
-  await adapter.confirmApprovedFoundation(approved.foundation)
+  await adapter.confirmApprovedFoundation(approved.foundation, config.controlPreparation && approved.web)
+  if (config.controlPreparation && approved.previousRelease) {
+    const observed = await adapter.inspect()
+    // Accept the exact approved plan on replay after the live target has
+    // already reached and recorded the candidate.
+    requireState(followup?.historyVersion === approved.historyVersion ||
+      followup?.historyApproval === approval, 'DEPLOYMENT_HISTORY_APPROVAL_CHANGED')
+    const candidateAlreadyApplied = sameRelease(observed.release, approved.web) &&
+      hash(observed.release?.definition ?? null) === hash(approved.web?.target?.Resources?.TaskDefinition?.Properties ?? null)
+    requireState(actualReleaseMatches(followup?.priorWeb, observed.environment, observed.release) ||
+      candidateAlreadyApplied, 'DEPLOYMENT_HISTORY_LIVE_RELEASE_CHANGED')
+    requireState(!incrementalBlockers(approved.foundation, approved.web, Boolean(observed.release)).length,
+      'DEPLOYMENT_INCREMENTAL_SCOPE_CHANGED')
+  }
   if (approved.web) {
     const { environment } = await adapter.inspect()
     const binding = await adapter.bindControl(environment)
@@ -92,7 +158,9 @@ async function verifyPublished(adapter, observation, stage, binding) {
   }
   const runtime = await adapter.verifyWeb({ stage, environment, release })
   requireState(runtime?.verified === true, 'WEB_RUNTIME_NOT_VERIFIED')
-  const website = await adapter.verifyWebsite({ domain: release.domain, record: binding.record })
+  const readiness = release.definition?.ContainerDefinitions?.find(row => row.Name === 'web')?.Environment
+    ?.some(row => row.Name === 'TECHLONG_PLATFORM_WEB_READINESS' && row.Value === 'v1')
+  const website = await adapter.verifyWebsite({ domain: release.domain, record: binding.record, readiness })
   requireState(website?.verified === true, 'WEB_OR_CONTROL_READBACK_FAILED')
   return { runtime, website }
 }
@@ -104,6 +172,7 @@ async function applyDeployment({ adapter }, approved, effects) {
   let binding
   const applyStage = target => adapter.applyStage(target, {
     token: effects.approval,
+    resuming: effects.resuming,
     writeOnce: (id, input, effect) => effects.writeOnce(id, input, () => {
       writes++
       return effect()
@@ -111,10 +180,14 @@ async function applyDeployment({ adapter }, approved, effects) {
   })
   const result = (ok, outcome, fields = {}) => ({
     ok, outcome, stage, writes, automaticCleanup: false,
+    ...(approved.deploymentMode && { deploymentMode: effects.resuming ? 'RESUME' : approved.deploymentMode }),
     ...(adapter.completedStages && { completedStages: adapter.completedStages() }), ...fields,
+    ...(adapter.rolloutReadback && { rolloutReadback: adapter.rolloutReadback() }),
   })
   try {
-    await applyStage(approved.foundation)
+    if (approved.foundation.action === 'noop' && approved.web && adapter.confirmApprovedFoundation) {
+      await adapter.confirmApprovedFoundation(approved.foundation, approved.historyVersion && approved.web)
+    } else await applyStage(approved.foundation)
     const environmentReadback = await adapter.inspect()
     requireState(environmentReadback.environment?.ready, 'ENVIRONMENT_NOT_VERIFIED')
     if (approved.environment?.ready) {
@@ -152,7 +225,8 @@ async function applyDeployment({ adapter }, approved, effects) {
   } catch (error) {
     try {
       observed = await adapter.inspect()
-      if (stage === 'WEB_PUBLISH' && binding && sameDatabase(observed.environment, approved.environment) &&
+      const overlapUnconfirmed = /^PLATFORM_PERMANENT_WEB_ROLLOUT_/.test(errorCode(error))
+      if (stage === 'WEB_PUBLISH' && !overlapUnconfirmed && binding && sameDatabase(observed.environment, approved.environment) &&
         sameRelease(observed.release, approved.web)) {
         const actual = await adapter.prepareWeb({ environment: observed.environment, receipt: binding })
         if (actual.action === 'noop' && actual.targetSha256 && actual.targetSha256 === approved.web.targetSha256) {
@@ -166,6 +240,9 @@ async function applyDeployment({ adapter }, approved, effects) {
       }
       if (binding && (stage === 'WEB_PUBLISH' || stage === 'ACCEPTANCE') && approved.previousRelease &&
         observed.release?.stackStatus === 'UPDATE_ROLLBACK_COMPLETE' && sameRelease(observed.release, approved.previousRelease) &&
+        observed.release.taskDefinitionArn === approved.previousRelease.taskDefinitionArn &&
+        observed.release.serviceArn === approved.previousRelease.serviceArn &&
+        hash(observed.release.definition ?? null) === hash(approved.previousRelease.definition ?? null) &&
         sameDatabase(observed.environment, approved.environment)) {
         const proof = await verifyPublished(adapter, observed, null, binding)
         return result(false, 'ROLLED_BACK', { code: errorCode(error), release: observed.release, hold: false, ...proof })
@@ -187,7 +264,7 @@ async function resumeAcceptance(context) {
   const { adapter, expected } = context
   const { recoverWebAcceptance } = await import('./web-acceptance-recovery.mjs')
   const approved = expected.details
-  return recoverWebAcceptance(context, {
+  return recoverWebAcceptance({ ...context, directoryLocked: Boolean(context.config.controlPreparation) }, {
     observe: async () => {
       const prerequisites = await adapter.preflight()
       requireState(!prerequisites.blockers.length && hash(prerequisites.evidence) === hash(approved.prerequisites?.evidence),
@@ -218,15 +295,34 @@ async function resumeAcceptance(context) {
 }
 
 export function permanentDeployMain(argv = process.argv.slice(2)) {
+  if (argv[0] === 'history') {
+    requireState(argv.length === 2, 'DEPLOYMENT_HISTORY_DIRECTORY_REQUIRED')
+    return deploymentHistoryStatus(argv[1])
+  }
   const recovery = argv[0] === 'recover-acceptance'
   return runPlatformCli({
     operation: 'deploy', argv: recovery ? ['apply', ...argv.slice(1)] : argv,
     createAdapter: createDeploymentAdapter, plan: planDeployment, apply: applyDeployment,
     ...(recovery && { recoverAcceptance: resumeAcceptance }),
+    lockMaterials: async (config, directory) => {
+      if (!config.controlPreparation) return
+      const { lock } = await import('./prepare-foundation.mjs')
+      return lock(directory)
+    },
     preflightApproved: confirmDeploymentPlan,
     afterIdentity: async ({ config, ...context }) => {
-      const controlInitCleanup = await reconcileControlInit({ ...context, receipt: config.controlReceipt })
-      return controlInitCleanup && { controlInitCleanup }
+      let history
+      if (config.controlPreparation) {
+        history = await preserveDeployment(context.directory, readPermanentTarget(config.target), context.evidence)
+        assertIncrementalTarget(history, config.target)
+      }
+      const controlInitCleanup = await reconcileControlInit({ ...context, receipt: config.controlReceipt, directoryLocked: Boolean(config.controlPreparation) })
+      return { ...(controlInitCleanup && { controlInitCleanup }), ...(history && {
+        historyVersion: history.manifest.version, historyApproval: history.manifest.approval,
+        priorWeb: { taskDefinitionArn: history.manifest.taskDefinitionArn, serviceArn: history.manifest.serviceArn,
+          imageDigest: history.manifest.imageDigest, rdsResourceId: history.manifest.rdsResourceId },
+      }) }
     },
+    afterResult: ({ configPath, planPath, resultPath }) => recordVerifiedDeployment(dirname(configPath), configPath, planPath, resultPath),
   })
 }

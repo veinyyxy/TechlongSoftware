@@ -418,3 +418,13 @@ export function portableFirstPurchaseUpgradeStatements(scope: FirstOpenEnvironme
     "SET LOCAL ROLE NONE", `REVOKE ${portableOwner} FROM SESSION_USER GRANTED BY CURRENT_USER RESTRICT`,
   ];
 }
+
+export function portableFirstPurchaseModeChangeStatements(scope: FirstOpenEnvironmentScope, mode: Portable["mode"]): readonly string[] {
+  const { functions, reserveCheckout } = portableParts(scope, mode);
+  return [
+    `GRANT ${portableOwner} TO SESSION_USER WITH ADMIN FALSE, INHERIT FALSE, SET TRUE GRANTED BY CURRENT_USER`,
+    `SET LOCAL ROLE ${portableOwner}`,
+    ...[...functions, reserveCheckout].map(sql => sql.replace(/^CREATE FUNCTION /, "CREATE OR REPLACE FUNCTION ")),
+    "SET LOCAL ROLE NONE", `REVOKE ${portableOwner} FROM SESSION_USER GRANTED BY CURRENT_USER RESTRICT`,
+  ];
+}

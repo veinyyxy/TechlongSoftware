@@ -4,6 +4,12 @@
 
 ## 配置
 
+AWS 常驻平台使用同一材料目录的顶层 `stripe` 和 `foundation:prepare` 的私密终端输入。Web 任务通过两个准确 Secret 版本获得私密密钥。`foundation:stripe-status` 核对部署绑定、权限和控制库回执，实际 Stripe API 与投递另行验收。以下 `.env.local` 路径用于本地开发。 [AWS 部署、轮换与停用](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
+AWS 新版 Web 的 `/api/health` 校验当前支付配置及控制库。Stripe 已启用时，Webhook 运行身份也必须能够完成只读查询。排空时同样验证 Webhook，关闭支付时只验证控制库。检查不调用 Stripe，也不写入业务数据。 [Web 滚动与就绪](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
+Stripe 第二阶段全部离线验收及独立审核通过。已有平台准备 Stripe 配置时，如果栈模板缺少 Web 资源，工具仍回读目标 ECS 服务及任务。发现遗留 Web 时先核对实际归属和运行版本，原固定版本读取权限保留。原有支付模式仍按既定排空流程关闭后才能切换。 [部署保护及审核结论](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
+
 1. 在 Stripe Dashboard 创建或使用测试模式账号。
 2. 在本地 `.env.local` 或目标托管平台的服务端 secret 中设置：
 
@@ -41,7 +47,7 @@ Webhook 签名密钥只用于对应的环境。Stripe CLI、本地环境和生�
 
 第一阶段独立 Stripe 应用在首次付款事务内保存已验签事件的 ID、类型和原始载荷摘要绑定。重复通知分别验证本次通知与同笔付款的原事件。原事件缺失、类型或摘要被修改、或者历史证据不足时，回调保持未确认，订阅周期和开通状态保持原样。控制库发布前应核对 0029 及 Stripe Webhook 最小权限。 [运行配置及迁移说明](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约)
 
-本轮 E09、E12 及原有回归共 165 项离线通过，等待独立审核。 [验收与实测计数](../outputs/platform-stripe-phase1-event-binding-review/verification.md)
+第一阶段 E09、E12 及原有回归共 165 项通过并完成独立审核。第二阶段审核修正离线验收通过，等待独立复核。已有平台增加 Stripe 时，只追加缺失控制库迁移，按对应模式准备两个平台 Secret，以 Web 实际任务和付款配置的独立回读建立新版本。轮换继续复用各自的 Secret，旧版本在滚动发布和回退窗口内保留读取权限。模式切换需要先取得零在途业务回执并确认原模式已停用。关闭前再次通过现有运行 Web 回读在途付款。回退前核对旧 Stripe 侧凭据仍有效。 [第一阶段证据](../outputs/platform-stripe-phase1-event-binding-review/verification.md) · [本轮验收](../outputs/platform-stripe-phase2-audit/verification.md) · [增量升级命令](saas-platform-aws-deploy-and-delete.md#已有环境增量升级和部署历史)
 
 ## 支付成功测试
 
@@ -76,6 +82,8 @@ stripe listen --events checkout.session.completed,checkout.session.async_payment
 将 CLI 输出的 `whsec_...` 写入本地 `STRIPE_WEBHOOK_SECRET`。可在 Stripe Dashboard 进行测试付款，或使用 CLI 的事件触发与重投递能力验证接口。对同一事件执行重投递后，只会保留一条 `payment_webhook_events` 记录、一笔对应付款、一条对应产品实例和一条相同配置的部署计划；不会重复延长订阅周期、重复入账、重复创建实例或重复排期。Checkout 和 Webhook 均使用精确的购买订单及订阅关联，不会误更新该工作区其他产品的订阅。
 
 ## 生产前核对
+
+- 轮换 Webhook 端点签名密钥前，确认滚动期间同一份 Stripe 请求能携带旧、新有效签名。离线回归将同一个原始请求体和双 `v1` 签名交给两版 Web，数据库只接受一次有效入账。云端端点的签名重叠设置及实际投递仍需现场验证。 [第二阶段进度](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
 
 - 目标托管平台的 secret 使用生产 Stripe 密钥，并与生产 Workbench Webhook 端点签名密钥匹配。
 - Webhook URL 必须是 HTTPS；不要用成功返回页、浏览器参数或前端状态认定付款成功。

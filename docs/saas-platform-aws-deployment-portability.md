@@ -6,6 +6,8 @@
 
 每个环境维护一个材料目录。首次安装的 `target.json`、`deploy.json`、准备和部署回执继续用于更新及平台基础设施删除。删除使用 `npm.cmd run foundation:delete -- <材料目录> --profile <Profile>` 默认只读预览，确认同一摘要后追加 `--apply`。物理归属由删除入口内部发现。该删除工具供开发测试环境止费，已批准 RDS 整实例及内部全部数据直接通过 AWS API 删除；SaaS 的独立租户资源先走自身退役，外部依赖仍阻塞平台删除。 [现行删除入口](saas-platform-aws-deploy-and-delete.md#3-删除平台基础设施)
 
+准备工具在预览和相关写入前核对目标的实际栈和 Web。无目标栈的空环境使用 `install`。已有平台使用 `update` 和实际栈 ID。显式的旧 `install` 材料遇到同名栈或占用的 Web 服务时停止，原已批准部署继续使用自己的续跑证明。 [部署与更新流程](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
 | 来源 | 内容 |
 |---|---|
 | 操作者指定 | 一个由用户预先授权的 AWS 管理员 Profile、区域、平台域名和租户域名后缀。已有目标配置可继续使用并明确覆盖既有资源绑定。 |
@@ -24,7 +26,11 @@ RDS 新环境默认采用 `aws-managed-default`，首先只读查询 `alias/aws/
 
 开通输入在同一份 `target.json` 的 `firstOpen` 下登记。操作者提供拟用角色、租户镜像和既有外部资源的引用。平台与 Cell 的栈 ID、集群、VPC、ALB、RDS 实际端点与资源 ID 来自部署回读。运行时将部署绑定与控制库 `deployment_environments.policy.firstOpenEnvironment` 精确对照，审批、单次领取与原子激活沿用同一绑定。环境配置完整性、已验证发布目录和逐单资源交接属于独立验收条件。 [环境配置校验](../ops/platform-hosting-deploy-v1/permanent-target.mjs) · [开通绑定](../ops/platform-hosting-v1/first-open-environment.ts)
 
-部署工具旧版使用 `firstOpen.stripe` 固定平台收费凭据。第一阶段应用支持独立 Stripe 运行配置，同一 Web 镜像可用各环境自己的 HTTPS 域名、控制库登录和 Stripe 模式。第二阶段才在同一份 `target.json` 接入固定版本 Secret 和 Web 注入。`firstOpen.installation` 仍保存环境级履约材料，审批及领取继续以同环境已付款作业和不可变快照为依据，新增订单不会成为部署输入。 [独立支付运行变量](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约) · [当前检查点](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+每个环境在同一份 `target.json` 顶层填写 `stripe.enabled`、`stripe.mode`、`stripe.publishableKey`。`foundation:prepare` 以当前账号、区域和环境归属准备两个独立 Secret，回填用途、固定版本和适用的客户管理 KMS 绑定。同一 Web 镜像在各环境使用自己的域名、控制库和 Stripe 账号。`firstOpen.installation` 继续保存环境级履约材料，支付就绪与自动开通分别判断。`firstOpen.stripe` 用于兼容既有部署。 [部署、轮换与停用](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment) · [当前检查点](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
+
+已有环境使用 `mode=update`、已绑定的两个物理栈 ID 和本环境 Profile。当前目标、候选输出和上次验收版本各有路径。工具用原审批计划、当时的 Web 配置、成功回执和摘要接管历史，独立回读通过后才推进成功版本。相同模板、运行任务定义、控制库迁移和 Secret 固定版本复用同一历史版本。整套删除核对现场资源及归属。审核修正的实际 Web 配置比对、开通保护及关联业务数据逐表对账已通过离线联合验收。爱尔兰模拟环境停用支付、三户退役及整套删除后，加拿大及外部共享资源写入为零。 [历史与命令](saas-platform-aws-deploy-and-delete.md#已有环境增量升级和部署历史) · [本轮验收](../outputs/platform-stripe-phase2-audit/verification.md)
+
+平台模板缺少 Web 声明时，`install` 与 `update` 共用目标 ECS 服务和任务检查。查询绑定本环境账号、区域、集群、服务名及任务定义系列。发现栈外同名服务、尚未退出的相关任务或无法证实清册完整时，准备工具停止执行。其他租户及平台的服务和任务不在查询范围。Stripe 第二阶段全部离线验收及独立审核通过。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
 
 支付库使用相同的迁移顺序和列级授权适配各环境。0026 保留首次购买的唯一订阅绑定，允许同一订阅保存多条续费历史。0027 保存经独立核验的结算确认摘要。0028 补齐原始 Stripe 事件列级权限和人工核对原因。0029 在首次付款事务内固定已验签的事件 ID、事件类型和原始载荷摘要。空库与旧库通过正式入口校验账本、有效部分索引、支付列级权限和原生首购函数权限。续费和已有订阅付款只依赖本环境的控制库及平台支付配置。
 

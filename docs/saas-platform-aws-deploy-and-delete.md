@@ -257,7 +257,136 @@ npm.cmd run foundation:config -- .\aws_deploy_materials\
 
 Stripe Dashboard 在当前账号和模式配置 `https://<本环境平台域名>/api/stripe/webhook`。订阅 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed` 和 `checkout.session.expired`。如沿用 `payment_intent.payment_failed`，只有已绑定的相同付款意图可更新订单。独立应用配置不要求租户镜像、开通开关或安装材料，发布及环境绑定仍用于需要租户履约的新购。
 
-以下保留第一阶段之前的部署工具和履约配置记录。真实部署注入属于第二阶段。
+以下保留第一阶段之前的部署工具和履约配置记录。 [第二阶段 Stripe 部署操作](#platform-stripe-deployment)
+
+<a id="platform-stripe-deployment"></a>
+
+#### 平台 Stripe 独立支付 · 部署、轮换与停用
+
+**Stripe 第二阶段全部离线验收及独立审核通过。** 旧版开通 Web 接管、支付排空、加拿大模拟升级和爱尔兰模拟新装与整套删除均有本轮回执。真实部署另行授权。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard) · [本轮验收](../outputs/platform-stripe-phase2-update-web-guard/verification.md) · [上一轮验收](../outputs/platform-stripe-phase2-side-review-fixes/verification.md)
+
+在 `mode=update` 下，若平台栈模板同时缺少 `Service` 和 `TaskDefinition`，`foundation:prepare` 仍检查目标集群中的同名 Web 服务，并分别按服务名和 Web 任务定义系列核对运行任务及正在退出的任务。只有查无该服务和未退出任务，才允许按尚未发布 Web 的环境继续。同名服务即使期望副本为零也会阻断，查询权限不足、归属不符或清册仍有后续页时同样停止。预览后出现遗留 Web 时重新核对归属，保留原服务和固定版本权限，完成核对后重新预览。 [本轮审核记录](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
+
+已有 Web 启用了租户开通但没有 ECS 任务保护标记时，沿用 `foundation:init` 的预览和批准。控制库事务只锁定旧任务修订的启动权更新，发现仍有已领取且未确认退出的旧子进程即停止。空闲后为准确修订登记启动限制，通过新连接回读后才允许 Web 滚动。旧 Web 至新 Web 完成交接前暂缓实例审批。若回退到该旧修订，旧版仍能处理原有业务和 Stripe 回调，旧版开通启动继续受限。后续按当前实际状态确认原候选或重新预览。
+
+切换前的排空复核使用同一条 SQL 核对控制库和 Web，且 Web 必须回报正在运行的 ECS 任务及任务定义。已付款业务数据和在途事件保留至原入账路径处理完毕。滚动期间只认本次变更集的任务定义，即使其他修订使用相同镜像摘要也不能获得候选就绪证明。
+
+新版 Web 继续使用共享 ALB 原有的 `/api/health`。新版 ECS 检查和发布回读要求 HTTP 200 及 `x-techlong-web-readiness: v1`。新版在返回就绪前核对控制库身份与只读权限。Stripe 启用时还核对模式、凭据格式和 Webhook 数据库身份，并执行必要的只读查询。配置错误、数据库故障或查询超时返回 503。关闭 Stripe 时仍检查控制库。排空时原 Webhook 继续可用。旧任务继续沿用同一路径及原版实现。
+
+`foundation:prepare` 预览和执行都会核对实际平台栈、Cell 栈和 Web 绑定。旧 `install` 材料遇到已存在的目标栈、Web 服务或遗留任务时停止。已有平台使用实际栈 ID 和 `update` 材料。已批准的首次部署中断时沿用原 `deploy.mjs` 部署清单恢复。
+
+在 Stripe Dashboard 选择本环境的测试或正式账号。在 API keys 页面取得对应的 `pk_test_` 或 `pk_live_` 公钥，以及 `sk_` 或有 Checkout 所需权限的 `rk_` 私钥。在 Workbench 的 Webhooks 页面为同一账号和模式登记 `https://<平台域名>/api/stripe/webhook`，选中以下五种事件，再私下取得该端点独立的 `whsec_` 密钥。
+
+- `checkout.session.completed`
+- `checkout.session.async_payment_succeeded`
+- `checkout.session.async_payment_failed`
+- `payment_intent.payment_failed`
+- `checkout.session.expired`
+
+在环境的 `target.json` 顶层填写 Stripe 选项。只需维护 `enabled`、`mode`、`publishableKey`。配置工具回填两个 ARN、各自的 JSON 键和固定 `VersionId`。新环境省略 `stripe` 时保留人工付款。旧部署没有顶层配置时沿用原 `firstOpen.stripe` 的能力。转换时先备份旧材料，再移除旧平台支付 Pin。租户工作负载仍从 `firstOpen.stripePublishableKey` 取得其独立的公开集成键，私密收款材料继续走原租户授权。无首购履约配置的环境可以支付已有订阅及续费，新购在收款前返回履约缺项。
+
+```json
+{
+  "stripe": { "enabled": true, "mode": "test", "publishableKey": "pk_test_REPLACE_WITH_YOUR_PUBLIC_KEY" }
+}
+```
+
+从仓库根目录运行下面的 PowerShell 命令。每个 `apply` 使用对应预览的批准摘要。仅在需要创建新 Secret 或轮换时，脚本才在终端读取私密输入，先按提示输入 API 密钥，再在需要时输入端点密钥。可以按 Esc 取消输入。预览无需输入。现有、匹配的固定版本直接复用。
+
+```powershell
+$Materials = (Resolve-Path .\aws_deploy_materials).Path
+$Profile = 'techlong-sandbox-user'
+$Ops = '.\ops\platform-hosting-deploy-v1'
+$Evidence = Join-Path $Materials 'evidence'
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile"
+$PrepareApproval = Read-Host 'Approved foundation:prepare digest'
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --apply --approve "$PrepareApproval"
+```
+
+首次安装按[基础设施命令](#50-目标配置部署和删除)生成 `deploy.json` 并部署基础设施。已有环境沿用匹配的基础设施及原始回执。需要新建或更新控制库材料时运行以下命令束，已有 0029 就绪回执、数据库和运行角色均匹配时，密钥同模式轮换可复用这些材料。暂时只有旧版就绪回执时，用 `foundation:init` 核对账本及缺失的 `0025–0029` 迁移。从原获准的 VPC 私网位置独立回读。No-op 不重复写入数据库。
+
+```powershell
+npm.cmd run foundation:control -- "$Materials" --profile "$Profile"
+$ControlApproval = Read-Host 'Approved foundation:control digest'
+npm.cmd run foundation:control -- "$Materials" --profile "$Profile" --apply --approve "$ControlApproval"
+npm.cmd run foundation:init -- "$Materials" --profile "$Profile"
+$InitApproval = Read-Host 'Approved foundation:init digest'
+npm.cmd run foundation:init -- "$Materials" --profile "$Profile" --apply --approve "$InitApproval"
+```
+
+用准备就绪的固定 ECR 镜像、控制库回执和两项 Secret 固定版本发布 Web。命令返回实际的配置、计划路径和预览摘要。已有同范围文件时，工具自动为不同内容分配新路径。`foundation:stripe-status` 支持附加 `--json`，输出已部署 Web、固定版本和控制库回执状态。Stripe API、真实投递及当前数据库状态分别标示为 `NOT_TESTED`，可用性待现场验证。
+
+```powershell
+$Built = npm.cmd run --silent foundation:config -- "$Materials" --web | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Web 配置生成失败' }
+$WebConfig = $Built.output
+$Preview = node --experimental-strip-types "$Ops/deploy.mjs" plan --config "$WebConfig" --profile "$Profile" --out (Join-Path $Materials 'web.plan.json') | ConvertFrom-Json
+$Preview.manifest.details | ConvertTo-Json -Depth 16
+if ($LASTEXITCODE -ne 0 -or $Preview.manifest.details.blocked) { throw 'Web 预览存在阻断项' }
+$WebPlan = $Preview.output
+$Preview.sha256
+$WebApproval = Read-Host 'Approved Web deployment digest'
+node --experimental-strip-types "$Ops/deploy.mjs" apply --config "$WebConfig" --profile "$Profile" --plan "$WebPlan" --approve "$WebApproval" --evidence "$Evidence"
+npm.cmd run foundation:stripe-status -- "$Materials" --profile "$Profile"
+```
+
+#### 已有环境增量升级和部署历史
+
+保留 `target.json` 的 `mode=update` 和两个 CloudFormation 物理栈 ID。配置工具把 `target.json` 作为目标，把返回的配置 JSON 作为候选。只有实际 Web 镜像、ECS 任务及负载均衡器、域名和控制库记录均独立回读成功时，才推进 `history/current.json`。
+
+已启用独立 Stripe 时，误删顶层 `stripe` 会停止准备和发布。恢复原模式、公钥及原有配置，工具从已确认的运行任务回填未写入的固定 Secret 引用。测试和正式模式之间切换，先排空并发布明确停用的旧模式，再为新模式单独预览。回读和候选冲突时先查明哪个版本在运行。旧权限在两个 Web 版本重叠和批准的回退窗口内保留。
+
+新版常驻 Web 的期望副本数为 1。更新采用最小健康 100%、最大 200%，新任务需通过容器和 ALB 健康检查。发布工具核对实际 ECS 服务参数及旧、新任务的健康和 ALB 状态。开通子进程启动前先取得当前 Web 任务的 ECS 缩容保护，最后一个子进程退出并登记结果后释放。发现旧任务仍受保护，等待该单结束后按原批准计划续跑。若开通在创建变更集期间开始，执行前的第二次回读会阻止变更集生效。旧 Web 开通已启用但缺少保护能力时，工具返回 `WEB_OPENING_TASK_PROTECTION_REQUIRED`。旧版兼容上线前需要独立核定可行的开通入口隔离与在途执行核销方式，平台付款可继续。
+
+上线前需核定指定 Web 任务角色的 `ecs:GetTaskProtection` 与 `ecs:UpdateTaskProtection` 实际授权，以及部署操作员能否只读回查任务保护。模拟滚动验收只证明本机替身所覆盖的调度顺序。实际 Fargate 容量和公网连续可用性需要现场验证。正常期间仍为一个常驻任务，滚动发布时第二个任务的短期 Fargate、IPv4 等用量按实际持续时间计。
+
+首次接管使用旧 Web 配置、准确计划和关联成功回执（含 `WEB_ACCEPTANCE_RECOVERED`）建立历史基线。已编辑的目标文件不会被当作旧版本。历史清单位于 `history/versions/<版本>/manifest.json`，它引用经过 SHA-256 核对的 `history/objects/<摘要>/<文件>`。同一版本复用已有对象，上传到 GitHub 的范围沿用材料目录排除策略。历史缺证或不一致时从原回执恢复材料后重新预览。
+
+| 场景 | 操作和预期 |
+|---|---|
+| 新账号安装 | 运行本手册第 5.0 至 5.4 节的基础准备、`foundation:config`、基础设施 `deploy.mjs plan/apply`、控制库和上面的 Web 发布命令块。安装计划为 `INSTALL`。 |
+| 已有环境启用 Stripe | 填顶层 `stripe`，运行上面的准备、控制库及 Web 三个命令块。检查 `UPDATE` 预览，平台基础、Cell、VPC、ALB、RDS 与租户保持一致。新增两个平台 Secret、执行角色读取调整、缺失迁移与 Web 滚动更新各按实际差异审核。 |
+| 更新 Web 镜像 | 顶层 `release.image` 填同一环境 ECR 的完整摘要引用，`release.sourceCommit` 填对应已发布提交。用已有已完成的 `foundation:init --apply --approve "$InitApproval"` 独立回读新发布证明，再执行 Web 命令块。数据库版本和 Secret 不变时可复用。 |
+| 只轮换一个 Stripe 密钥 | 执行下文匹配的单一轮换命令、刷新 `foundation:control` 材料、运行 Web 命令块。原 Secret 像其他固定版本一样保留至回退窗口结束。 |
+| 只改 Stripe 公开配置 | 更新 `stripe` 中的公开字段并执行上面的准备、控制材料及 Web 命令。模式变化仍按排空步骤操作。 |
+| 已有数据库升级 | 执行 `foundation:control`、`foundation:init` 命令块。旧回执仅用于核对身份及来源。以实际迁移账本判定缺项，独立回读就绪后才编译 Web。 |
+| 同版本重跑 | 运行上面的 Web 构建、预览及执行。预期 `ALREADY_READY`，仅回读和验收。无需重做基础设施或控制库写入。 |
+| 中断续跑 | 对停止的步骤，重复原 `--apply --approve` 命令及其原配置和计划。部署操作重新取得原写入记录时返回 `RESUME`。先回读，再完成未确认步骤。 |
+| 发布失败 | `ROLLED_BACK` 要求独立核对旧任务定义、旧镜像和实际站点健康。若为 `RESULT_UNCONFIRMED`，保留原计划和证据，用原 `apply` 继续核对。若唯独原验收会话过期，使用本手册的 `recover-acceptance`。 |
+
+```powershell
+node --experimental-strip-types "$Ops/deploy.mjs" history "$Materials"
+npm.cmd run foundation:stripe-status -- "$Materials" --profile "$Profile" --json
+node --experimental-strip-types "$Ops/delete-platform.mjs" plan "$Materials" --profile "$Profile"
+```
+
+`history` 离线回读当前成功版本及历次清单。要核对现场 Web，以 Web 只读预览和状态查询返回的任务、镜像及固定版本为准。整套删除预览另外核对当前资源和归属。云端执行回包丢失后形成的独立验收回执可以证明准确的 Web 模板，栈归属仍由原建栈证据和当前物理绑定确认。升级回填的 AWS 托管 RDS 密钥在清册按同一项保留。
+
+**分别轮换。** 在 Stripe 侧先安排能覆盖滚动发布和回退的重叠期。API 新旧密钥应同时有效。Webhook 在同一个端点安排签名密钥重叠，确保过渡期生成新旧两份签名，事件继续送达该 URL。两项需各自预览和批准。
+
+```powershell
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --rotate-stripe-api
+$RotateApiApproval = Read-Host 'Approved API Key rotation digest'
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --rotate-stripe-api --apply --approve "$RotateApiApproval"
+
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --rotate-stripe-webhook
+$RotateWebhookApproval = Read-Host 'Approved Webhook rotation digest'
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --rotate-stripe-webhook --apply --approve "$RotateWebhookApproval"
+```
+
+轮换在原 Secret 暂存候选版本。`stripe.previous` 只保存原固定引用，IAM 同时允许新旧准确版本。等待 Web 发布和实际 Stripe 验收后，可在 Dashboard 停用旧密钥，再从目标配置删除对应 `previous` 项并预览权限收窄。发布失败时先回读 CloudFormation 和实际任务。若需要另行发布旧版本，把该目的的活动 Pin 与 `previous` 中的旧 Pin 互换，重新运行 `foundation:prepare` 和 Web 发布预览，沿用当次原材料及同一镜像。只有旧 Stripe 凭据仍有效时，回退才可恢复支付。
+
+**停用及模式切换。** 保持 `stripe.enabled=true`，先运行以下准备命令。用上文的 `foundation:control` 预览和执行刷新 `deploy-control.json`，再发布排空版 Web。排空停止新建 Checkout，原回调继续使用当前固定密钥。确认 Stripe Dashboard 已无在途付款和投递重试，处理未结订单及需要人工核对的事项，再用刷新后的材料运行 `foundation:init` 取得绑定当前 Web 任务、服务、任务定义及模式的独立零计数回执。超过 15 分钟或实际任务更换后需要重新读回。关闭版 Web 在预览、执行及变更集生效前，用部署验收会话通过当前 Web 再次只读核对在途支付。新验收订单使用人工付款渠道和草稿状态。历史验收订单只有在账号、工作区、订单、关联付款及从未进入 Stripe 的证明全部一致时才从排空计数中排除。真实未完成的订单、Checkout 和回调仍计数。
+
+```powershell
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --drain-stripe
+$DrainApproval = Read-Host 'Approved checkout drain digest'
+npm.cmd run foundation:prepare -- "$Materials" --profile "$Profile" --drain-stripe --apply --approve "$DrainApproval"
+```
+
+排空证据齐备后，将顶层改为 `"stripe": { "enabled": false }`，重新准备并发布关闭版。刷新排空回执后，配置生成分别核对新控制库回执和已有镜像回执。镜像回执继续绑定归档中摘要一致的原控制库证据。历史付款、订阅、回调及两个 Secret 保留。测试和正式之间切换时，先完成原模式的停用，再用目标模式公钥启动另一次预览。不同模式使用各自的两个 Secret 和端点凭据。启用新模式前重新核对控制库就绪。如履约目录之前绑定旧模式，控制库入口在旧模式关闭后更新受限函数并独立回读，保留原业务数据。仅使用旧版配置的环境可以在原模式运行 `--drain-stripe`，由工具登记兼容排空标识并沿用原固定版本。
+
+每个启用模式最多新增两个 Secrets Manager Secret。复用和轮换不新增 Secret，存储按实际保留的 Secret 计费，API 请求及适用的既有客户管理 KMS 请求另计。模式切换期间保留旧模式 Secret 会继续计费。整套删除须单独审批。只有明确由本环境工具创建、归属和实际依赖均已核实的 Secret 才能登记删除，走恢复期。此项无新增 ECS、RDS、网络及其他常驻资源。Stripe 手续费在 AWS 费用之外。
 
 1. 在同一个 `target.json` 的 `firstOpen.stripe` 指定 `secretKey` 和 `webhookSecret`，各用 `arn`、`jsonKey`、`versionId` 引用固定 Secret。`stripePublishableKey` 决定 test 或 live 模式。实际值由 ECS 注入，仅付款专用处理器可读取。Stripe 的回调地址使用本环境公开域名的 `/api/stripe/webhook`。Web 和回调继续使用各自的控制库角色。
 2. 将环境租户镜像对应的已封存发布候选放在 `firstOpen.tenantReleaseCandidate`，其仓库与 `firstOpen.tenantImage` 一致。按下文的 `prepare-platform-control.mjs plan/apply` 核对注册表清单，安装并校验控制库发布目录，通过 `registerVerifiedRelease` 登记，再换连接回读。配置 Stripe 时同时核对 `platform_first_purchase` 的受限函数及授权。Web 发布预览使用目录登记摘要、`portablePurchaseSha256` 和首开权限证明。材料不匹配或独立回读缺失时停止。

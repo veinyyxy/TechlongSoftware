@@ -104,6 +104,23 @@ export async function createOfflineTransport({ config, scope, operation }) {
         return { ARN: ca.id }
       }
     }
+    if (service === 'secretsmanager') {
+      if (action === 'describe-secret' && input.SecretId === active.controlFoundation?.master?.ARN &&
+        !active.dbPresent && !(state.pendingRdsReads > 0)) throw missing('ResourceNotFoundException')
+      const stripe = Object.values(active.stripeSecrets ?? {}).find(secret => secret.ARN === input.SecretId)
+      if (stripe) {
+        if (action === 'get-resource-policy') return stripe.resourcePolicy ? { ResourcePolicy: stripe.resourcePolicy } : {}
+        if ((state.expiredStripeRecovery ?? []).includes(stripe.ARN)) throw missing('ResourceNotFoundException')
+        if (action === 'delete-secret') {
+          assert.deepEqual(input, { SecretId: stripe.ARN, RecoveryWindowInDays: 7 })
+          assert.ok(!stripe.resourcePolicy)
+          // Model passage of the recovery window before the next readback.
+          state.expiredStripeRecovery ??= []
+          state.expiredStripeRecovery.push(stripe.ARN)
+          return { ARN: stripe.ARN }
+        }
+      }
+    }
     if (service === 'rds' && action === 'describe-db-instance-automated-backups') {
       return { DBInstanceAutomatedBackups: state.backup ? [{ DBInstanceAutomatedBackupsArn: backupArn,
         DbiResourceId: first.dbi, DBInstanceIdentifier: target.rds.identifier, Status: 'active' }] : [] }

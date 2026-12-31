@@ -214,7 +214,13 @@ export function createPreparedBaseDeletion({ receipt, target, request, creationE
         data: { preparedBase: key, ...(key === boundaryKey && boundaryBinding && { boundaryBinding }) }, ...(deletable ? {} : { observation: { disposition: entry.ownership === 'shared' ? 'EXTERNAL_SHARED_RESOURCE' : retainedReasons[key] ??
           (key.endsWith('Boundary') ? 'ROLE_BOUNDARY_DEPENDENCY' : key === 'kmsAlias' ? 'KMS_KEY_DEPENDENCY' : 'ECR_IMAGES_OR_POLICY_PRESENT') } }) }
       const previous = inventory.objects.find(other => other.physicalId === physicalId && other.region === scope.region)
-      requireState(!previous || previous.action === 'retain' && item.action === 'retain', 'FOUNDATION_BASE_DUPLICATE_DELETE_CLAIM')
+      // The RDS inventory already accounts for the AWS-managed key. An
+      // upgrade can pin its ARN after the native-default key materializes.
+      const sameManagedRdsKey = key === 'kms' && entry.keyManager === 'AWS' && entry.alias === 'alias/aws/rds' &&
+        entry.ownership === 'shared' && item.action === 'retain' && previous?.kind === 'kms-key' &&
+        previous.action === 'history' && previous.data.keyManager === 'AWS' && previous.data.keyId === entry.keyId
+      requireState(!previous || previous.action === 'retain' && item.action === 'retain' || sameManagedRdsKey,
+        'FOUNDATION_BASE_DUPLICATE_DELETE_CLAIM')
       if (previous) continue
       objects.push(item)
     }

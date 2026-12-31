@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash, createHmac, generateKeyPairSync } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,20 +9,27 @@ import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { hash } from '../ops/temporary-idle/environment-cfn.mjs'
 import { checkIngress, ingressPolicy } from '../ops/platform-hosting-v1/ingress.mjs'
+import { serverOptions } from '../ops/platform-hosting-v1/contract.mjs'
+import { readPlatformStripe } from '../lib/payments/platform-stripe-config.ts'
+import { createRdsPostgresDatabase } from '../db/postgres-rds.ts'
 import { CONTROL_RECEIPT_SCHEMA, controlReceiptScope } from '../ops/platform-hosting-deploy-v1/permanent-acceptance.mjs'
 import { permanentPurchaseDigest } from '../ops/platform-hosting-deploy-v1/permanent-purchase.mjs'
+import { deployedStripe } from '../ops/platform-hosting-deploy-v1/platform-stripe-preparation.mjs'
 import { OWNER_TAG, platformStripePins, readPermanentTarget, TARGET_SCHEMA } from '../ops/platform-hosting-deploy-v1/permanent-target.mjs'
-import { renderPermanentFirstOpenIamCandidate } from '../ops/aws-sandbox/first-open-web-iam-candidate.mjs'
+import { renderFoundationWebExecutionPolicy, renderPermanentFirstOpenIamCandidate } from '../ops/aws-sandbox/first-open-web-iam-candidate.mjs'
 import { planFirstOpenRds0014 } from '../scripts/apply-reviewed-first-open-rds-0014.ts'
 import { readFirstOpenEnvironment } from '../ops/platform-hosting-v1/first-open-environment.ts'
 import { sha256Hex } from '../lib/deployments/execution/hash.ts'
 import { validateConfigurationSchema } from '../lib/templates/validation.ts'
 import { createOfflineTransport, gatewayPolicy, modelControlBaselineTables } from './fixtures/platform-portable-aws.mjs'
 import { importDatabase, importHistoricalTables, importIncidentDatabase } from './fixtures/platform-control-import-db.mjs'
+import { controlHistory, controlHistoryFaults, controlHistoryReadback } from './fixtures/platform-control-history-sql.mjs'
 import { newMockState, regionalCa } from './fixtures/platform-foundation-prepare-aws.mjs'
 import { pg16ReleaseConstraints } from './fixtures/pg16-release-directory.mjs'
 import { withPortableTenantRelease } from './fixtures/platform-portable-tenant-release.mjs'
 import { nativeControlTemplate } from './fixtures/separated-first-open-http.mjs'
+import { resolvePortableWebTaskSecrets } from './fixtures/platform-portable-web-secrets.mjs'
+import { observeWebReadiness, readinessEnvironment } from './fixtures/stripe-web-readiness.mjs'
 import { verifyPermanentTenantRelease } from '../ops/platform-hosting-deploy-v1/permanent-release-catalog.mjs'
 import { firstOpenRdsControlGrantPlan, writerLifecycleClaimRead } from '../ops/aws-sandbox/first-open-rds-control-grants.mjs'
 import { createEcsFirstOpenControlPorts } from '../lib/deployments/execution/ecs-first-open-runtime.ts'
@@ -33,6 +40,7 @@ const exec = promisify(execFile)
 const root = fileURLToPath(new URL('../', import.meta.url))
 const adapter = fileURLToPath(new URL('./fixtures/platform-portable-aws.mjs', import.meta.url))
 const prepareAdapter = fileURLToPath(new URL('./fixtures/platform-foundation-prepare-aws.mjs', import.meta.url))
+const deleteMaterialsAdapter = fileURLToPath(new URL('./fixtures/platform-delete-materials-full-aws.mjs', import.meta.url))
 const repo = 'ops/platform-hosting-deploy-v1/'
 const imageDigest = 'sha256:' + 'a'.repeat(64)
 const tenantImageDigest = (await cycleFixture()).planningInput.release.image.manifestDigest
@@ -117,21 +125,23 @@ async function scene(t) {
   await save(initial)
   const read = async () => JSON.parse(await readFile(statePath, 'utf8'))
   async function run(file, args, expected = 0) {
+    const accepted = Array.isArray(expected) ? expected : [expected]
     try {
       const { stdout } = await exec(process.execPath, ['--experimental-strip-types', repo + file, ...args], {
-        cwd: root, env: { ...process.env, TECHLONG_PORTABILITY_TEST_STATE: statePath }, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+        cwd: root, env: { ...process.env, TECHLONG_PORTABILITY_TEST_STATE: statePath, TECHLONG_DELETE_MATERIALS_TEST_STATE: statePath },
+        maxBuffer: 4 * 1024 * 1024, windowsHide: true,
       })
-      assert.equal(expected, 0, stdout)
+      assert.ok(accepted.includes(0), stdout)
       return JSON.parse(stdout)
     } catch (error) {
       if (expected === 77 && error.code === 77) return null
-      if (error.code !== expected) {
+      if (!accepted.includes(error.code)) {
         const output = error.stdout?.trim() || error.stderr?.trim() || 'null'
         let result
         try { result = JSON.parse(output) } catch { throw Error(file + ' ' + args[0] + ' exited ' + error.code + '\n' + output) }
         const facts = result?.manifest?.details ?? result
         throw new Error(`${file} ${args[0]} exited ${error.code} instead of ${expected}\n${JSON.stringify({
-          code: facts?.code, outcome: facts?.outcome, blockers: facts?.blockers, remaining: facts?.remaining?.map(row =>
+          code: facts?.code, outcome: facts?.outcome, blockers: facts?.blockers ?? facts?.summary?.阻塞, remaining: facts?.remaining?.map(row =>
             ({ id: row.id, status: row.status, observation: row.observation, attempt: row.attempt })), unexpected: (await read()).unexpected,
         })}`)
       }
@@ -156,6 +166,7 @@ async function scene(t) {
     const plan = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter)
     assert.deepEqual(plan.issues, [])
     assert.deepEqual(Object.keys(plan.resources).sort(), ['certificate', 'hostedZone', 'internetGateway', 'rdsCa', 'vpc'])
+    if (raw.stripe?.enabled) assert.equal(plan.stripe.costs.newSecrets, 2)
     const prepared = await runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--apply', '--approve', plan.approval)
     assert.equal(prepared.outcome, 'FOUNDATION_PREPARE_READY')
     const built = await runNpm(folder, 'foundation:config')
@@ -165,6 +176,7 @@ async function scene(t) {
     const provider = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
     const deployment = await read()
     const environment = deployment.environments[readPermanentTarget(config.target).names.platform]
+    if (provider.stripeSecrets) environment.stripeSecrets = provider.stripeSecrets
     environment.foundationBase = { roles: provider.baseRoles, policies: provider.basePolicies, boundaries: provider.boundaries,
       repository: provider.repository, repositoryTags: provider.repositoryTags, coordinationTags: provider.coordinationTags, keyTags: provider.keyTags,
       keyAlias: provider.keyAlias, caTags: provider.secret?.tags }
@@ -248,15 +260,19 @@ async function scene(t) {
       assert.equal(expected, 0, stdout)
       return JSON.parse(stdout)
     } catch (error) {
-      if (error.code !== expected) throw Error(`${script} exited ${error.code}: ${error.stdout || error.stderr || error.message}`)
+      if (error.code !== expected) {
+        const failures = Object.values((await read()).environments).map(env => env.controlHistorySqlError).filter(Boolean)
+        throw Error(`${script} exited ${error.code}: ${error.stdout || error.stderr || error.message} ${failures.join(', ')}`)
+      }
       if (expected === 77) return null
       return JSON.parse(error.stdout?.trim() || error.stderr)
     }
   }
   const controlNpm = (folder, args, expected) => toolNpm('foundation:control', folder, args, expected)
   const initNpm = (folder, args, expected) => toolNpm('foundation:init', folder, args, expected)
+  const stripeStatusNpm = folder => toolNpm('foundation:stripe-status', folder, ['--json'])
   const importNpm = (folder, args, expected) => toolNpm('foundation:import-data', folder, args, expected)
-  return { names, targets, byName, initial, read, save, materials, prepareMaterials, bootstrapMaterials, continueMaterials, plan, apply, fault, statePath, controlNpm, initNpm, importNpm, run, runNpm }
+  return { names, targets, byName, initial, read, save, materials, prepareMaterials, bootstrapMaterials, continueMaterials, plan, apply, fault, statePath, controlNpm, initNpm, stripeStatusNpm, importNpm, run, runNpm }
 }
 
 async function syntheticReceipt(raw, state) {
@@ -272,6 +288,17 @@ async function syntheticReceipt(raw, state) {
 
 const deploy = 'deploy.mjs', retire = 'delete-platform.mjs'
 const writes = state => state.calls.filter(row => !/:(?:describe|get|head|list|simulate|batch-get)-/.test(row.operation))
+
+async function inspectModeledHistory(io, config, scope) {
+  const { connectControl } = await createOfflineTransport({ config, scope, operation: 'history-readback', stateFile: io.statePath })
+  const client = await connectControl({ role: 'techlongadmin', host: config.target.control.host, database: 'techlong_control' })
+  try {
+    await client.query('BEGIN READ ONLY')
+    const { rows: [{ tables }] } = await client.query('SELECT tables FROM offline_control_history')
+    await client.query('ROLLBACK')
+    return tables
+  } finally { await client.end() }
+}
 
 async function installFoundation(io, key, prepare = false) {
   let raw = io.names[key], foundationConfig, foundationPreparation
@@ -291,7 +318,73 @@ async function installFoundation(io, key, prepare = false) {
   assert.equal(parked.environment.cellStackId, stack.stackIds.cell)
   assert.equal(parked.environment.rds.host, stack.host)
   const normal = { ...raw, mode: 'update', stackIds: { platform: parked.environment.stackId, cell: parked.environment.cellStackId } }
-  return { normal, foundation, foundationConfig, foundationPreparation }
+  return { normal, foundation, foundationConfig, foundationPreparation, parked }
+}
+
+async function initializePreparedControl(io, key, { normal, foundationConfig, foundation, parked }) {
+  const folder = dirname(foundationConfig)
+  await writeFile(join(folder, 'foundation.plan.json'), JSON.stringify(foundation.manifest))
+  await mkdir(join(folder, 'evidence'))
+  await writeFile(join(folder, 'evidence', basename(parked.evidence)), await readFile(parked.evidence))
+  const state = await io.read()
+  const environment = state.environments[io.byName(key)]
+  environment.privateInit = { releaseImages: [{ imageDigest: normal.release.image.split('@')[1],
+    imageTags: [`sha-${normal.release.sourceCommit}-12345`] }] }
+  environment.controlFoundation = { secrets: {}, master: {
+    ARN: `arn:aws:secretsmanager:${normal.region}:${normal.account}:secret:rds!db-${environment.dbi}-abc001`,
+    Name: 'rds!db-' + environment.dbi, OwningService: 'rds', VersionIdsToStages: { [snapshotId(22)]: ['AWSCURRENT'] },
+    value: JSON.stringify({ username: 'techlongadmin', password: 'synthetic-master-credential-only-%@' }),
+  } }
+  await io.save(state)
+  await io.controlNpm(folder)
+  await io.controlNpm(folder, ['--apply'])
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  return { controlConfig: join(folder, 'deploy-control.json'), normal: JSON.parse(await readFile(join(folder, 'target.json'), 'utf8')),
+    receipt: JSON.parse(await readFile(join(folder, 'control-readiness.json'), 'utf8')) }
+}
+
+function seedDeployedPreparationInventory(provider, instance, target, keyArn, runtime) {
+  const network = target.network
+  provider.basePolicies = instance.foundationBase.policies
+  provider.bootstrapStacks = Object.entries(instance.stacks).map(([side, row]) => ({
+    StackId: instance.stackIds[side], StackName: instance.stackIds[side].split('/')[1], StackStatus: row.status,
+    ...(row.role && { RoleARN: row.role }), Tags: row.tags, Outputs: [{ OutputKey: 'FirstOpenSharedVpcId', OutputValue: network.vpcId }],
+  }))
+  provider.bootstrapTemplates = Object.fromEntries(Object.entries(instance.stacks).map(([side, row]) => [instance.stackIds[side], row.template]))
+  if (runtime) {
+    const { serviceArn, taskDefinitionArn } = runtime
+    provider.webBindings = { Cluster: serviceArn.replace(':service/', ':cluster/').split('/').slice(0,-1).join('/'),
+      Service: serviceArn, TaskDefinition: taskDefinitionArn }
+    provider.webService = { serviceArn, serviceName: serviceArn.split('/').at(-1), taskDefinition: taskDefinitionArn, status: 'ACTIVE', desiredCount: 1, runningCount: 1,
+      pendingCount: 0, deployments: [{ rolloutState: 'COMPLETED' }] }
+    provider.webTask = { taskArn: runtime.taskArn, taskDefinitionArn, lastStatus: 'RUNNING', group: 'service:' + provider.webService.serviceName }
+    const props = instance.stacks.platform.template.Resources.TaskDefinition.Properties
+    const container = props.ContainerDefinitions[0]
+    Object.assign(provider.webTask, { clusterArn: provider.webBindings.Cluster,
+      containers: [{ lastStatus: 'RUNNING', imageDigest: container.Image.split('@')[1] }] })
+    provider.webDefinition = { taskDefinitionArn, status: 'ACTIVE', executionRoleArn: props.ExecutionRoleArn, containerDefinitions: [{
+      name: 'web', image: container.Image, environment: container.Environment.map(({ Name: name, Value: value }) => ({ name, value })),
+      secrets: container.Secrets.map(({ Name: name, ValueFrom: valueFrom }) => ({ name, valueFrom })),
+    }] }
+  }
+  provider.bootstrapResources = Object.entries(instance.stacks.platform.template.Resources)
+    .filter(([name, row]) => instance.physical[name] && ['AWS::EC2::Subnet','AWS::EC2::RouteTable'].includes(row.Type))
+    .map(([name, row]) => ({ LogicalResourceId: name, PhysicalResourceId: instance.physical[name], ResourceType: row.Type }))
+  provider.subnets = provider.bootstrapResources.filter(row => row.ResourceType === 'AWS::EC2::Subnet').map(row => {
+    const name = row.LogicalResourceId
+    const pair = name.includes('Application') ? network.publicSubnets : network.databaseSubnets
+    const { cidrBlock, availabilityZone } = pair[name.endsWith('A') ? 0 : 1]
+    return { SubnetId: row.PhysicalResourceId, VpcId: network.vpcId, CidrBlock: cidrBlock, AvailabilityZone: availabilityZone, State: 'available' }
+  })
+  provider.routeTables = [{ RouteTableId: network.applicationRouteTableId ?? instance.physical.FirstOpenSharedApplicationRouteTable,
+    VpcId: network.vpcId, Associations: [], Routes: [{ DestinationCidrBlock: '0.0.0.0/0', GatewayId: network.internetGatewayId, State: 'active' }] }]
+  provider.bootstrapDb = { DBInstanceIdentifier: target.rds.identifier, StorageEncrypted: true, KmsKeyId: keyArn }
+  if (target.rds.kmsMode === 'aws-managed-default') {
+    provider.key = { Arn: keyArn, KeyId: keyArn.split('/').at(-1), AWSAccountId: target.account,
+      Enabled: true, KeyState: 'Enabled', KeyUsage: 'ENCRYPT_DECRYPT', KeySpec: 'SYMMETRIC_DEFAULT', KeyManager: 'AWS' }
+    provider.keyAlias = 'alias/aws/rds'
+  }
 }
 
 async function install(io, key, prepare = false) {
@@ -368,6 +461,792 @@ test('1 Sandbox settings regress through the same CLI and retain expected names'
   assert.deepEqual([task.Cpu, task.Memory], ['512', '1024'])
   assert.equal(output.web.manifest.details.web.image, io.names.sandbox.release.image)
   assert.deepEqual((await io.read()).unexpected, [])
+})
+
+test('A03 A04 foundation preparation rejects changing a live Stripe environment without local history', async t => {
+  const io = await scene(t)
+  const configure = io.names.second
+  const folder = dirname(await io.materials(configure))
+  const target = { ...configure, mode: 'update', stackIds: io.targets.second.stackIds }
+  const { scope, names } = readPermanentTarget(target)
+  const arn = service => `arn:aws:${service}:${scope.region}:${scope.account}:`
+  const taskDefinitionArn = arn('ecs') + 'task-definition/' + names.taskFamily + ':7'
+  const serviceArn = arn('ecs') + 'service/' + names.cluster + '/' + names.service
+  const clusterArn = arn('ecs') + 'cluster/' + names.cluster
+  const makePin = (name, key) => arn('secretsmanager') + `secret:review/mock-${name}-abc123:${key}::${snapshotId(61)}`
+  const environment = [{ name: 'TECHLONG_PLATFORM_STRIPE_ENABLED', value: 'true' }, { name: 'TECHLONG_PLATFORM_STRIPE_MODE', value: 'live' }]
+  const secrets = [{ name: 'STRIPE_SECRET_KEY', valueFrom: makePin('api', 'secret_key') },
+    { name: 'STRIPE_WEBHOOK_SECRET', valueFrom: makePin('hook', 'webhook_secret') }]
+  const container = { Name: 'web', Image: target.release.image, Environment: environment.map(({ name, value }) => ({ Name: name, Value: value })),
+    Secrets: secrets.map(({ name, valueFrom }) => ({ Name: name, ValueFrom: valueFrom })) }
+  const providerFile = join(folder, 'provider-state.json')
+  const provider = newMockState({
+    bootstrapStacks: ['platform','cell'].map(side => ({ StackName: names[side], StackId: target.stackIds[side],
+      StackStatus: 'UPDATE_COMPLETE', RoleARN: target.roles[side] })),
+    bootstrapTemplates: { [target.stackIds.platform]: { Resources: {
+      Service: { Type: 'AWS::ECS::Service', Properties: { ServiceName: names.service } },
+      TaskDefinition: { Type: 'AWS::ECS::TaskDefinition', Properties: { ExecutionRoleArn: target.roles.webExecution, ContainerDefinitions: [container] } },
+    } } },
+    webBindings: { Cluster: names.cluster, Service: serviceArn, TaskDefinition: taskDefinitionArn },
+    webService: { serviceArn, serviceName: names.service, taskDefinition: taskDefinitionArn, status: 'ACTIVE', runningCount: 1,
+      desiredCount: 1, pendingCount: 0, deployments: [{ rolloutState: 'COMPLETED' }] },
+    webDefinition: { taskDefinitionArn, executionRoleArn: target.roles.webExecution, status: 'ACTIVE',
+      containerDefinitions: [{ name: 'web', image: target.release.image, environment, secrets }] },
+    webTask: { taskArn: arn('ecs') + `task/${names.cluster}/${'a'.repeat(32)}`, clusterArn,
+      taskDefinitionArn, group: `service:${names.service}`, lastStatus: 'RUNNING', desiredStatus: 'RUNNING',
+      containers: [{ name: 'web', lastStatus: 'RUNNING', imageDigest: target.release.image.split('@')[1] }] },
+  })
+  await writeFile(providerFile, JSON.stringify(provider))
+  for (const [stripe, code] of [[{ enabled: true, mode: 'test', publishableKey: 'pk_test_audit_synthetic' }, 'STRIPE_ACTIVE_MODE_CHANGE_REQUIRES_DRAIN'],
+    [undefined, 'STRIPE_ACTIVE_CONFIGURATION_REMOVED']]) {
+    await writeFile(join(folder, 'target.json'), JSON.stringify({ ...target, stripe }))
+    await assert.rejects(io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter), error =>
+      (error.stdout + error.stderr).includes(code))
+    const persisted = JSON.parse(await readFile(providerFile))
+    assert.deepEqual(persisted.writes, [])
+    assert.deepEqual(persisted.webDefinition, provider.webDefinition)
+  }
+})
+
+function mockStripeWeb(target) {
+  const { scope, names } = readPermanentTarget(target)
+  const ecs = `arn:aws:ecs:${scope.region}:${scope.account}:`
+  const clusterArn = ecs + 'cluster/' + names.cluster
+  const serviceArn = ecs + `service/${names.cluster}/${names.service}`
+  const taskDefinitionArn = ecs + `task-definition/${names.taskFamily}:1`
+  const { secretKey, webhookSecret, mode, publishableKey } = target.stripe
+  const secrets = Object.entries({ STRIPE_SECRET_KEY: secretKey, STRIPE_WEBHOOK_SECRET: webhookSecret })
+    .map(([name, pin]) => ({ name, valueFrom: `${pin.arn}:${pin.jsonKey}::${pin.versionId}` }))
+  const environment = Object.entries({ TECHLONG_PLATFORM_STRIPE_ENABLED: 'true', TECHLONG_PLATFORM_STRIPE_MODE: mode,
+    STRIPE_PUBLISHABLE_KEY: publishableKey }).map(([name, value]) => ({ name, value }))
+  const image = target.release.image
+  return { webBindings: { Cluster: clusterArn, Service: serviceArn, TaskDefinition: taskDefinitionArn },
+    webDefinition: { taskDefinitionArn, executionRoleArn: target.roles.webExecution, status: 'ACTIVE',
+      containerDefinitions: [{ name: 'web', image, environment, secrets }] },
+    webService: { clusterArn, serviceArn, serviceName: names.service, taskDefinition: taskDefinitionArn, status: 'ACTIVE',
+      desiredCount: 1, runningCount: 1, pendingCount: 0, deployments: [{ rolloutState: 'COMPLETED' }] },
+    webTask: { taskArn: ecs + `task/${names.cluster}/${'a'.repeat(32)}`, clusterArn, taskDefinitionArn,
+      group: `service:${names.service}`, desiredStatus: 'RUNNING', lastStatus: 'RUNNING',
+      containers: [{ name: 'web', lastStatus: 'RUNNING', imageDigest: image.split('@')[1] }] } }
+}
+
+async function orphanStripeWebFixture(t) {
+  const io = await scene(t)
+  const key = 'second'
+  io.names[key].stripe = { enabled: true, mode: 'test', publishableKey: 'pk_test_orphan_web_synthetic' }
+  const { normal, foundationConfig } = await installFoundation(io, key, true)
+  const folder = dirname(foundationConfig)
+  const receiptName = 'foundation-prepare.receipt.json'
+  const receipt = await readFile(join(folder, receiptName))
+  const initialProvider = JSON.parse(await readFile(join(folder, 'provider-state.json')))
+  initialProvider.webClusterPresent = true
+  const instance = (await io.read()).environments[readPermanentTarget(normal).names.platform]
+  seedDeployedPreparationInventory(initialProvider, instance, normal, normal.rds.kmsKeyArn)
+  const platform = initialProvider.bootstrapTemplates[normal.stackIds.platform].Resources
+  assert.ok(platform.Cluster)
+  assert.equal(platform.Service, undefined)
+  assert.equal(platform.TaskDefinition, undefined)
+  const web = mockStripeWeb(normal)
+  const activeStripe = deployedStripe(web.webDefinition.containerDefinitions[0])
+  assert.equal(activeStripe.mode, 'test')
+  const oldPins = Object.values(activeStripe.pins)
+  assert.equal(oldPins.length, 2)
+  const role = normal.roles.webExecution.split('/').at(-1)
+  const held = provider => oldPins.filter(pin => provider.basePolicies[role]?.TechlongPlatformFoundation?.Statement.some(row =>
+    row.Action === 'secretsmanager:GetSecretValue' && row.Resource === pin.arn &&
+    [row.Condition.StringEquals['secretsmanager:VersionId']].flat().includes(pin.versionId))).length
+  assert.equal(held(initialProvider), 2)
+  const scenario = async (label, stripe, overrides = {}) => {
+    const dir = join(dirname(folder), `orphan-${label}`)
+    await mkdir(dir)
+    const statePath = join(dir, 'provider-state.json')
+    const targetPath = join(dir, 'target.json')
+    const run = (...args) => io.runNpm(dir, 'foundation:prepare', '--offline-adapter', prepareAdapter, ...args)
+      .catch(error => JSON.parse(error.stdout?.trim() || error.stderr))
+    const readState = async () => JSON.parse(await readFile(statePath))
+    await writeFile(targetPath, JSON.stringify({ ...normal, stripe }))
+    await writeFile(join(dir, receiptName), receipt)
+    await writeFile(statePath, JSON.stringify({ ...initialProvider, ...overrides }))
+    return { run, readState, save: state => writeFile(statePath, JSON.stringify(state)),
+      sameReceipt: async () => receipt.equals(await readFile(join(dir, receiptName))) }
+  }
+  return { scenario, web, initialProvider, held, stripe: normal.stripe,
+    live: { enabled: true, mode: 'live', publishableKey: 'pk_live_orphan_web_synthetic' } }
+}
+
+test('P1 update rejects an orphan Stripe Web before preview or approved apply can change its pins', { timeout: 180_000 }, async t => {
+  const { scenario, web, held, live } = await orphanStripeWebFixture(t)
+  const results = []
+  for (const [label, stripe, afterReview] of [['remove', undefined, false], ['test-to-live', live, false],
+    ['appeared-after-preview-remove', undefined, true], ['appeared-after-preview-test-to-live', live, true]]) {
+    const { run, readState, save, sameReceipt } = await scenario(label, stripe, afterReview ? {} : web)
+    const beforePreview = await readState()
+    const preview = await run()
+    const afterPreview = await readState()
+    if (afterReview) {
+      assert.equal(preview.outcome, 'FOUNDATION_PREPARE_PLAN')
+      assert.deepEqual(preview.issues, [])
+      await save({ ...afterPreview, ...web })
+    }
+    const apply = preview.approval ? await run('--apply', '--approve', preview.approval) : null
+    const after = await readState()
+    const writes = after.writes.slice(beforePreview.writes.length)
+    const ecsReads = calls => calls.filter(action => action.startsWith('ecs:')).length
+    const result = { label, preview: preview.outcome, previewCode: preview.code ?? null,
+      previewEcsReads: ecsReads(afterPreview.calls.slice(beforePreview.calls.length)), apply: apply?.outcome ?? null,
+      applyCode: apply?.code ?? null, applyEcsReads: ecsReads(after.calls.slice(afterPreview.calls.length)),
+      writes: { iam: writes.filter(action => action.startsWith('iam:')).length,
+        secrets: writes.filter(action => /^(secretsmanager|stripe):/.test(action)).length,
+        cloudFormation: writes.filter(action => action.startsWith('cloudformation:')).length,
+        ecs: writes.filter(action => action.startsWith('ecs:')).length, total: writes.length },
+      originalPinsHeld: held(after), sameService: hash(after.webService) === hash(web.webService),
+      sameTask: hash(after.webTask) === hash(web.webTask), originalReceipt: await sameReceipt() }
+    results.push({ result, afterReview })
+    t.diagnostic('P1 UPDATE WEB ' + JSON.stringify(result))
+  }
+  for (const { result, afterReview } of results) {
+    assert.equal(afterReview ? result.applyCode : result.previewCode, 'UPDATE_WEB_SERVICE_OCCUPIED', result.label)
+    assert.ok((afterReview ? result.applyEcsReads : result.previewEcsReads) > 0, result.label)
+    assert.deepEqual(result.writes, { iam: 0, secrets: 0, cloudFormation: 0, ecs: 0, total: 0 })
+    assert.equal(result.originalPinsHeld, 2)
+    assert.ok(result.sameService && result.sameTask && result.originalReceipt)
+  }
+})
+
+test('P1 update scopes the Web inventory and rechecks it before and between approved writes', { timeout: 180_000 }, async t => {
+  const { scenario, web, initialProvider, held, live, stripe } = await orphanStripeWebFixture(t)
+  const task = web.webTask
+  const occupied = 'UPDATE_WEB_SERVICE_OCCUPIED'
+  const serviceUnconfirmed = 'STRIPE_RUNNING_SERVICE_UNCONFIRMED'
+  const taskUnconfirmed = 'STRIPE_RUNNING_TASK_UNCONFIRMED'
+  const unrelated = { ...task, taskArn: task.taskArn.replace(/a{32}$/, 'b'.repeat(32)),
+    group: 'service:unrelated-tenant', taskDefinitionArn: task.taskDefinitionArn.replace(/\/[^/:]+:/, '/unrelated-tenant:') }
+  const stopped = { ...task, desiredStatus: 'STOPPED', lastStatus: 'STOPPED' }
+  const partialTemplates = structuredClone(initialProvider.bootstrapTemplates)
+  partialTemplates[initialProvider.bootstrapStacks.find(row => row.StackName.endsWith('-platform')).StackId].Resources.Service = {
+    Type: 'AWS::ECS::Service', Properties: { ServiceName: web.webService.serviceName } }
+  for (const [label, change, expected] of [
+    ['cluster-absent', { webClusterPresent: false }, null],
+    ['cluster-empty', {}, null],
+    ['terminal-task', { webTaskInventory: [stopped] }, null],
+    ['unrelated-task', { webTaskInventory: [unrelated] }, null],
+    ['running-task', { webTaskInventory: [task] }, occupied],
+    ['starting-task', { webTaskInventory: [{ ...task, lastStatus: 'PENDING' }] }, occupied],
+    ['stopping-task', { webTaskInventory: [{ ...stopped, lastStatus: 'STOPPING' }] }, occupied],
+    ['detached-web-family', { webTaskInventory: [{ ...task, group: 'family:detached' }] }, occupied],
+    ['service-draining', { webService: { ...web.webService, status: 'DRAINING' } }, occupied],
+    ['service-zero', { webService: { ...web.webService, desiredCount: 0, runningCount: 0 } }, occupied],
+    ['service-inactive', { webService: { ...web.webService, status: 'INACTIVE', desiredCount: 0, runningCount: 0 } }, occupied],
+    ['service-other-cluster', { webService: { ...web.webService, clusterArn: web.webService.clusterArn + '-other' } }, serviceUnconfirmed],
+    ['service-unknown-status', { webService: { ...web.webService, status: 'UNKNOWN' } }, serviceUnconfirmed],
+    ['service-failures', { webServiceReply: { services: [], failures: [{ reason: 'MISSING', arn: 'foreign-service' }] } }, serviceUnconfirmed],
+    ['service-malformed', { webServiceReply: null }, serviceUnconfirmed],
+    ['service-appears-during-inventory', { appearWebOnRead: { action: 'ecs:list-tasks', remaining: 4,
+      web: { webService: { ...web.webService, desiredCount: 0, runningCount: 0 } } } }, occupied],
+    ['read-denied', { denyOnce: 'ecs:describe-services' }, 'AccessDeniedException'],
+    ['running-page-incomplete', { webTaskListReply: { RUNNING: { nextToken: 'page-2' } } }, 'STRIPE_RUNNING_TASK_INVENTORY_INCOMPLETE'],
+    ['stopped-page-incomplete', { webTaskListReply: { STOPPED: { nextToken: 'page-2' } } }, 'STRIPE_RUNNING_TASK_INVENTORY_INCOMPLETE'],
+    ['task-description-failure', { webTaskInventory: [stopped], webTaskDescriptionReply: { tasks: [], failures: [{ arn: task.taskArn, reason: 'MISSING' }] } }, taskUnconfirmed],
+    ['task-wrong-definition', { webTaskInventory: [{ ...task, taskDefinitionArn: unrelated.taskDefinitionArn }] }, taskUnconfirmed],
+    ['task-wrong-account', { webTaskListReply: { RUNNING: { taskArns: [task.taskArn.replace(/:\d{12}:task\//, ':999999999999:task/')] } } }, taskUnconfirmed],
+    ['task-wrong-group', { webTaskListReply: { RUNNING: { taskArns: [task.taskArn] } },
+      webTaskDescriptionReply: { tasks: [{ ...task, group: unrelated.group }] } }, taskUnconfirmed],
+    ['incomplete-stack-resources', { bootstrapTemplates: partialTemplates }, 'STRIPE_RUNNING_STACK_UNCONFIRMED'],
+  ]) {
+    const { run, readState, sameReceipt } = await scenario(label, undefined, change)
+    const result = await run()
+    const observed = await readState()
+    assert.equal(result.code ?? null, expected, label)
+    assert.equal(result.outcome, expected ? 'FOUNDATION_PREPARE_STOPPED' : 'FOUNDATION_PREPARE_PLAN', label)
+    if (!expected) assert.deepEqual(result.issues, [])
+    assert.deepEqual(observed.writes, initialProvider.writes, label)
+    assert.equal(held(observed), 2, label)
+    assert.ok(await sameReceipt(), label)
+    t.diagnostic('P1 UPDATE BOUNDARY ' + JSON.stringify({ label, outcome: result.outcome, code: expected,
+      ecsReads: observed.calls.slice(initialProvider.calls.length).filter(action => action.startsWith('ecs:')).length, writes: 0, originalPinsHeld: 2 }))
+  }
+  const empty = await scenario('cluster-empty-apply', stripe)
+  const emptyPlan = await empty.run()
+  assert.equal(emptyPlan.outcome, 'FOUNDATION_PREPARE_PLAN')
+  assert.deepEqual(emptyPlan.issues, [])
+  const beforeEmptyApply = await empty.readState()
+  const emptyApply = await empty.run('--apply', '--approve', emptyPlan.approval)
+  assert.equal(emptyApply.outcome, 'FOUNDATION_PREPARE_ALREADY_READY')
+  const afterEmptyApply = await empty.readState()
+  assert.deepEqual(afterEmptyApply.writes, beforeEmptyApply.writes)
+  assert.equal(held(afterEmptyApply), 2)
+  t.diagnostic('P1 UPDATE BOUNDARY ' + JSON.stringify({ label: 'cluster-empty-apply', outcome: emptyApply.outcome,
+    ecsReads: afterEmptyApply.calls.slice(beforeEmptyApply.calls.length).filter(action => action.startsWith('ecs:')).length, writes: 0, originalPinsHeld: 2 }))
+  for (const [label, trigger, expectedWrites] of [
+    ['appeared-before-first-write', { appearWebOnRead: { action: 'ecr:describe-repositories', remaining: 1, web } }, []],
+    ['appeared-after-first-secret', { appearWebAfterStripeWrite: web }, ['stripe:create-secret']],
+  ]) {
+    const { run, readState, save, sameReceipt } = await scenario(label, live)
+    const preview = await run()
+    assert.equal(preview.outcome, 'FOUNDATION_PREPARE_PLAN')
+    assert.deepEqual(preview.issues, [])
+    const before = await readState()
+    await save({ ...before, ...trigger })
+    const result = await run('--apply', '--approve', preview.approval)
+    assert.equal(result.code, occupied, label)
+    const observed = await readState()
+    assert.deepEqual(observed.writes.slice(before.writes.length), expectedWrites, label)
+    assert.equal(held(observed), 2, label)
+    assert.deepEqual(observed.basePolicies, before.basePolicies)
+    assert.ok(await sameReceipt(), label)
+    assert.deepEqual(result.completedOperations, expectedWrites.length ? [{ step: 'stripe-secret-secretKey', status: 'acknowledged' }] : [])
+    t.diagnostic('P1 UPDATE BOUNDARY ' + JSON.stringify({ label, outcome: result.outcome, code: occupied,
+      ecsReads: observed.calls.slice(before.calls.length).filter(action => action.startsWith('ecs:')).length, writes: expectedWrites, originalPinsHeld: 2 }))
+  }
+})
+
+test('FIX01 stale install materials cannot change a running platform or pass an earlier empty-environment approval', { timeout: 120_000 }, async t => {
+  const io = await scene(t)
+  const key = 'second'
+  const initial = { ...io.names[key], stripe: { enabled: true, mode: 'test', publishableKey: 'pk_test_install_guard_synthetic' } }
+  const prepared = await io.prepareMaterials(initial)
+  const folder = dirname(prepared.file)
+  const targetPath = join(folder, 'target.json'), statePath = join(folder, 'provider-state.json')
+  const readState = async () => JSON.parse(await readFile(statePath, 'utf8'))
+  const run = (...args) => io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, ...args)
+  const ready = await readState()
+  const { names } = readPermanentTarget(prepared.target)
+  const reviewed = await run()
+  const runtime = mockStripeWeb(prepared.target)
+  const { image, environment, secrets } = runtime.webDefinition.containerDefinitions[0]
+  const stacks = ['platform','cell'].map(side => ({ StackName: names[side], StackId: io.targets[key].stackIds[side],
+    StackStatus: 'CREATE_COMPLETE', RoleARN: prepared.target.roles[side] }))
+  const active = { ...ready, ...runtime, bootstrapStacks: stacks,
+    bootstrapTemplates: { [stacks[0].StackId]: { Resources: {
+      Service: { Type: 'AWS::ECS::Service', Properties: { ServiceName: names.service } },
+      TaskDefinition: { Type: 'AWS::ECS::TaskDefinition', Properties: { ExecutionRoleArn: prepared.target.roles.webExecution,
+        ContainerDefinitions: [{ Name: 'web', Image: image,
+          Environment: environment.map(({ name, value }) => ({ Name: name, Value: value })),
+          Secrets: secrets.map(({ name, valueFrom }) => ({ Name: name, ValueFrom: valueFrom })) }] } },
+    } } },
+  }
+  await writeFile(statePath, JSON.stringify(active))
+  const lastReceipt = await readFile(join(folder, 'foundation-prepare.receipt.json'))
+  const guard = async (name, operation, code = 'INSTALL_STACK_NAME_OCCUPIED') => {
+    const before = await readState()
+    await assert.rejects(operation, error => (error.stdout + error.stderr).includes(code))
+    const after = await readState()
+    assert.deepEqual(after.writes, before.writes)
+    assert.deepEqual(after.basePolicies, before.basePolicies)
+    assert.deepEqual(after.stripeSecrets, before.stripeSecrets)
+    assert.deepEqual(await readFile(join(folder, 'foundation-prepare.receipt.json')), lastReceipt)
+    assert.equal((await io.read()).calls.length, 0)
+    const reads = after.calls.slice(before.calls.length).filter(call => call === 'cloudformation:describe-stacks').length
+    t.diagnostic(`FIX01 ${name} ${code} stack-reads=${reads} iam=0 secrets=0 cfn=0 ecs=0`)
+  }
+  await guard('appeared-before-apply', () => run('--apply', '--approve', reviewed.approval))
+  for (const [name, stripe] of [['removed', undefined], ['disabled', { enabled: false }],
+    ['test-to-live', { enabled: true, mode: 'live', publishableKey: 'pk_live_install_guard_synthetic' }]]) {
+    await writeFile(targetPath, JSON.stringify({ ...prepared.target, stripe }))
+    await guard(name, () => run())
+  }
+  const beforeLive = await readState()
+  const livePrepared = await io.prepareMaterials({ ...initial, stripe: { enabled: true, mode: 'live', publishableKey: 'pk_live_install_guard_synthetic' } })
+  const liveState = JSON.parse(await readFile(join(dirname(livePrepared.file), 'provider-state.json')))
+  const liveRuntime = mockStripeWeb(livePrepared.target)
+  const liveContainer = liveRuntime.webDefinition.containerDefinitions[0]
+  const liveStripe = deployedStripe(liveContainer)
+  assert.equal(liveStripe.mode, 'live')
+  assert.equal(liveStripe.publishableKey, livePrepared.target.stripe.publishableKey)
+  assert.equal(initial.stripe.mode, 'test')
+  assert.notEqual(liveStripe.mode, initial.stripe.mode)
+  for (const [purpose, pin] of Object.entries(liveStripe.pins)) {
+    const secret = Object.values(liveState.stripeSecrets).find(row => row.ARN === pin.arn)
+    assert.ok(secret?.VersionIdsToStages[pin.versionId])
+    assert.ok(secret.Tags.some(tag => tag.Key === 'techlong:stripe-purpose' && tag.Value === purpose))
+    assert.ok(secret.Tags.some(tag => tag.Key === 'techlong:stripe-mode' && tag.Value === 'live'))
+  }
+  await writeFile(statePath, JSON.stringify({ ...beforeLive, ...liveRuntime, stripeSecrets: liveState.stripeSecrets, basePolicies: liveState.basePolicies,
+    bootstrapTemplates: { [stacks[0].StackId]: { Resources: {
+      ...beforeLive.bootstrapTemplates[stacks[0].StackId].Resources,
+      TaskDefinition: { Type: 'AWS::ECS::TaskDefinition', Properties: { ExecutionRoleArn: livePrepared.target.roles.webExecution,
+        ContainerDefinitions: [{ Name: 'web', Image: liveContainer.image,
+          Environment: liveContainer.environment.map(({ name, value }) => ({ Name: name, Value: value })),
+          Secrets: liveContainer.secrets.map(({ name, valueFrom }) => ({ Name: name, ValueFrom: valueFrom })) }] } },
+    } } } }))
+  await writeFile(targetPath, JSON.stringify({ ...prepared.target, stripe: initial.stripe }))
+  await guard('live-to-test', () => run())
+  const afterLive = await readState()
+  t.diagnostic(`FIX01 live-to-test verified running=${liveStripe.mode} target=${initial.stripe.mode} pinnedSecrets=${Object.keys(liveStripe.pins).length}`)
+  await writeFile(statePath, JSON.stringify({ ...beforeLive, calls: afterLive.calls }))
+  const update = { ...prepared.target, mode: 'update', stackIds: io.targets[key].stackIds }
+  for (const [name, stripe, code] of [['update-removed', undefined, 'STRIPE_ACTIVE_CONFIGURATION_REMOVED'],
+    ['update-test-to-live', { enabled: true, mode: 'live', publishableKey: 'pk_live_install_guard_synthetic' }, 'STRIPE_ACTIVE_MODE_CHANGE_REQUIRES_DRAIN']]) {
+    await writeFile(targetPath, JSON.stringify({ ...update, stripe }))
+    await guard(name, () => run(), code)
+  }
+  await writeFile(targetPath, JSON.stringify({ ...update, stackIds: { ...update.stackIds,
+    cell: update.stackIds.cell.replace(/[^/]+$/, snapshotId(102)) } }))
+  await guard('mismatched-cell-id', () => run(), 'STRIPE_RUNNING_STACK_UNCONFIRMED')
+  const present = await readState()
+  await writeFile(statePath, JSON.stringify({ ...present, denyStackRead: true }))
+  await writeFile(targetPath, JSON.stringify(prepared.target))
+  await guard('stack-read-denied', () => run(), 'AccessDeniedException')
+  await writeFile(statePath, JSON.stringify({ ...present, bootstrapStacks: [] }))
+  await guard('orphan-service', () => run(), 'INSTALL_WEB_SERVICE_OCCUPIED')
+  await writeFile(statePath, JSON.stringify({ ...present, bootstrapStacks: [], webService: undefined, webClusterPresent: true }))
+  await guard('orphan-task', () => run(), 'INSTALL_WEB_SERVICE_OCCUPIED')
+})
+
+test('Stripe phase 2 CLI prepares fixed test/live secrets, resumes creation and rotates each purpose separately', { timeout: 180_000 }, async t => {
+  const io = await scene(t)
+  for (const [key, mode] of [['sandbox', 'test'], ['second', 'live']]) {
+    await t.test(`${mode} preparation`, async () => {
+      const folder = join(dirname(io.statePath), `stripe-${mode}`)
+      await mkdir(folder)
+      const targetPath = join(folder, 'target.json'), providerPath = join(folder, 'provider-state.json')
+      const target = structuredClone(io.names[key])
+      target.stripe = { enabled: true, mode, publishableKey: `pk_${mode}_synthetic_public` }
+      Object.assign(target.edge, { hostedZoneId: null, certificateArn: null })
+      target.rds.ca.sha256 = null
+      Object.assign(target.rds.ca.pin, { arn: null, versionId: null })
+      const read = async file => JSON.parse(await readFile(file, 'utf8'))
+      const saveProvider = value => writeFile(providerPath, JSON.stringify(value))
+      await writeFile(targetPath, JSON.stringify(target))
+      await saveProvider(newMockState({ missingBase: ['webExecutionRole'] }))
+      const run = (...args) => io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, ...args)
+      const preview = await run()
+      assert.equal(preview.stripe.costs.newSecrets, 2)
+      assert.equal(preview.stripe.mode, mode)
+      assert.equal(preview.stripe.webhookUrl, `https://${target.edge.domain}/api/stripe/webhook`)
+      assert.equal(preview.stripe.dashboardEvents.length, 5)
+      const apply = (...options) => run(...options, '--apply', '--approve', preview.approval)
+      const stop = async (operation, code) => assert.rejects(operation, error =>
+        String(error.stderr + error.stdout).includes(code) && !/(?:[rs]k_(?:test|live)_synthetic_|whsec_synthetic_)/.test(error.stderr + error.stdout))
+      if (mode === 'test') {
+        const fresh = await read(providerPath)
+        await saveProvider({ ...fresh, stripeInputFailure: true })
+        await stop(apply(), 'STRIPE_PRIVATE_INPUT_CANCELLED')
+        assert.deepEqual((await read(providerPath)).writes, [])
+        await saveProvider({ ...fresh, stripeWrongMode: true })
+        await stop(apply(), 'STRIPE_PRIVATE_INPUT_INVALID')
+        assert.deepEqual((await read(providerPath)).writes, [])
+        await saveProvider({ ...fresh, stripeWriteFailure: 'webhookSecret' })
+        await stop(apply(), 'STRIPE_SECRET_WRITE_UNCONFIRMED')
+        assert.equal((await read(providerPath)).writes.filter(row => row === 'stripe:create-secret').length, 1)
+      }
+      assert.equal((await apply()).outcome, 'FOUNDATION_PREPARE_READY')
+      const prepared = await read(targetPath)
+      const provider = await read(providerPath)
+      const ownedPins = platformStripePins(readPermanentTarget(prepared))
+      assert.equal(ownedPins.length, 2)
+      assert.notEqual(ownedPins[0].arn, ownedPins[1].arn)
+      for (const pin of ownedPins) {
+        assert.match(pin.versionId, /^[a-f0-9]{64}$/)
+        const secret = Object.values(provider.stripeSecrets).find(row => row.ARN === pin.arn)
+        assert.deepEqual(Object.keys(secret.versions[pin.versionId]), [pin.jsonKey])
+      }
+      assert.equal(provider.writes.filter(row => row === 'stripe:create-secret').length, 2)
+      assert.equal((await apply()).outcome, 'FOUNDATION_PREPARE_ALREADY_READY')
+      assert.deepEqual((await read(providerPath)).writes, provider.writes)
+      const next = await run()
+      assert.equal(next.stripe.costs.newSecrets, 0)
+      assert.equal(next.stripe.costs.reusedSecrets, 2)
+      if (mode === 'test') {
+        for (const arn of [prepared.stripe.secretKey.arn.replace(prepared.account, '111122223333'),
+          prepared.stripe.secretKey.arn.replace(prepared.region, 'us-west-2')]) {
+          await writeFile(targetPath, JSON.stringify({ ...prepared, stripe: { ...prepared.stripe,
+            secretKey: { ...prepared.stripe.secretKey, arn } } }))
+          await stop(run(), 'stripe.secretKey')
+          assert.deepEqual((await read(providerPath)).writes, provider.writes)
+        }
+        await writeFile(targetPath, JSON.stringify(prepared))
+        const otherEnvironment = await read(providerPath)
+        const api = Object.values(otherEnvironment.stripeSecrets).find(row => row.ARN === prepared.stripe.secretKey.arn)
+        api.Tags.find(row => row.Key === 'techlong:foundation-owner').Value = 'different-environment'
+        await saveProvider(otherEnvironment)
+        await stop(run(), 'STRIPE_SECRET_BINDING_CHANGED')
+        assert.deepEqual((await read(providerPath)).writes, provider.writes)
+        await saveProvider(provider)
+        for (const [field, other, option] of [['secretKey', 'webhookSecret', '--rotate-stripe-api'],
+          ['webhookSecret', 'secretKey', '--rotate-stripe-webhook']]) {
+          const before = await read(targetPath)
+          const rotation = await run(option)
+          assert.equal(rotation.stripe.entries[field].disposition, 'rotate')
+          assert.equal(rotation.stripe.entries[other].disposition, 'reuse')
+          assert.deepEqual([rotation.stripe.costs.newSecrets, rotation.stripe.costs.newSecretVersions], [0, 1])
+          const failed = await read(providerPath)
+          await saveProvider({ ...failed, stripeWriteFailure: rotation.stripe.entries[field].name, stripeInputGeneration: field })
+          const rotate = () => run(option, '--apply', '--approve', rotation.approval)
+          await stop(rotate(), 'STRIPE_SECRET_WRITE_UNCONFIRMED')
+          assert.deepEqual(await read(targetPath), before)
+          assert.deepEqual((await read(providerPath)).writes, failed.writes)
+          assert.equal((await rotate()).outcome, 'FOUNDATION_PREPARE_READY')
+          const after = await read(targetPath)
+          assert.deepEqual(after.stripe[other], before.stripe[other])
+          assert.deepEqual(after.stripe.previous[field], before.stripe[field])
+          assert.equal(after.stripe[field].arn, before.stripe[field].arn)
+          assert.notEqual(after.stripe[field].versionId, before.stripe[field].versionId)
+          assert.deepEqual(after.control, before.control)
+          assert.deepEqual(after.rds, before.rds)
+          const state = await read(providerPath)
+          const iamDocument = state.basePolicies[prepared.roles.webExecution.split('/').at(-1)].TechlongPlatformFoundation
+          const statements = iamDocument.Statement
+          assert.ok(statements.some(row => row.Action === 'secretsmanager:GetSecretValue' && row.Resource === after.stripe[field].arn &&
+            [before.stripe[field].versionId, after.stripe[field].versionId].every(version =>
+              row.Condition.StringEquals['secretsmanager:VersionId'].includes(version))))
+          assert.equal((await rotate()).outcome, 'FOUNDATION_PREPARE_ALREADY_READY')
+          assert.deepEqual((await read(providerPath)).writes, state.writes)
+          const rollback = { ...after, stripe: { ...after.stripe, [field]: before.stripe[field],
+            previous: { ...after.stripe.previous, [field]: after.stripe[field] } } }
+          await writeFile(targetPath, JSON.stringify(rollback))
+          const rollbackPlan = await run()
+          assert.equal(rollbackPlan.stripe.entries[field].versionId, before.stripe[field].versionId)
+          assert.equal((await run('--apply', '--approve', rollbackPlan.approval)).outcome, 'FOUNDATION_PREPARE_ALREADY_READY')
+          assert.deepEqual((await read(providerPath)).writes, state.writes)
+        }
+      }
+      const state = await read(providerPath)
+      for (const filename of ['target.json', 'foundation-prepare.plan.json', 'foundation-prepare.receipt.json']) {
+        assert.doesNotMatch(await readFile(join(folder, filename), 'utf8'), /(?:[rs]k_(?:test|live)_synthetic_|whsec_synthetic_)/)
+      }
+      const { loadDeleteMaterials } = await import('../ops/platform-hosting-deploy-v1/platform-delete-materials.mjs')
+      const [api, webhook] = mode === 'test' ? ['stripeApiTest', 'stripeWebhookTest'] : ['stripeApiLive', 'stripeWebhookLive']
+      const owned = await loadDeleteMaterials(folder)
+      assert.deepEqual([owned.materials.created[api], owned.materials.created[webhook]], [preview.approval, preview.approval])
+      const receiptPath = join(folder, 'foundation-prepare.receipt.json')
+      const receipt = await read(receiptPath)
+      await writeFile(receiptPath, JSON.stringify({ ...receipt, resources: { ...receipt.resources,
+        [webhook]: { ...receipt.resources[webhook], ownership: 'shared' } } }))
+      const mixed = await loadDeleteMaterials(folder)
+      assert.equal(mixed.materials.created[api], preview.approval)
+      assert.equal(mixed.materials.created[webhook], undefined)
+      t.diagnostic(`${mode} Stripe Secret creates=2; versions=${state.writes.filter(row => row === 'stripe:put-version').length}`)
+    })
+  }
+})
+
+test('Stripe phase 2 CLI publishes standalone Stripe, checks status and blocks shutdown until payments drain', { timeout: 600_000 }, async t => {
+  const io = await scene(t)
+  const key = 'sandbox'
+  const target = io.names[key], platform = io.byName(key)
+  delete target.control
+  target.stripe = { enabled: true, mode: 'test', publishableKey: 'pk_test_standalone_synthetic' }
+  const installed = await installFoundation(io, key, true)
+  io.names[key] = installed.normal
+  const { normal, controlConfig } = await initializePreparedControl(io, key, installed)
+  const folder = dirname(controlConfig)
+  const config = join(folder, 'deploy-web-standalone.json')
+  await io.runNpm(folder, 'foundation:config', '--web', '--out', config)
+  assert.equal((await io.stripeStatusNpm(folder)).issues[0].code, 'STRIPE_WEB_NOT_DEPLOYED')
+  const plan = await io.plan(deploy, config)
+  const initialWeb = await io.apply(deploy, config, plan)
+  assert.equal(initialWeb.outcome, 'DEPLOYED')
+  const status = await io.stripeStatusNpm(folder)
+  assert.deepEqual([status.web, status.payments, status.renewals, status.firstPurchase, status.opening, status.paymentMigration],
+    ['VERIFIED', 'READY', 'READY', 'BLOCKED', 'DISABLED', '0029'])
+  const platformState = state => state.environments[platform]
+  const running = await io.read()
+  const container = platformState(running).stacks.platform.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+  const variables = Object.fromEntries(container.Environment.map(({ Name, Value }) => [Name, Value]))
+  const configFor = async (name, stripe) => {
+    const file = join(folder, `${name}.json`)
+    await writeFile(join(folder, 'target.json'), JSON.stringify({ ...normal, stripe }))
+    await io.runNpm(folder, 'foundation:config', '--out', file)
+    return file
+  }
+  const previousHistory = await readFile(join(folder, 'history/current.json'))
+  const preparationState = join(folder, 'provider-state.json')
+  const initialPreparation = await readFile(preparationState)
+  const modeledPreparation = JSON.parse(initialPreparation)
+  seedDeployedPreparationInventory(modeledPreparation, platformState(running), normal,
+    plan.manifest.details.environment.rdsEncryptionKeyArn, initialWeb.runtime)
+  assert.deepEqual(deployedStripe(modeledPreparation.webDefinition.containerDefinitions[0]), deployedStripe(container, true))
+  modeledPreparation.stripeSecrets = platformState(running).stripeSecrets
+  await writeFile(preparationState, JSON.stringify(modeledPreparation))
+  const runPrepare = (...args) => io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, ...args)
+  const checkRejected = async (stripe, code) => {
+    await writeFile(join(folder, 'target.json'), JSON.stringify({ ...normal, stripe }))
+    await assert.rejects(runPrepare(), error => (error.stdout + error.stderr).includes(code))
+    const provider = JSON.parse(await readFile(preparationState))
+    assert.deepEqual(provider.writes, modeledPreparation.writes)
+    assert.deepEqual(writes(await io.read()), writes(running))
+    assert.deepEqual(await readFile(join(folder, 'history/current.json')), previousHistory)
+  }
+  await checkRejected(undefined, 'STRIPE_ACTIVE_CONFIGURATION_REMOVED')
+  await checkRejected({ enabled: true, mode: 'live', publishableKey: 'pk_live_stripe_audit' }, 'STRIPE_ACTIVE_MODE_CHANGE_REQUIRES_DRAIN')
+  await checkRejected({ enabled: false }, 'STRIPE_CLOSE_REQUIRES_DRAIN_EVIDENCE')
+  await writeFile(join(folder, 'target.json'), JSON.stringify({ ...normal, stripe: {
+    enabled: true, mode: 'test', publishableKey: normal.stripe.publishableKey,
+  } }))
+  const reuse = await runPrepare()
+  assert.deepEqual([reuse.stripe.costs.newSecrets, reuse.stripe.costs.newSecretVersions], [0, 0])
+  const providerAfterPreview = JSON.parse(await readFile(preparationState))
+  providerAfterPreview.webDefinition.containerDefinitions[0].environment = providerAfterPreview.webDefinition.containerDefinitions[0].environment
+    .map(row => row.name === 'TECHLONG_PLATFORM_STRIPE_MODE' ? { ...row, value: 'live' } : row)
+  await writeFile(preparationState, JSON.stringify(providerAfterPreview))
+  await assert.rejects(runPrepare('--apply', '--approve', reuse.approval),
+    error => (error.stdout + error.stderr).includes('STRIPE_RUNNING_TASK_UNCONFIRMED'))
+  for (const [drift, code, change] of [
+    ['public-key', 'STRIPE_RUNNING_TASK_UNCONFIRMED', state => {
+      const key = state.webDefinition.containerDefinitions[0].environment.find(row => row.name === 'STRIPE_PUBLISHABLE_KEY')
+      key.value = 'pk_test_synthetic_unapproved'
+    }],
+    ['running-revision', 'STRIPE_RUNNING_TASK_BINDING', state => {
+      state.webTask.taskDefinitionArn = state.webTask.taskDefinitionArn.replace(/:\d+$/, ':901')
+    }],
+  ]) {
+    const state = structuredClone(modeledPreparation)
+    change(state)
+    await writeFile(preparationState, JSON.stringify(state))
+    await assert.rejects(runPrepare(), error => (error.stdout + error.stderr).includes(code))
+    await assert.rejects(runPrepare('--apply', '--approve', reuse.approval), error => (error.stdout + error.stderr).includes(code))
+    assert.deepEqual(JSON.parse(await readFile(preparationState)).writes, modeledPreparation.writes)
+    t.diagnostic(`A04/A05 rejected ${drift} in preview and apply; writes=0`)
+  }
+  assert.deepEqual(JSON.parse(await readFile(preparationState)).writes, modeledPreparation.writes)
+  assert.deepEqual(await readFile(join(folder, 'history/current.json')), previousHistory)
+  await writeFile(preparationState, initialPreparation)
+  t.diagnostic('A01/A02/A05 rejected removal, mode switching and post-preview task drift; writes=0; both unfilled pins reused')
+  const wrongVersion = { ...normal.stripe, secretKey: { ...normal.stripe.secretKey, versionId: 'f'.repeat(64) } }
+  await configFor('stripe-wrong-version', wrongVersion)
+  assert.equal((await io.stripeStatusNpm(folder)).issues[0].code, 'STRIPE_SECRET_BINDING_CHANGED')
+  const kmsKeyArn = `arn:aws:kms:${normal.region}:${normal.account}:key/${snapshotId(91)}`
+  const apiArn = normal.stripe.secretKey.arn
+  const apiName = Object.values(platformState(running).stripeSecrets).find(row => row.ARN === apiArn).Name
+  const encrypted = await io.read()
+  platformState(encrypted).stripeSecrets[apiName].KmsKeyId = kmsKeyArn
+  await io.save(encrypted)
+  await configFor('stripe-missing-kms', { ...normal.stripe, secretKey: { ...normal.stripe.secretKey, kmsKeyArn } })
+  assert.match((await io.stripeStatusNpm(folder)).issues[0].code, /KMS|SECRET_VERSION/)
+  const restored = await io.read()
+  delete platformState(restored).stripeSecrets[apiName].KmsKeyId
+  await io.save(restored)
+  const preparationFile = join(folder, 'foundation-prepare.receipt.json')
+  const previousPreparation = await readFile(preparationFile, 'utf8')
+  function verifyCandidateFault(fault) {
+    const bindings = { ...variables, ...resolvePortableWebTaskSecrets({ providerLedgerPath: io.statePath,
+      foundationStackName: platform, secretBindings: container.Secrets }), AWS_EXECUTION_ENV: 'AWS_ECS_FARGATE',
+    ECS_CONTAINER_METADATA_URI_V4: 'http://169.254.170.2/v4/rollout-fixture' }
+    if (fault === 'startup') {
+      assert.throws(() => serverOptions([], { ...bindings, PORT: '1' }), /PLATFORM_HOSTING_PORT/)
+      return 'PLATFORM_HOSTING_PORT'
+    }
+    if (fault === 'configuration') {
+      const invalid = readPlatformStripe({ ...bindings, STRIPE_PUBLISHABLE_KEY: 'pk_live_synthetic_wrong_mode' })
+      assert.deepEqual(invalid, { status: 'invalid', reason: 'STRIPE_PUBLISHABLE_KEY_INVALID' })
+      return invalid.reason
+    }
+    if (fault === 'secret-read') {
+      const secrets = container.Secrets.map(row => row.Name !== 'STRIPE_SECRET_KEY' ? row :
+        { ...row, ValueFrom: row.ValueFrom.replace(/:[^:]+$/, ':' + '0'.repeat(64)) })
+      assert.throws(() => resolvePortableWebTaskSecrets({ providerLedgerPath: io.statePath,
+        foundationStackName: platform, secretBindings: secrets }), /resolve the exact simulated Secret version/)
+      return 'ECS_SECRET_VERSION_UNAVAILABLE'
+    }
+    if (fault === 'database') {
+      const connection = createRdsPostgresDatabase({ async query() {
+        throw Object.assign(Error('synthetic control read timeout'), { code: 'ETIMEDOUT' })
+      } })
+      return assert.rejects(connection.prepare('SELECT id FROM subscriptions').all(), { code: 'ETIMEDOUT' }).then(() => 'ETIMEDOUT')
+    }
+    return fault === 'alb-health' ? 'Target.FailedHealthChecks' : null
+  }
+  for (const [field, label, fault] of [
+    ['secretKey', 'api', 'secret-read'], ['webhookSecret', 'webhook', 'alb-health'],
+    ['secretKey', 'startup', 'startup'], ['secretKey', 'configuration', 'configuration'], ['secretKey', 'database', 'database'],
+    ['secretKey', 'other-revision', 'other-revision'],
+  ]) {
+    const faultCode = await verifyCandidateFault(fault)
+    const readiness = ['configuration', 'database'].includes(fault) && await observeWebReadiness({ ...readinessEnvironment(),
+      ...(fault === 'configuration' && { STRIPE_PUBLISHABLE_KEY: 'pk_live_synthetic_wrong_mode' }) },
+    fault === 'database' ? 'timeout' : undefined)
+    if (readiness) assert.deepEqual([readiness.status, readiness.readiness], [503, null])
+    const before = await io.read()
+    const simulated = platformState(before)
+    simulated.observeWebRollout = fault
+    simulated.webRolloutFaultCode = faultCode
+    if (readiness) simulated.webRolloutReadiness = readiness
+    const prior = normal.stripe[field]
+    const secret = Object.values(simulated.stripeSecrets).find(row => row.ARN === prior.arn)
+    const candidate = { ...prior, versionId: hash(['rotation rollback', label]) }
+    secret.VersionIdsToStages[candidate.versionId] = ['candidate']
+    secret.versions[candidate.versionId] = { [prior.jsonKey]: field === 'secretKey' ? 'rk_test_candidate_api_key' : 'whsec_candidate_webhook' }
+    const policy = renderFoundationWebExecutionPolicy({ account: normal.account, region: normal.region, repository: normal.repository,
+      secrets: [...Object.values(normal.control.logins), ...platformStripePins(readPermanentTarget(normal)), candidate, normal.rds.ca.pin],
+      versionOverlap: [prior.arn] })
+    const roles = simulated.foundationBase.policies
+    const roleName = normal.roles.webExecution.split('/').at(-1)
+    const policyBefore = roles[roleName].TechlongPlatformFoundation
+    roles[roleName].TechlongPlatformFoundation = policy
+    await io.save(before)
+    // The preparation CLI's rotation and policy writes are tested separately.
+    // Model their matching receipt before exercising a failed Web publication.
+    const prepared = JSON.parse(previousPreparation)
+    Object.assign(prepared.foundationResources.webExecutionRole, { currentPolicy: policy, policySha256: hash(policy) })
+    await writeFile(preparationFile, JSON.stringify(prepared))
+    const staged = await configFor(`stripe-rotation-${label}`, { ...normal.stripe, [field]: candidate, previous: { [field]: prior } })
+    const proposed = await io.plan(deploy, staged)
+    await io.fault(key, 'web-rollback')
+    const rejected = await io.apply(deploy, staged, proposed, 2)
+    assert.equal(rejected.outcome, 'ROLLED_BACK')
+    assert.deepEqual(await readFile(join(folder, 'history/current.json')), previousHistory)
+    assert.equal(rejected.rolloutReadback.length, fault === 'other-revision' ? 1 : 2)
+    assert.ok(rejected.rolloutReadback.every(rows => rows.some(row => row.revision === 'previous' && row.ready)))
+    assert.ok(rejected.rolloutReadback.every(rows => rows.every(row => row.revision !== 'candidate' || !row.ready)))
+    if (fault === 'other-revision') {
+      assert.equal(rejected.code, 'PLATFORM_PERMANENT_WEB_ROLLOUT_CANDIDATE_UNCONFIRMED')
+      t.diagnostic('A11 healthy same-image revision outside the approved change-set rejected; no ready candidate or accepted history')
+    } else {
+      const attempted = rejected.rolloutReadback[1].find(row => row.revision === 'candidate')
+      assert.deepEqual([attempted.state, attempted.health, attempted.targetHealth], ({
+        startup: ['STOPPED', 'UNKNOWN', 'initial'], 'secret-read': ['STOPPED', 'UNKNOWN', 'initial'],
+        configuration: ['RUNNING', 'UNHEALTHY', 'initial'], database: ['RUNNING', 'UNHEALTHY', 'initial'],
+        'alb-health': ['RUNNING', 'HEALTHY', 'unhealthy'],
+      })[fault])
+    }
+    const observed = await io.read()
+    const afterRollback = platformState(observed)
+    if (faultCode) assert.equal(afterRollback.lastWebRolloutFailure, faultCode)
+    delete afterRollback.observeWebRollout
+    delete afterRollback.webRolloutFaultCode
+    delete afterRollback.webRolloutReadiness
+    delete afterRollback.lastWebRolloutFailure
+    assert.deepEqual(afterRollback.stacks.platform.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0].Secrets, container.Secrets)
+    assert.deepEqual(afterRollback.foundationBase.policies[roleName].TechlongPlatformFoundation, policy)
+    afterRollback.foundationBase.policies[roleName].TechlongPlatformFoundation = policyBefore
+    await io.save(observed)
+    await io.fault(key, undefined)
+    await writeFile(preparationFile, previousPreparation)
+    if (fault !== 'other-revision') t.diagnostic(`A12 ${fault} ${faultCode} candidate Web publication rolled back to both original pinned versions${readiness ? ` real-health-http=${readiness.status}` : ''}`)
+  }
+  const disabled = await configFor('stripe-direct-close', { enabled: false })
+  const close = await io.plan(deploy, disabled, 2)
+  assert.match(JSON.stringify(close), /STRIPE_CLOSE_REQUIRES_DRAIN_EVIDENCE/)
+  const beforeDrain = await io.read()
+  assert.ok(writes(beforeDrain).every(row => row.entry !== 'delete'))
+  const draining = await configFor('stripe-draining', { ...normal.stripe, draining: true })
+  platformState(beforeDrain).observeWebRollout = true
+  await io.save(beforeDrain)
+  const drainingPlan = await io.plan(deploy, draining)
+  assert.deepEqual(drainingPlan.manifest.details.web.target.Resources.Service.Properties.DeploymentConfiguration,
+    { MinimumHealthyPercent: 100, MaximumPercent: 200, DeploymentCircuitBreaker: { Enable: true, Rollback: true } })
+  const rolling = await io.apply(deploy, draining, drainingPlan)
+  assert.equal(rolling.outcome, 'DEPLOYED')
+  assert.deepEqual(rolling.rolloutReadback.map(rows => rows.map(row => [row.revision, row.state, row.targetHealth, row.ready])), [
+    [['previous', 'RUNNING', 'healthy', true], ['candidate', 'PENDING', 'initial', false]],
+    [['previous', 'RUNNING', 'healthy', true], ['candidate', 'RUNNING', 'initial', false]],
+    [['previous', 'RUNNING', 'healthy', true], ['candidate', 'RUNNING', 'healthy', true]],
+    [['previous', 'RUNNING', 'draining', false], ['candidate', 'RUNNING', 'healthy', true]],
+  ])
+  t.diagnostic(JSON.stringify({ rollout: rolling.rolloutReadback }))
+  assert.equal((await io.stripeStatusNpm(folder)).payments, 'DRAINING')
+  const active = await io.read()
+  const drainContainer = platformState(active).stacks.platform.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+  const drainCheckoutFlag = drainContainer.Environment.find(row => row.Name === 'TECHLONG_PLATFORM_STRIPE_ACCEPT_NEW_CHECKOUTS').Value
+  const { stdout } = await exec(process.execPath, ['--experimental-transform-types', '--test', '--test-name-pattern',
+    'S13 deployed Stripe task', 'tests/platform-stripe-independent.test.mjs'], { cwd: root, windowsHide: true, env: {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'NODE_TEST_CONTEXT')), TEST_STRIPE_STANDALONE_WEB_TASK: JSON.stringify({ region: normal.region, variables,
+      secretBindings: container.Secrets, providerLedgerPath: io.statePath, foundationStackName: platform, drainCheckoutFlag }),
+  } }).catch(error => { throw Error(error.stdout || error.stderr || error.message) })
+  assert.match(stdout, /# pass 1/)
+  t.diagnostic(stdout.split('\n').find(line => line.includes('S13 payment=')))
+  assert.equal(platformState(active).controlSim.acceptanceOrder.provider, 'manual')
+  const runCounts = async (expected = [0, 0, 0], applyReceipt = false) => {
+    const control = 'prepare-platform-control.mjs'
+    const preview = await io.plan(control, draining)
+    const result = applyReceipt ? (await io.apply(control, draining, preview)).controlReceipt.stripeDrain : preview.manifest.details.stripeDrain
+    assert.deepEqual([result.purchaseOrders, result.checkouts, result.webhooks], expected)
+    return result
+  }
+  await runCounts()
+  const legacy = await io.read()
+  platformState(legacy).controlSim.acceptanceOrder.provider = 'stripe'
+  await io.save(legacy)
+  await runCounts()
+  const pending = platformState(legacy)
+  pending.purchaseOrders = [{ id: 'ord_acceptance_similar', amount: 100, provider: 'stripe', status: 'draft' },
+    { id: 'different-order', provider: 'stripe', status: 'checkout_pending' }]
+  pending.paymentCheckouts = [{ provider: 'stripe', status: 'open' }]
+  pending.paymentEvents = [{ provider: 'stripe', status: 'pending' }, { provider: 'stripe', status: 'failed' }]
+  await io.save(legacy)
+  await runCounts([2, 1, 2])
+  const mismatch = await io.read()
+  platformState(mismatch).controlSim.acceptanceOrder.intent = 'pi_synthetic_readback_mismatch'
+  await io.save(mismatch)
+  const mismatchPlan = await io.plan('prepare-platform-control.mjs', draining, 2)
+  assert.match(JSON.stringify(mismatchPlan), /STRIPE_DRAIN_ACCEPTANCE_BINDING/)
+  Object.assign(platformState(active), { purchaseOrders: [{ provider: 'stripe', status: 'draft' }],
+    paymentCheckouts: [{ provider: 'stripe', status: 'creating' }], paymentEvents: [{ provider: 'stripe', status: 'pending' }] })
+  await io.save(active)
+  const blocked = await runCounts([1, 1, 1], true)
+  assert.deepEqual([blocked.purchaseOrders, blocked.checkouts, blocked.webhooks], [1, 1, 1])
+  const stillPending = await configFor('stripe-close-pending', { enabled: false })
+  assert.match(JSON.stringify(await io.plan(deploy, stillPending, 2)), /STRIPE_CLOSE_PAYMENTS_OUTSTANDING/)
+  const settled = await io.read()
+  Object.assign(platformState(settled), { purchaseOrders: [{ provider: 'stripe', status: 'paid' }],
+    paymentCheckouts: [{ provider: 'stripe', status: 'completed' }], paymentEvents: [{ provider: 'stripe', status: 'processed' }] })
+  await io.save(settled)
+  await writeFile(join(folder, 'target.json'), JSON.stringify({ ...normal, stripe: { ...normal.stripe, draining: true } }))
+  const fresh = await runCounts(undefined, true)
+  assert.deepEqual([fresh.purchaseOrders, fresh.checkouts, fresh.webhooks], [0, 0, 0])
+  const approved = await configFor('stripe-close-drained', { enabled: false })
+  const disabledPlan = await io.plan(deploy, approved)
+  for (const identity of [{ taskArn: null, taskDefinitionArn: null }, { taskArn: fresh.taskArn.replace(/[^/]+$/, 'f'.repeat(32)) },
+    { taskDefinitionArn: fresh.taskDefinitionArn.replace(/:\d+$/, ':901') }]) {
+    const wrong = await io.read()
+    platformState(wrong).stripeDrainHttpIdentity = identity
+    await io.save(wrong)
+    const rejected = await io.apply(deploy, approved, disabledPlan, 2)
+    assert.match(JSON.stringify(rejected), /STRIPE_DRAIN_LIVE_READBACK/)
+    assert.deepEqual(writes(await io.read()), writes(wrong))
+  }
+  t.diagnostic('A09/S16 HTTP 0/0/0 missing task, different task and different revision rejected; writes=0')
+  const disabledContainer = disabledPlan.manifest.details.web.target.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+  assert.ok(disabledContainer.Environment.some(row => row.Name === 'TECHLONG_PLATFORM_STRIPE_ENABLED' && row.Value === 'false'))
+  assert.ok(disabledContainer.Secrets.every(row => !['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'].includes(row.Name)))
+  const late = await io.read()
+  delete platformState(late).stripeDrainHttpIdentity
+  platformState(late).paymentEvents.push({ provider: 'stripe', status: 'pending' })
+  await io.save(late)
+  const refusedAfterPreview = await io.apply(deploy, approved, disabledPlan, 2)
+  assert.match(JSON.stringify(refusedAfterPreview), /STRIPE_CLOSE_PAYMENTS_OUTSTANDING/)
+  assert.deepEqual(writes(await io.read()), writes(late))
+  const cleared = await io.read()
+  platformState(cleared).paymentEvents.at(-1).status = 'processed'
+  await io.save(cleared)
+  assert.equal((await io.apply(deploy, approved, disabledPlan)).outcome, 'DEPLOYED')
+  const after = await io.read()
+  assert.equal((await io.stripeStatusNpm(folder)).web, 'VERIFIED')
+  assert.deepEqual(platformState(after).stripeSecrets, platformState(beforeDrain).stripeSecrets)
+  assert.deepEqual(platformState(after).datasets, platformState(running).datasets)
+  assert.equal(after.calls.filter(row => row.entry === 'delete').length, 0)
+  t.diagnostic('S16 rejected direct close and outstanding counts 1/1/1; close with 0/0/0 retained both Secrets and data')
+})
+
+test('Stripe phase 2 CLI publishes automatic opening with Stripe explicitly disabled', { timeout: 160_000 }, async t => {
+  const io = await scene(t)
+  const key = 'second'
+  const target = await withPortableTenantRelease(openingTarget(io.names[key], true))
+  delete target.firstOpen.stripe
+  delete target.control
+  target.firstOpen.installation.tenantPayment = { mode: 'tenant-authorized' }
+  target.stripe = { enabled: false }
+  io.names[key] = target
+  const installed = await installFoundation(io, key, true)
+  io.names[key] = installed.normal
+  const { normal, controlConfig, receipt } = await initializePreparedControl(io, key, installed)
+  await installSimulatedOpeningIam(io, key, normal, receipt.deploymentEnvironment.firstOpenEnvironment)
+  const folder = dirname(controlConfig)
+  const file = join(folder, 'deploy-web-opening-only.json')
+  await io.runNpm(folder, 'foundation:config', '--web', '--out', file)
+  const plan = await io.plan(deploy, file)
+  const task = plan.manifest.details.web.target.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+  const variables = Object.fromEntries(task.Environment.map(({ Name, Value }) => [Name, Value]))
+  assert.equal(variables.TECHLONG_PLATFORM_STRIPE_ENABLED, 'false')
+  assert.equal(variables.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED, 'true')
+  assert.equal(variables.TECHLONG_PLATFORM_FIRST_PURCHASE, undefined)
+  assert.ok(!task.Secrets.some(({ Name }) => /^STRIPE_/.test(Name)))
+  assert.equal((await io.apply(deploy, file, plan)).outcome, 'DEPLOYED')
+  const state = await io.read()
+  const prepared = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
+  assert.equal(prepared.writes.filter(action => action.startsWith('stripe:')).length, 0)
+  assert.deepEqual(state.environments[io.byName(key)].stripeSecrets ?? {}, {})
 })
 
 test('four-input bootstrap reaches deploy plan before any image is published', async t => {
@@ -907,6 +1786,221 @@ test('recover-acceptance resumes the exact pending Web plan without publishing W
   await io.save(clean)
   assert.equal((await io.importNpm(folder)).outcome, 'CONTROL_IMPORT_PLAN')
   t.diagnostic('Same approval and lock; one session-only SQL commit; one read-only ambiguous-result recovery; failed HTTP retained lock; zero Web writes; import preview could acquire after acceptance.')
+})
+
+test('Stripe S21–S32 incrementally upgrades a recovered legacy Web deployment with immutable local receipts', { timeout: 480_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t, { region: 'ca-central-1', domain: 'console.legacy-upgrade.example.org',
+    tenantDomain: 'legacy-upgrade.example.org' })
+  const path = name => join(folder, name)
+  const read = async name => JSON.parse(await readFile(path(name), 'utf8'))
+  const save = (name, value) => writeFile(path(name), JSON.stringify(value, null, 2) + '\n')
+  const runPrepare = (...args) => io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, ...args)
+  const history = () => io.run(deploy, ['history', folder])
+  const webPlan = config => io.run(deploy, ['plan', '--config', config, '--offline-adapter', adapter, '--out', path('web.plan.json')])
+    .then(result => ({ ...result, out: result.output }))
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const initial = (await io.runNpm(folder, 'foundation:config', '--web')).output
+  const first = await webPlan(initial)
+  assert.equal(first.manifest.details.deploymentMode, 'INSTALL')
+  const published = await io.apply(deploy, initial, first)
+  const local = await read('deploy-web.json')
+  const savedReadiness = { ...local.controlReceipt, evidence: {
+    databaseSwitchSha256: local.controlReceipt.evidence.databaseSwitchSha256,
+    migration0014ReadbackSha256: local.controlReceipt.evidence.migration0014ReadbackSha256,
+    secretBindingsSha256: local.controlReceipt.evidence.secretBindingsSha256,
+  } }
+  const legacy = { ...local, controlReceipt: savedReadiness }
+  first.manifest.configSha256 = hash(legacy)
+  first.manifest.details.binding.receiptSha256 = hash(savedReadiness)
+  delete first.manifest.details.deploymentMode
+  delete first.manifest.details.resources
+  const originalApproval = hash(first.manifest)
+  const originalResult = `evidence/${originalApproval}-web-acceptance-recovered.json`
+  await rename(path('history'), join(dirname(folder), 'test-bootstrap-history'))
+  await save('deploy-web.json', legacy)
+  await save('web.plan.json', first.manifest)
+  await save('control-readiness.json', savedReadiness)
+  await save(originalResult, { ok: true, outcome: 'WEB_ACCEPTANCE_RECOVERED', approval: originalApproval,
+    runtime: published.runtime, website: published.website, webWrites: 0, lockReleased: true })
+  const archived = ['deploy.json', 'deploy-control.json', 'deploy-web.json', 'web.plan.json', 'control-readiness.json', originalResult]
+  const oldBytes = Object.fromEntries(await Promise.all(archived.map(async name => [name, await readFile(path(name))])))
+  const state = await io.read()
+  const instance = current(state)
+  const provider = await read('provider-state.json')
+  seedDeployedPreparationInventory(provider, instance, local.target, first.manifest.details.environment.rdsEncryptionKeyArn, published.runtime)
+  instance.controlSim.ledger = instance.controlSim.ledger.filter(row => Number(row.filename.slice(0, 4)) <= 14)
+  instance.controlSim.stripeIndex = 'legacy'
+  for (const key of Object.keys(instance.controlSim).filter(name => /^stripe.*Acl$/.test(name))) delete instance.controlSim[key]
+  instance.controlSim.businessTables = controlHistory()
+  const originalLedger = structuredClone(instance.controlSim.ledger)
+  const dbWritesBefore = instance.controlSim.writes
+  await io.save(state)
+  await save('provider-state.json', provider)
+  const originalTarget = await read('target.json')
+  await save('target.json', { ...originalTarget, stripe: { enabled: true, mode: 'test', publishableKey: 'pk_test_incremental_synthetic' } })
+  const preparation = await runPrepare().catch(error => {
+    const output = JSON.parse(error.stdout || '{}')
+    throw Error(JSON.stringify(output.issues ?? { code: output.code, step: output.step, stderr: error.stderr }))
+  })
+  assert.deepEqual(preparation.issues, [])
+  assert.equal(preparation.stripe.costs.newSecrets, 2)
+  const baseline = (await history()).accepted[0]
+  assert.equal(baseline.approval, originalApproval)
+  assert.equal(baseline.evidenceKind, 'legacy-recovered-web')
+  for (const [name, ref] of Object.entries(baseline.files)) {
+    const bytes = await readFile(path('history/' + ref.file))
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), ref.sha256)
+    if (oldBytes[name]) assert.deepEqual(bytes, oldBytes[name])
+  }
+  assert.equal((await read('history/' + baseline.files['target.json'].file)).stripe, undefined)
+  await save('provider-state.json', { ...await read('provider-state.json'), stripeWriteFailure: 'webhookSecret' })
+  await assert.rejects(runPrepare('--apply', '--approve', preparation.approval), /STRIPE_SECRET_WRITE_UNCONFIRMED/)
+  assert.equal((await history()).current, baseline.version)
+  const partial = await read('provider-state.json')
+  assert.equal(partial.writes.filter(row => row === 'stripe:create-secret').length, 1)
+  await save('provider-state.json', { ...partial, stripeWriteFailure: undefined, loseOnce: 'iam:put-role-policy' })
+  await assert.rejects(runPrepare('--apply', '--approve', preparation.approval), /AWS_REQUEST_UNCONFIRMED/)
+  assert.equal((await history()).current, baseline.version)
+  assert.equal((await runPrepare('--apply', '--approve', preparation.approval)).outcome, 'FOUNDATION_PREPARE_READY')
+  const prepared = await read('provider-state.json')
+  assert.deepEqual(prepared.writes.slice(provider.writes.length).sort(),
+    ['iam:put-role-policy', 'stripe:create-secret', 'stripe:create-secret'].sort())
+  const ready = await io.read()
+  current(ready).stripeSecrets = prepared.stripeSecrets
+  current(ready).foundationBase.policies = prepared.basePolicies
+  await io.save(ready)
+  const controlPlan = await io.controlNpm(folder)
+  assert.ok(Object.values(controlPlan.resources).every(row => row.disposition === 'reuse'))
+  const control = await io.controlNpm(folder, ['--apply'])
+  assert.equal(control.createdSecrets, 0)
+  assert.equal(control.policyWrites, 0)
+  const initPreview = await io.initNpm(folder)
+  const expectedMigrations = ['0025','0026','0027','0028','0029']
+  assert.deepEqual(initPreview.plan.live.ledger.slice(14).map(row => row.filename.slice(0, 4)), expectedMigrations)
+  const beforeMigration = await io.read()
+  current(beforeMigration).privateInit.loseResult = true
+  await io.save(beforeMigration)
+  const initialization = await io.initNpm(folder, ['--apply'])
+  assert.equal(initialization.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(initialization.temporaryTaskAttempts, 2)
+  const migrated = await io.read()
+  assert.deepEqual(current(migrated).controlSim.ledger.slice(0, 14), originalLedger)
+  assert.deepEqual(current(migrated).controlSim.ledger.slice(14).map(row => row.filename.slice(0, 4)), expectedMigrations)
+  assert.equal(current(migrated).controlSim.writes, dbWritesBefore + 1)
+  const upgradedTables = await inspectModeledHistory(io, await read('deploy-control.json'), local.scope)
+  const beforeHistory = controlHistoryReadback(instance.controlSim.businessTables)
+  assert.deepEqual(controlHistoryReadback(upgradedTables, instance.controlSim.businessTables), beforeHistory)
+  t.diagnostic(JSON.stringify({ historyTables: beforeHistory, appliedSql: current(migrated).controlSim.billingSql.length }))
+  assert.deepEqual(current(migrated).databases, instance.databases)
+  assert.deepEqual(current(migrated).controlFoundation.secrets, instance.controlFoundation.secrets)
+  const candidate = (await io.runNpm(folder, 'foundation:config', '--web')).output
+  assert.notEqual(candidate, initial)
+  assert.equal((await io.runNpm(folder, 'foundation:config', '--web')).output, candidate)
+  const update = await webPlan(candidate)
+  assert.equal(update.manifest.details.deploymentMode, 'UPDATE')
+  assert.deepEqual(update.manifest.details.foundation.stacks.map(row => row.action), ['noop', 'noop'])
+  assert.deepEqual(update.manifest.details.web.changes, { Service: 'Modify', TaskDefinition: 'Modify' })
+  await io.fault('bootstrap', 'web-rollback')
+  assert.equal((await io.apply(deploy, candidate, update, 2)).outcome, 'ROLLED_BACK')
+  assert.equal((await history()).current, baseline.version)
+  await io.fault('bootstrap', undefined)
+  const retry = await webPlan(candidate)
+  const beforeWeb = await io.read()
+  current(beforeWeb).fault = 'web-lost-execute-ack'
+  current(beforeWeb).webTargetUnhealthy = true
+  await io.save(beforeWeb)
+  const unconfirmed = await io.apply(deploy, candidate, retry, 2)
+  assert.equal(unconfirmed.outcome, 'RESULT_UNCONFIRMED')
+  assert.match(unconfirmed.code, /EXECUTE_ACK_LOST|REQUEST_UNCONFIRMED/)
+  assert.equal(unconfirmed.readbackCode, 'OFFLINE_OPERATOR_INTERRUPTED_BEFORE_WEB_READY')
+  assert.equal((await history()).current, baseline.version)
+  const settled = await io.read()
+  delete current(settled).fault
+  delete current(settled).webTargetUnhealthy
+  await io.save(settled)
+  const controlBytes = await readFile(path('deploy.json'))
+  const objectsBefore = new Set(await readdir(path('history/objects')))
+  await save('deploy.json', { ...await read('deploy.json'), private_key: 'synthetic-not-archivable' })
+  const partialPublication = await io.apply(deploy, candidate, retry, 2)
+  assert.equal(partialPublication.stage, 'DEPLOYMENT_HISTORY')
+  assert.equal(partialPublication.webAccepted, true)
+  assert.equal(partialPublication.code, 'DEPLOYMENT_HISTORY_PRIVATE_MATERIAL')
+  assert.equal((await history()).current, baseline.version)
+  const partialObjects = (await readdir(path('history/objects'))).filter(name => !objectsBefore.has(name))
+  assert.ok(partialObjects.length > 0)
+  const partialFiles = []
+  for (const sha256 of partialObjects) for (const name of await readdir(path(`history/objects/${sha256}`))) {
+    const file = `history/objects/${sha256}/${name}`
+    assert.equal(createHash('sha256').update(await readFile(path(file))).digest('hex'), sha256)
+    partialFiles.push({ file, sha256 })
+  }
+  await writeFile(path('deploy.json'), controlBytes)
+  const recovered = await io.apply(deploy, candidate, retry)
+  assert.equal(recovered.deploymentMode, 'RESUME')
+  assert.equal(recovered.writes, 0)
+  for (const { file, sha256 } of partialFiles) assert.equal(createHash('sha256').update(await readFile(path(file))).digest('hex'), sha256)
+  t.diagnostic(`S29 partial history objects=${partialFiles.length} valid and retained; current pointer unchanged until resume; resume writes=0`)
+  assert.equal((await io.stripeStatusNpm(folder)).payments, 'READY')
+  const active = await history()
+  assert.deepEqual(active.accepted.map(row => row.previousVersion), [baseline.version, null])
+  const businessWrites = state => writes(state).filter(row =>
+    /^(?:cloudformation:(?:create|execute|update|delete)-|iam:(?:create|put|delete)-|secretsmanager:(?:create|put|delete)-|rds:modify-|ecs:(?:register|update|delete)-)/.test(row.operation))
+  const successful = await io.read()
+  assert.deepEqual(businessWrites(successful).slice(businessWrites(beforeWeb).length).map(row => row.operation),
+    ['cloudformation:create-change-set','cloudformation:execute-change-set'])
+  const deployedContainer = current(successful).stacks.platform.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+  const { stdout: billingEvidence } = await exec(process.execPath, ['--experimental-transform-types', '--test', '--test-name-pattern',
+    'S13 deployed Stripe task', 'tests/platform-stripe-independent.test.mjs'], { cwd: root, windowsHide: true, env: {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'NODE_TEST_CONTEXT')),
+    TEST_STRIPE_STANDALONE_WEB_TASK: JSON.stringify({ region: originalTarget.region, renewals: 3,
+      variables: Object.fromEntries(deployedContainer.Environment.map(({ Name, Value }) => [Name, Value])),
+      secretBindings: deployedContainer.Secrets, providerLedgerPath: io.statePath, foundationStackName: io.byName('bootstrap'),
+      drainCheckoutFlag: 'false', controlHistory: upgradedTables }),
+  } }).catch(error => { throw Error(error.stdout || error.stderr || error.message) })
+  assert.match(billingEvidence, /# pass 1/)
+  assert.match(billingEvidence, /S13 payment=1, renewal=3, new subscriptions=0, tenant instances=0, child starts=0/)
+  t.diagnostic(billingEvidence.split('\n').find(line => line.includes('S13 payment=')))
+  const repeated = []
+  for (let run = 0; run < 2; run++) {
+    const before = await io.read()
+    const noop = await webPlan(candidate)
+    assert.equal(noop.manifest.details.deploymentMode, 'ALREADY_READY')
+    const applied = await io.apply(deploy, candidate, noop)
+    assert.equal(applied.outcome, 'ALREADY_READY')
+    assert.equal(applied.deploymentHistory.created, false)
+    const after = await io.read()
+    assert.deepEqual(businessWrites(before), businessWrites(after))
+    assert.equal(current(after).controlSim.writes, current(before).controlSim.writes)
+    repeated.push({ outcome: applied.outcome, cloudWrites: applied.writes, databaseWrites: 0, historyVersions: 0 })
+  }
+  assert.deepEqual(await history(), active)
+  const desired = await read('target.json')
+  await save('target.json', { ...desired, network: { ...desired.network, internetGatewayId: 'igw-01010101' } })
+  await assert.rejects(runPrepare(), /DEPLOYMENT_INCREMENTAL_SCOPE_CHANGED/)
+  assert.deepEqual(businessWrites(await io.read()), businessWrites(successful))
+  await save('target.json', desired)
+  for (const file of ['deploy-web.json', 'web.plan.json', originalResult]) assert.deepEqual(await readFile(path(file)), oldBytes[file])
+  const deleteOutput = await io.run(retire, ['plan', folder, '--offline-adapter', deleteMaterialsAdapter])
+  assert.equal(deleteOutput.ok, true)
+  const deletion = JSON.parse(await readFile(deleteOutput.evidence, 'utf8'))
+  const deleteConfigs = (await readdir(path('delete-runs'))).filter(name => /^materials-[a-f0-9]{64}\.json$/.test(name))
+  assert.equal(deleteConfigs.length, 1)
+  const removal = await read('delete-runs/' + deleteConfigs[0])
+  assert.equal(removal.materials.target.release.image, legacy.target.release.image)
+  assert.deepEqual(removal.materials.target.stackIds, originalTarget.stackIds)
+  assert.ok(removal.materials.stages.some(stage => stage.kind === 'web' && stage.approval === retry.sha256 &&
+    stage.receiptIds.includes(originalTarget.stackIds.platform)))
+  assert.deepEqual(Object.entries(removal.materials.created).filter(([key]) => /^stripe/.test(key)).map(([, approval]) => approval),
+    [preparation.approval, preparation.approval])
+  assert.deepEqual(deletion.details.objects.filter(row => /^prepared-foundation:stripe/.test(row.id)).map(row => [row.id, row.action]).sort(),
+    [['prepared-foundation:stripeApiTest', 'delete'], ['prepared-foundation:stripeWebhookTest', 'delete']])
+  assert.deepEqual(businessWrites(await io.read()), businessWrites(successful))
+  t.diagnostic(JSON.stringify({ legacyApproval: originalApproval, legacyFiles: baseline.files, previousLedger: 14, appendedMigrations: expectedMigrations,
+    databaseWrites: 1, preservedCustomerHistory: true, prepareWrites: prepared.writes.slice(provider.writes.length),
+    firstWebWrites: unconfirmed.writes, resumeWebWrites: recovered.writes, sameVersion: repeated, databaseAttempts: initialization.temporaryTaskAttempts,
+    webStoppedBeforeHealth: unconfirmed.outcome, deletePreview: deleteOutput.code ?? deleteOutput.ok,
+    deletionRecognizedStripe: 2, originalReceiptRetained: true, rolledBackBeforeRetry: true }))
 })
 
 test('foundation:import-data restores stopped scan output through the UTF-8 CLI without new tasks', { timeout: 320_000 }, async t => {
@@ -2309,7 +3403,8 @@ test('review 1 blocks shared routes on stack-owned Gateway endpoints before dele
   }
   const beforeApply = await io.read()
   const apply = await io.apply(retire, config, approved, 2)
-  assert.deepEqual(apply, { status: 'INCOMPLETE', code })
+  assert.deepEqual(apply, { status: 'INCOMPLETE', code, message: '部署工具未能通过当前步骤的校验。',
+    solution: '核对所报告的具体配置字段、操作或资源，并保留已批准的计划及回执。' })
   const after = await io.read()
   const writeCounts = { previews: writes(beforeApply).length - writes(before).length,
     apply: writes(after).length - writes(beforeApply).length }
@@ -2424,15 +3519,36 @@ test('control setup keeps the baseline in public and independently reads the tar
   current.ledger.pop()
   delete current.stripeSignedEventAcl
   delete current.stripeSignedPurchaseExecute
+  current.businessTables = controlHistory()
   await io.save(currentState)
   const signedEventUpgrade = await io.plan(control, config)
   assert.equal(signedEventUpgrade.manifest.details.catalog.appliedStripe, 4)
+  const raw = JSON.parse(await readFile(config, 'utf8'))
+  const { createControlAdapter } = await import('../ops/platform-hosting-deploy-v1/prepare-platform-control.mjs')
+  const baselineHistory = controlHistoryReadback(current.businessTables)
+  for (const mutation of controlHistoryFaults) {
+    currentState.environments[io.byName('second')].controlMigrationFault = mutation
+    await io.save(currentState)
+    const transport = await createOfflineTransport({ config: raw, scope: raw.scope, operation: 'control', stateFile: io.statePath })
+    const actual = await createControlAdapter({ config: raw, scope: raw.scope, request: transport.request, transport })
+    const failure = await actual.finish(signedEventUpgrade.manifest.details, (_key, _input, execute) => execute())
+    assert.equal(failure.ok, false, mutation)
+    const observed = (await io.read()).environments[io.byName('second')]
+    assert.equal(observed.controlHistoryMutationOutcome, 'rolled-back', mutation)
+    assert.equal(observed.controlSim.writes, current.writes, mutation)
+    assert.deepEqual(observed.controlSim.ledger, current.ledger, mutation)
+    assert.deepEqual(controlHistoryReadback(observed.controlSim.businessTables), baselineHistory, mutation)
+    t.diagnostic(JSON.stringify({ migrationMutation: mutation, result: failure.outcome, commits: 0, rollback: true }))
+  }
+  delete currentState.environments[io.byName('second')].controlMigrationFault
+  await io.save(currentState)
   assert.equal((await io.apply(control, config, signedEventUpgrade)).writes, 1)
   assert.equal((await io.apply(control, config, signedEventUpgrade)).writes, 0)
   const signedState = await io.read()
   const signed = signedState.environments[io.byName('second')].controlSim
   assert.deepEqual(signed.ledger, approved.manifest.details.ledger)
   assert.deepEqual([signed.user, signed.record, signed.orderWrites], [current.user, current.record, current.orderWrites])
+  assert.deepEqual(controlHistoryReadback(await inspectModeledHistory(io, raw, raw.scope), current.businessTables), baselineHistory)
   for (const [field, bad] of [['stripeSignedEventAcl', false], ['stripeSignedPurchaseExecute', false],
     ['stripeSignedWebAccess', true], ['stripeSignedPublicExecute', true]]) {
     const original = signed[field]
@@ -2911,7 +4027,7 @@ test('R01 PG16 release constraints survive formal initialization, compatible upg
   t.diagnostic('R01 PG16 named init commits=1 registrations=1, automatic-name upgrade commits=1 registrations=0, repeat commits=0, invalid constraint commits=0 readiness receipts=0')
 })
 
-async function verifyZeroOrderInstallations(t, independentStripe = false) {
+async function verifyZeroOrderInstallations(t, independentStripe = false, upgradeStripe = false, legacyOpening = false) {
   const keys = ['sandbox', 'second']
   const section8 = process.env.TEST_FIRST_OPEN_SECTION8 === '1'
   const nativeControlEnabled = process.env.TEST_FIRST_OPEN_NATIVE_CONTROL === '1'
@@ -2926,7 +4042,17 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
   const targetDigest = async file => createHash('sha256').update(await readFile(file)).digest('hex')
   const results = await Promise.all(keys.map(async key => {
     const io = await scene(t)
+    const upgrading = upgradeStripe && key === 'sandbox'
     io.names[key] = await withPortableTenantRelease(openingTarget(io.names[key], true))
+    io.names[key].rds.ca.sha256 = createHash('sha256').update(await regionalCa(io.names[key].region)).digest('hex')
+    const platformStack = io.byName(key)
+    if (independentStripe) {
+      const raw = io.names[key]
+      delete raw.firstOpen.stripe
+      delete raw.control
+      raw.stripe = upgrading ? { enabled: false } :
+        { enabled: true, mode: 'test', publishableKey: `pk_test_${raw.region.replaceAll('-', '_')}_synthetic` }
+    }
     const sandboxTestPayments = section8 && key === 'sandbox'
     if (sandboxTestPayments) {
       io.names[key].environment = 'aws-sandbox-ca-central-1'
@@ -2943,25 +4069,150 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
     io.names[key].firstOpen.installation.control.configurationSchemaSha256 = await sha256Hex(validateConfigurationSchema(
       nativeControl ? nativeControlTemplate.configurationSchema : { fields: [] }).data)
     const state = await io.read()
-    const empty = state.environments[io.byName(key)]
+    const empty = state.environments[platformStack]
     empty.datasets = []
     empty.databases = []
     await io.save(state)
-    const { normal, foundationConfig } = await installFoundation(io, key, true)
+    const installed = await installFoundation(io, key, true)
+    let { normal, foundationConfig } = installed
+    if (independentStripe) io.names[key] = structuredClone(normal)
     const control = 'prepare-platform-control.mjs'
-    const controlConfig = await io.continueMaterials(foundationConfig, normal)
-    const initialized = await io.apply(control, controlConfig, await io.plan(control, controlConfig))
-    const receipt = initialized.controlReceipt
+    let controlConfig, receipt
+    if (independentStripe) {
+      ({ normal, controlConfig, receipt } = await initializePreparedControl(io, key, installed))
+    } else {
+      controlConfig = await io.continueMaterials(foundationConfig, normal)
+      receipt = (await io.apply(control, controlConfig, await io.plan(control, controlConfig))).controlReceipt
+    }
     assert.match(receipt.evidence.firstOpenLifecycleSha256, /^[a-f0-9]{64}$/)
     assert.equal(receipt.deploymentEnvironment.kind, sandboxTestPayments ? 'aws_sandbox' : 'aws_production')
     const bound = receipt.deploymentEnvironment.firstOpenEnvironment
     await installSimulatedOpeningIam(io, key, normal, bound)
-    const config = await io.continueMaterials(controlConfig, normal, receipt)
+    let config = independentStripe ? join(dirname(controlConfig), 'deploy-web-stripe.json') : await io.continueMaterials(controlConfig, normal, receipt)
+    if (independentStripe) await io.runNpm(dirname(config), 'foundation:config', '--web', '--out', config)
     const web = await io.plan(deploy, config)
     assert.equal(web.manifest.details.foundation.action, 'noop')
     assert.equal(web.manifest.details.web.openingIam.webTask.arn, bound.webRoleArn)
-    const published = await io.apply(deploy, config, web)
+    let published = await io.apply(deploy, config, web)
+    let historicalSubscription
     assert.equal(published.outcome, 'DEPLOYED')
+    if (upgrading) {
+      const folder = dirname(config)
+      const file = name => join(folder, name)
+      const read = async name => JSON.parse(await readFile(file(name), 'utf8'))
+      const save = (name, value) => writeFile(file(name), JSON.stringify(value, null, 2) + '\n')
+      const initial = await io.read()
+      const platform = initial.environments[platformStack]
+      const work = await read('target.json')
+      const provider = await read('provider-state.json')
+      const priorTask = platform.stacks.platform.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0]
+      assert.ok(priorTask.Environment.some(row => row.Name === 'TECHLONG_FIRST_OPEN_ECS_TASK_PROTECTION'))
+      if (legacyOpening) {
+        priorTask.Environment = priorTask.Environment.filter(row =>
+          !['TECHLONG_FIRST_OPEN_ECS_TASK_PROTECTION', 'TECHLONG_PLATFORM_WEB_READINESS'].includes(row.Name))
+        priorTask.HealthCheck.Command = ['CMD','node','-e',
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(r.status!==200)process.exit(1)},()=>process.exit(1))"]
+        assert.equal(platform.stacks.platform.template.Resources.FirstOpenSharedWebTargetGroup.Properties.HealthCheckPath, '/api/health')
+      }
+      seedDeployedPreparationInventory(provider, platform, work, web.manifest.details.environment.rdsEncryptionKeyArn, published.runtime)
+      platform.controlSim.ledger = platform.controlSim.ledger.filter(row => Number(row.filename.slice(0, 4)) <= 24)
+      platform.controlSim.stripeIndex = 'legacy'
+      for (const name of Object.keys(platform.controlSim).filter(key => /^stripe.*Acl$/.test(key))) delete platform.controlSim[name]
+      platform.controlSim.businessTables = controlHistory()
+      for (const rows of Object.values(platform.controlSim.businessTables)) for (const row of rows) {
+        for (const [column, value] of Object.entries(row)) {
+          if (['id', 'workspace_id'].includes(column) && value === 'ws-manual') row[column] = 'wsp_' + 'd'.repeat(24)
+          if (['id', 'plan_id'].includes(column) && value === 'plan') row[column] = 'plan_basic'
+          if (['id', 'product_id'].includes(column) && value === 'prod') row[column] = 'prd_restaurant_order_system'
+        }
+      }
+      await save('provider-state.json', provider)
+      await save('target.json', { ...work, stripe: { enabled: true, mode: 'test', publishableKey: 'pk_test_ca_central_1_upgrade' } })
+      const preview = await io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter)
+      assert.equal(preview.stripe.costs.newSecrets, 2)
+      assert.deepEqual(preview.issues, [])
+      await io.runNpm(folder, 'foundation:prepare', '--offline-adapter', prepareAdapter, '--apply', '--approve', preview.approval)
+      const prepared = await read('provider-state.json')
+      platform.stripeSecrets = prepared.stripeSecrets
+      platform.foundationBase.policies = prepared.basePolicies
+      await io.save(initial)
+      await io.controlNpm(folder)
+      const bindings = await io.controlNpm(folder, ['--apply'])
+      assert.equal(bindings.createdSecrets, 0)
+      await io.initNpm(folder)
+      assert.equal((await io.initNpm(folder, ['--apply'])).outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+      normal = await read('target.json')
+      receipt = await read('control-readiness.json')
+      assert.deepEqual(receipt.deploymentEnvironment.firstOpenEnvironment, bound)
+      if (legacyOpening) assert.deepEqual([receipt.legacyOpeningFence?.taskDefinitionArn, receipt.legacyOpeningFence?.installed,
+        receipt.legacyOpeningFence?.idle], [published.runtime.taskDefinitionArn, true, true])
+      config = (await io.runNpm(folder, 'foundation:config', '--web')).output
+      const idle = await io.read()
+      idle.environments[platformStack].observeWebRollout = true
+      await io.save(idle)
+      if (!legacyOpening) {
+        const busy = await io.read()
+        busy.environments[platformStack].openingProtected = true
+        await io.save(busy)
+        const blocked = await io.plan(deploy, config, 2)
+        assert.match(JSON.stringify(blocked), /WEB_OPENING_IN_PROGRESS/)
+        assert.deepEqual(writes(await io.read()), writes(busy))
+        await io.save(idle)
+      }
+      const upgrade = await io.plan(deploy, config)
+      assert.equal(upgrade.manifest.details.deploymentMode, 'UPDATE')
+      assert.deepEqual(upgrade.manifest.details.foundation.stacks.map(stage => stage.action), ['noop','noop'])
+      assert.deepEqual(upgrade.manifest.details.web.changes, { Service: 'Modify', TaskDefinition: 'Modify' })
+      if (!legacyOpening) {
+        const busy = await io.read()
+        busy.environments[platformStack].openingProtected = true
+        await io.save(busy)
+        assert.match(JSON.stringify(await io.apply(deploy, config, upgrade, 2)), /WEB_OPENING_IN_PROGRESS/)
+        assert.deepEqual(writes(await io.read()), writes(busy))
+        const racing = await io.read()
+        delete racing.environments[platformStack].openingProtected
+        racing.environments[platformStack].openingArrivesOnChangeSet = true
+        await io.save(racing)
+        assert.match(JSON.stringify(await io.apply(deploy, config, upgrade, 2)), /WEB_OPENING_IN_PROGRESS/)
+        const raced = await io.read()
+        const raceWrites = writes(raced).slice(writes(racing).length).map(row => row.operation)
+        assert.deepEqual(raceWrites.filter(operation => !operation.startsWith('dynamodb:')), ['cloudformation:create-change-set'])
+        assert.deepEqual(raceWrites.filter(operation => operation.startsWith('dynamodb:')),
+          ['dynamodb:put-item', 'dynamodb:put-item', 'dynamodb:update-item'])
+        delete raced.environments[platformStack].openingArrivesOnChangeSet
+        delete raced.environments[platformStack].openingProtected
+        await io.save(raced)
+        t.diagnostic('A13 running Web opening blocked plan, apply and change-set execution; approved change set reused after release')
+      }
+      published = await io.apply(deploy, config, upgrade)
+      assert.equal(published.outcome, 'DEPLOYED')
+      assert.equal(published.rolloutReadback.length, 4)
+      assert.ok(published.rolloutReadback.every(tasks => tasks.some(row => row.ready)))
+      t.diagnostic(JSON.stringify({ region: normal.region, legacyOpeningFence: receipt.legacyOpeningFence, rollout: published.rolloutReadback }))
+      const after = (await io.read()).environments[platformStack]
+      assert.deepEqual(after.stacks.cell, platform.stacks.cell)
+      assert.deepEqual(after.controlSim.releases, platform.controlSim.releases)
+      assert.deepEqual(after.controlSim.ledger.slice(0, 24), platform.controlSim.ledger)
+      assert.deepEqual(after.controlSim.ledger.slice(24).map(row => row.filename.slice(0, 4)), ['0025','0026','0027','0028','0029'])
+      const historyConfig = await read('deploy-control.json')
+      const upgradedBilling = await inspectModeledHistory(io, historyConfig, historyConfig.scope)
+      assert.deepEqual(controlHistoryReadback(upgradedBilling, platform.controlSim.businessTables), controlHistoryReadback(platform.controlSim.businessTables))
+      if (legacyOpening) {
+        historicalSubscription = upgradedBilling.subscriptions.find(row => row.id === 'sub-manual' && row.status === 'manual_pending')
+        assert.ok(historicalSubscription)
+        assert.ok(after.controlSim.legacyOpeningTrigger)
+      }
+      assert.equal(after.controlSim.writes, platform.controlSim.writes + 1)
+      assert.deepEqual(after.controlFoundation.secrets, platform.controlFoundation.secrets)
+      assert.equal(after.dbi, platform.dbi)
+      t.diagnostic(`${normal.region} upgraded existing Web; added 0025–0029 in one commit; shared state, releases, control logins and customer records retained`)
+    }
+    if (independentStripe) {
+      const status = await io.stripeStatusNpm(dirname(config))
+      assert.deepEqual(status.issues, [])
+      assert.deepEqual([status.web, status.controlReceipt, status.payments, status.renewals, status.firstPurchase,
+        status.liveControlDatabase, status.stripeApi], ['VERIFIED', 'VERIFIED', 'READY', 'READY', 'READY', 'NOT_TESTED', 'NOT_TESTED'])
+    }
     let nativeFoundation
     if (nativeBaseline) {
       const configDoc = JSON.parse(await readFile(config, 'utf8'))
@@ -2973,7 +4224,7 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
       nativeFoundation = { platform, cell, cellOriginal }
     }
     const before = await io.read()
-    assert.equal(before.calls.filter(row => row.operation === 'cloudformation:execute-change-set').length, 3,
+    assert.equal(before.calls.filter(row => row.operation === 'cloudformation:execute-change-set').length, upgrading ? 4 : 3,
       'one platform/Cell infrastructure installation and one Web publication')
     const platform = before.environments[io.byName(key)].stacks.platform
     const task = platform.template.Resources.TaskDefinition.Properties
@@ -2995,6 +4246,8 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
       hosting: { variables, environmentKind: receipt.deploymentEnvironment.kind, secretNames: task.ContainerDefinitions[0].Secrets.map(row => row.Name),
         taskArn: published.runtime.taskArn, taskDefinitionArn: published.runtime.taskDefinitionArn,
         imageDigest: published.runtime.imageDigest, tenantRelease, section8, tenantStackParameters: controlSim.cellBinding.parameters,
+        ...(upgrading && { expectedWebPublications: 2, historicalSubscription }),
+        ...(upgradeStripe && key === 'second' && { wholePlatformRetirement: true }),
         secretBindings: task.ContainerDefinitions[0].Secrets, ...(nativeControl && { nativeControl }),
         ...(nativeBaseline && { nativeBaseline, nativeFoundation }),
         ...(verifyTenantIsolation && { isolation: { config } }),
@@ -3016,6 +4269,16 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
   for (const { io, key, config, before, bound, targetFile, targetSha256, hosting } of results) {
     assert.ok(stdout.includes(`${bound.region} reused formal deployment ${hosting.taskDefinitionArn}`))
     if (independentStripe) assert.match(stdout, new RegExp(`INDEPENDENT_STRIPE_CHAIN {"region":"${bound.region}"`))
+    if (independentStripe) {
+      const prefix = `# ${bound.region} R11 two-Web-replicas executions=1 launches=1 claims=1 `
+      const evidence = stdout.split(/\r?\n/).filter(row => row.startsWith(prefix))
+      assert.equal(evidence.length, 1, `missing or duplicated A14 for ${bound.region}`)
+      const proof = JSON.parse(evidence[0].slice(prefix.length))
+      assert.equal(new Set(proof.pids).size, 2)
+      assert.equal(new Set(proof.tasks).size, 2)
+      assert.deepEqual([proof.intents, proof.databases, proof.runtimeSecrets, proof.activations, proof.activationReadbacks], [1, 1, 1, 1, 1])
+    }
+    if (hosting.historicalSubscription) assert.ok(stdout.includes('ca-central-1 HISTORICAL_SUBSCRIPTION payment=1 duplicate=1 same-subscription=1 child-starts=0'))
     const formalTenantHandlers = webProcessEnv.TEST_TENANT_BACKEND_ROOT ? 3 : 0
     assert.ok(stdout.includes(`${bound.region} purchase-http=3 approval-snapshot=3 cross-environment-write=0 formal-tenant-handler=${formalTenantHandlers}`))
     const testPayments = section8 && key === 'sandbox'
@@ -3035,7 +4298,7 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
       assert.ok(stdout.includes(`${bound.region} ninth distinct paid order activated after 60 minutes`))
       assert.ok(stdout.includes(`${bound.region} lifecycle-wait 54:59 approved and activated once`))
     }
-    if (verifyTenantIsolation) {
+    if (verifyTenantIsolation && !hosting.wholePlatformRetirement) {
       assert.ok(stdout.includes(`${bound.region} tenant-isolation A-open-failed=1 A-retired=1 B/C-probed-after-failure=2 B/C-probed-after-retirement=2 swaps=6 unauthorized-writes=0`))
     }
     assert.equal(await targetDigest(targetFile), targetSha256)
@@ -3045,7 +4308,87 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
     const repeated = await io.plan(deploy, config)
     assert.equal(repeated.manifest.details.web.action, 'noop')
     assert.deepEqual(writes(await io.read()), writes(before))
+    if (upgradeStripe) {
+      const verified = await io.apply(deploy, config, repeated)
+      assert.equal(verified.outcome, 'ALREADY_READY')
+      assert.equal(verified.writes, 0)
+      assert.equal(verified.deploymentHistory.created, false)
+    }
     t.diagnostic(`${bound.region} platform apply 1 Web release, target ${targetSha256}, platform/Cell and Web task unchanged during openings, replan noop`)
+  }
+  if (upgradeStripe) {
+    const [existing, fresh] = results
+    const prefix = '# PLATFORM_DELETE_HANDOFF '
+    const handoff = JSON.parse(stdout.split(/\r?\n/).find(line => line.startsWith(prefix)).slice(prefix.length))
+    assert.equal(handoff.region, fresh.bound.region)
+    const context = fresh.io
+    const folder = dirname(fresh.config)
+    const { target: deployedTarget } = JSON.parse(await readFile(fresh.config, 'utf8'))
+    const targetPath = join(folder, 'target.json')
+    const compile = stripe => writeFile(targetPath, JSON.stringify({ ...deployedTarget, stripe }))
+      .then(() => context.runNpm(folder, 'foundation:config', '--web'))
+      .then(result => result.output)
+    const drain = await compile({ ...deployedTarget.stripe, draining: true })
+    assert.equal((await context.apply(deploy, drain, await context.plan(deploy, drain))).outcome, 'DEPLOYED')
+    const control = 'prepare-platform-control.mjs'
+    const counted = await context.apply(control, drain, await context.plan(control, drain))
+    const { purchaseOrders, checkouts, webhooks } = counted.controlReceipt.stripeDrain
+    assert.deepEqual([purchaseOrders, checkouts, webhooks], [0, 0, 0])
+    const disabled = await compile({ enabled: false })
+    assert.equal((await context.apply(deploy, disabled, await context.plan(deploy, disabled))).outcome, 'DEPLOYED')
+    assert.equal((await context.stripeStatusNpm(folder)).payments, 'DISABLED')
+    t.diagnostic(JSON.stringify({ region: fresh.bound.region, controlledStripeShutdown: { purchaseOrders, checkouts, webhooks, payments: 'DISABLED' } }))
+    const state = await context.read()
+    const freshName = context.byName(fresh.key)
+    const existingName = existing.io.byName(existing.key)
+    const protectedPlatform = (await existing.io.read()).environments[existingName]
+    state.environments[existingName] = protectedPlatform
+    const shared = structuredClone(state.shared)
+    const tenantStacks = handoff.retiredStacks
+    for (const row of tenantStacks) assert.ok(row.StackId.startsWith(`arn:aws:cloudformation:${fresh.bound.region}:${fresh.bound.account}:stack/`))
+    const active = state.environments[freshName]
+    const provider = JSON.parse(await readFile(join(folder, 'provider-state.json'), 'utf8'))
+    const source = JSON.parse(await readFile(fresh.config, 'utf8'))
+    active.preparedFoundation = { owner: source.foundationPreparation.owner, records: provider.records }
+    active.foundationNetwork = { vpc: provider.vpcs.find(row => row.VpcId === source.target.network.vpcId),
+      gateway: provider.internetGateways.find(row => row.InternetGatewayId === source.target.network.internetGatewayId),
+      dns: provider.vpcDns[source.target.network.vpcId] }
+    active.dynamicTenantStacks = tenantStacks
+    await context.save(state)
+    const run = (command, args = [], expected = 0) => context.run(retire,
+      [command, folder, '--offline-adapter', deleteMaterialsAdapter, ...args], expected)
+    const refused = await run('plan', [], 2)
+    assert.equal(refused.ok, false)
+    assert.ok(refused.summary.阻塞.some(row => row.code === 'SAAS_TENANT_RETIREMENT_REQUIRED'))
+    const observed = await context.read()
+    assert.deepEqual(writes(observed), writes(state))
+    // Import the stack absences independently read by the same three tenant
+    // retirement commands. The opposite environment is in the same fixture.
+    const retiredIds = new Set(tenantStacks.map(row => row.StackId))
+    observed.environments[freshName].dynamicTenantStacks = observed.environments[freshName].dynamicTenantStacks
+      .filter(row => !retiredIds.has(row.StackId))
+    await context.save(observed)
+    const preview = await run('plan')
+    let removed = await run('apply', ['--approve', preview.sha256], [0, 2])
+    if (removed.outcome === 'DELETION_INCOMPLETE') {
+      const status = removed.summary
+      t.diagnostic(`PLATFORM_DELETE_FIRST_READBACK ${JSON.stringify({ waiting: status.等待释放,
+        unconfirmed: status.未核实, unfinished: status.删除失败或未完成, blockers: status.阻塞 })}`)
+      assert.deepEqual((await context.read()).environments[existingName], protectedPlatform)
+      removed = await run('apply', ['--approve', preview.sha256], [0, 2])
+    }
+    assert.equal(removed.outcome, 'DELETION_VERIFIED', JSON.stringify({ outcome: removed.outcome, code: removed.code, summary: removed.summary }))
+    const remaining = await context.read()
+    assert.deepEqual(remaining.environments[existingName], protectedPlatform)
+    assert.deepEqual(remaining.shared, shared)
+    assert.deepEqual(remaining.environments[freshName].stacks, {})
+    assert.equal(remaining.environments[freshName].dbPresent, false)
+    const providerLog = JSON.parse(await readFile(context.statePath + '.prepared.json', 'utf8'))
+    assert.equal(providerLog.databaseReads, 0)
+    assert.ok(!providerLog.writes.some(row => row.operation === 'secretsmanager:delete-secret' &&
+      row.input.SecretId === active.controlFoundation.master.ARN))
+    t.diagnostic(`PLATFORM_DELETE_CHAIN ${JSON.stringify({ region: fresh.bound.region, retiredTenants: 3, retiredStacks: retiredIds.size,
+      activeTenantPreview: 'BLOCKED', delete: removed.outcome, otherEnvironmentWrites: 0, sharedWrites: 0 })}`)
   }
   t.diagnostic(`fixed images web=${results[0].hosting.imageDigest} tenant=${results[0].bound.tenantImage.split('@')[1]}`)
   for (const row of stdout.split(/\r?\n/).filter(row => row.startsWith('# ca-central-1:') || row.startsWith('# eu-west-1:') ||
@@ -3053,7 +4396,7 @@ async function verifyZeroOrderInstallations(t, independentStripe = false) {
     row.includes('formal-tenant-handler=') || row.includes('authorized-tenant-payment=') ||
     row.includes('tenant-payment-denied=') || row.includes('sandbox-test-payment=') || row.includes('tenant-isolation') || row.includes('lifecycle-orders') ||
     row.includes('lifecycle-isolation') || row.includes('lifecycle-wait') || row.includes('native-baseline') || row.includes('expired-tenant-tls') ||
-    row.includes('INDEPENDENT_STRIPE_CHAIN') || /# [a-z]+-[a-z]+-\d R\d\d\b/.test(row))) t.diagnostic(row.slice(2))
+    row.includes('INDEPENDENT_STRIPE_CHAIN') || row.includes('HISTORICAL_SUBSCRIPTION') || /# [a-z]+-[a-z]+-\d R\d\d\b/.test(row))) t.diagnostic(row.slice(2))
 }
 
 test('both zero-order CLI installations carry their bound Web and tenant images through three dynamic openings',
@@ -3061,3 +4404,9 @@ test('both zero-order CLI installations carry their bound Web and tenant images 
 
 test('independent Stripe dual-environment CLI installations open three tenants and renew the same subscription',
   { timeout: 350_000 }, t => verifyZeroOrderInstallations(t, true))
+
+test('Stripe joint upgrade opens and renews through the upgraded Web and an independent new environment',
+  { timeout: 720_000 }, t => verifyZeroOrderInstallations(t, true, true))
+
+test('Stripe joint upgrade safely takes over legacy Web and pays a migrated Canadian subscription alongside new openings',
+  { timeout: 720_000 }, t => verifyZeroOrderInstallations(t, true, true, true))

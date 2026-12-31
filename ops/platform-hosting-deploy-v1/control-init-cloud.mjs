@@ -2,7 +2,7 @@ import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { inspectControlFoundation, controlApprovedLedger } from './prepare-platform-control.mjs'
 import { checkManagedControlPreparation, readMasterBinding } from './control-preparation-runtime.mjs'
 import { targetNetwork, checkTargetPrerequisites } from './permanent-target-cloud.mjs'
-import { platformStripeMode, targetSecretPin } from './permanent-target.mjs'
+import { platformPurchaseMode, platformStripePins, targetSecretPin } from './permanent-target.mjs'
 import { readPlatformWebRelease } from './platform-web-release.mjs'
 import { verifyPermanentTenantRelease } from './permanent-release-catalog.mjs'
 import { rejectedAwsWrite, requireState } from './permanent-cli.mjs'
@@ -34,7 +34,7 @@ export async function readControlInitTarget(request, config, target, pinned, now
   const { scope } = target
   const managed = checkManagedControlPreparation(config, target)
   requireState(managed && target.mode === 'update', 'CONTROL_PREPARATION_RECEIPT_MISMATCH')
-  const foundation = await inspectControlFoundation({ config, target, request })
+  const foundation = await inspectControlFoundation({ config, target, request, now })
   const { environment } = foundation
   requireState(environment.stackId === target.stackIds.platform && environment.cellStackId === target.stackIds.cell &&
     environment.rds.resourceId === managed.rds.resourceId && environment.rdsEncryptionKeyArn === managed.rds.kmsKeyArn &&
@@ -47,6 +47,7 @@ export async function readControlInitTarget(request, config, target, pinned, now
     (ca.kmsKeyArn ? caMeta.KmsKeyId === ca.kmsKeyArn : !caMeta.KmsKeyId || caMeta.KmsKeyId === 'alias/aws/secretsmanager'), 'CONTROL_CA_SECRET_VERSION_MISMATCH')
   const pins = [master, ca, ...Object.values(config.target.control.logins)]
   requireState(new Set(pins.map(p => p.arn)).size === pins.length, 'CONTROL_INIT_SECRET_COLLISION')
+  requireState(!platformStripePins(target).some(pin => pins.some(other => pin.arn === other.arn)), 'CONTROL_INIT_SECRET_COLLISION')
   for (const pin of pins) targetSecretPin(scope, { arn: pin.arn, versionId: pin.versionId, jsonKey: pin.jsonKey ?? '',
     ...(pin.kmsKeyArn && pin.kmsKeyArn !== 'alias/aws/secretsmanager' && { kmsKeyArn: pin.kmsKeyArn }) })
   const declared = config.target.release
@@ -55,7 +56,7 @@ export async function readControlInitTarget(request, config, target, pinned, now
     request('cloudformation', 'get-template', { StackName: environment.stackId, TemplateStage: 'Original' }),
     checkTargetPrerequisites(request, target, undefined, { selected: ['coordination'] }),
     readPlatformWebRelease(request, target, { image: pinned ?? declared?.image, sourceCommit: declared?.sourceCommit, exactImageOnly: existingImageOnly }),
-    !existingImageOnly && platformStripeMode(target) ? verifyPermanentTenantRelease(request, target.firstOpen, now) : null,
+    !existingImageOnly && (platformPurchaseMode(target) || target.firstOpen?.enabled) ? verifyPermanentTenantRelease(request, target.firstOpen, now) : null,
   ])
   const template = typeof orig.TemplateBody === 'string' ? JSON.parse(orig.TemplateBody) : orig.TemplateBody
   requireState(hash(template) === environment.templateSha256 && !coordination.blockers.length, 'CONTROL_INIT_FOUNDATION_CHANGED')

@@ -1,5 +1,7 @@
 # SaaS 变更定稿 · 平台部署与租户开通生命周期分离
 
+平台支付由目标材料顶层 `stripe` 独立配置。付款登记待审批履约，租户开通在管理员批准后启动。已有订阅付款与续费沿用独立控制库角色及平台支付固定版本，租户运行 Secret 继续由原租户授权提供。 [Stripe 部署操作](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
 **当前开发依据为[第 8 节补充修正](#separation-development-fixes)，进行中。** 第 1–7 节继续适用，涉及控制库初始化、收款授权和联测的细节以第 8 节为准。前次通过记录只覆盖当时的测试范围。
 
 **前次复核结论。** 平台部署与租户开通生命周期分离，离线验收通过。目标为平台部署一次，此后新增租户无需修改 `target.json` 或重新发布、重启 Web。按第 1–7 节逐项查看现有实现、证据和缺项。真实 AWS 部署与镜像发布已暂停。 [双环境动态租户隔离](#separation-dynamic-tenant-isolation) · [正式租户收款授权](#separation-tenant-payment-fixed-version) · [付款草稿恢复](#separation-checkout-draft-recovery) · [失败开通资源核销](#separation-failed-first-open-retirement) · [正式调用链续作](#separation-formal-chain) · [前次本地复核](#separation-local-audit) · [真实准备暂停台账](saas-first-open-ecs-migration-plan.md#sandbox-live-preparation-paused)
@@ -114,7 +116,7 @@ sequenceDiagram
 
 ### 支付与租户运行 Secret
 
-平台 Stripe 独立支付第一阶段将收款就绪和租户开通分开。已有订阅付款和续费不创建实例或开通执行。需要部署租户的新购沿用环境、模板、已核验发布和付款的先后门禁。支付回调仍只登记本单事实，审批和资源创建沿用后续开通流程。已有 `firstOpen.stripe` 安装材料属于兼容接线，新的部署注入由第二阶段处理。 [应用运行契约](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约) · [验收记录](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
+平台 Stripe 独立支付第一阶段将收款就绪和租户开通分开。已有订阅付款和续费不创建实例或开通执行。需要部署租户的新购沿用环境、模板、已核验发布和付款的先后门禁。支付回调仍只登记本单事实，审批和资源创建沿用后续开通流程。已有 `firstOpen.stripe` 安装材料用于兼容旧版，第二阶段通过环境顶层 `stripe` 和 Web ECS 固定 Secret 版本部署。 [应用运行契约](saas-platform-aws-deploy-and-delete.md#平台-stripe-独立支付--第一阶段应用契约) · [增量部署验收](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-incremental)
 
 签名有效且已核对归属的首购付款，在原履约绑定暂不可用时由 Stripe 重送。绑定恢复后，同一付款只入账一次并产生一个待审批实例。续费只更新原订阅，事务按工作区、产品、原状态和计费周期核对目标，提交后独立回读。自动开通关闭时已有合法履约的首购仍可支付，后续启动权仍由管理员审批控制。
 

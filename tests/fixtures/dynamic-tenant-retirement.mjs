@@ -114,13 +114,14 @@ function cohortState(state, cohort) {
   };
 }
 
-export async function runDynamicTenantRetirement(t, { target: targetInput, environment, tenant, survivors }) {
+export async function runDynamicTenantRetirement(t, { target: targetInput, environment, tenant, survivors, wholePlatform = false }) {
   const targetDocument = { ...targetInput, mode: 'update', stackIds: { platform: environment.platformStackId, cell: environment.cellStackId },
     deletion: { principalArn: environment.cleanupCallerArn } };
   const target = readPermanentTarget(targetDocument);
   const [subject, ...other] = [tenant, ...survivors].map((order, index) => projectOrder(target, environment, order, index));
-  assert.equal(other.length, 2);
-  assert.equal(new Set([subject, ...other].map(order => order.control.instanceId)).size, 3);
+  if (wholePlatform) assert.ok(other.length <= 3);
+  else assert.equal(other.length, 2);
+  assert.equal(new Set([subject, ...other].map(order => order.control.instanceId)).size, 1 + other.length);
   const parentStacks = Object.fromEntries(Object.entries(targetDocument.stackIds).map(([side, StackId]) => [StackId, {
     stack: { StackId, StackName: target.names[side], ...(target.roles[side] && { RoleARN: target.roles[side] }), StackStatus: 'CREATE_COMPLETE',
       Tags: tags({ [OWNER_TAG]: target.owner }), Outputs: [{ OutputKey: 'FirstOpenPostgresResourceId', OutputValue: environment.rds.resourceId }] },
@@ -189,5 +190,6 @@ export async function runDynamicTenantRetirement(t, { target: targetInput, envir
           input?.instanceId === tenant.instanceId));
   await apply(0);
   assert.deepEqual((await read()).writes.filter(row => !row.action.startsWith('dynamodb:')), resourceWrites);
-  return { outcome: finished.status, tenantOnlyWrites: resourceWrites.length, otherTenantWrites: 0, sharedResourceWrites: 0 };
+  return { outcome: finished.status, tenantOnlyWrites: resourceWrites.length, otherTenantWrites: 0, sharedResourceWrites: 0,
+    ...(wholePlatform && { retiredStacks: Object.values(subject.stacks).map(row => row.stack) }) };
 }

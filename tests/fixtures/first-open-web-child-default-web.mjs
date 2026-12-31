@@ -8,10 +8,10 @@ import { createWebFixture, deployedEnvironment, rpc } from './first-open-web-chi
 import { firstOpenTestEnvironment } from './first-open-environment.mjs';
 import { canonicalJson } from '../../lib/deployments/execution/hash.ts';
 import { createHash } from 'node:crypto';
-import { portableWebInjectedSecrets } from './platform-portable-web-secrets.mjs';
-import { createPurchaseHttpFixture, independentStripeKeys } from './separated-first-open-http.mjs';
+import { portableWebInjectedSecrets, resolvePortableWebTaskSecrets } from './platform-portable-web-secrets.mjs';
+import { createPurchaseHttpFixture } from './separated-first-open-http.mjs';
 import { fixture as stripeDatabaseFixture, plan as stripePlan } from './platform-stripe-database.mjs';
-import { createFirstOpenWebReviewBinding } from '../../ops/platform-hosting-v1/first-open-web-child.ts';
+import { createFirstOpenWebReviewBinding, firstOpenChildProcessEnvironment } from '../../ops/platform-hosting-v1/first-open-web-child.ts';
 import { readFirstOpenInstallation } from '../../ops/platform-hosting-v1/first-open-installation.ts';
 import { createPaymentAuthorizationWebFixture } from './first-open-payment-authorization.mjs';
 
@@ -23,8 +23,10 @@ const { authorize, adminStore, afterCommit, interrupt, closeChildren, redeliver,
 const adapter = Symbol.for('techlong.test.first-open-web');
 const route = new URL('../../app/api/admin/instances/[instanceId]/first-open/route.ts', import.meta.url).href;
 const checkoutUrl = new URL('../../app/api/workspaces/[workspaceId]/purchase-orders/route.ts', import.meta.url).href;
+const subscriptionCheckoutUrl = new URL('../../app/api/workspaces/[workspaceId]/checkout/route.ts', import.meta.url).href;
 const billingUrl = new URL('../../app/api/workspaces/[workspaceId]/billing/route.ts', import.meta.url).href;
 const webhookUrl = new URL('../../app/api/stripe/webhook/route.ts', import.meta.url).href;
+const healthUrl = new URL('../../app/api/health/route.ts', import.meta.url).href;
 const paymentAuthorizationUrl = new URL('../../app/api/workspaces/[workspaceId]/tenant-payment-authorization/route.ts', import.meta.url).href;
 const portableRuntime = new URL('../../lib/purchases/portable-first-purchase-runtime.ts', import.meta.url).href;
 const portablePurchase = new URL('../../lib/purchases/portable-first-purchase.ts', import.meta.url).href;
@@ -34,13 +36,20 @@ const independent = deployed?.independentStripe === true;
 if (deployed) {
   const port = process.env.PORT;
   Object.assign(process.env, deployed.variables, portableWebInjectedSecrets(deployed.variables, deployed.secretNames), { PORT: port });
+  process.env.TECHLONG_PLATFORM_RDS_CA_PEM = readFileSync(new URL(deployedEnvironment.region === 'ca-central-1'
+    ? '../../ops/platform-hosting-v1/amazon-rds-ca-central-1.crt' : './platform-foundation-eu-west-1-test-ca.crt', import.meta.url), 'utf8');
   if (independent) {
-    delete process.env.TECHLONG_PLATFORM_FIRST_PURCHASE;
-    Object.assign(process.env, independentStripeKeys(deployedEnvironment.region), {
-      TECHLONG_PLATFORM_STRIPE_ENABLED: 'true', TECHLONG_PLATFORM_STRIPE_MODE: 'test',
-      TECHLONG_PLATFORM_RDS_CA_PEM: readFileSync(new URL(deployedEnvironment.region === 'ca-central-1'
-        ? '../../ops/platform-hosting-v1/amazon-rds-ca-central-1.crt' : './platform-foundation-eu-west-1-test-ca.crt', import.meta.url), 'utf8'),
+    assert.equal(deployed.variables.TECHLONG_PLATFORM_STRIPE_ENABLED, 'true');
+    assert.equal(deployed.variables.TECHLONG_PLATFORM_FIRST_PURCHASE, undefined);
+    Object.assign(process.env, resolvePortableWebTaskSecrets(deployed), {
+      AWS_EXECUTION_ENV: 'AWS_ECS_FARGATE', ECS_CONTAINER_METADATA_URI_V4: 'http://169.254.170.2/v4/offline-fixture',
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/v2/credentials/offline-fixture',
     });
+    const child = firstOpenChildProcessEnvironment(process.env, process.env.TECHLONG_FIRST_OPEN_CONTROL_WRITE_RDS_URL);
+    for (const key of ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PUBLISHABLE_KEY', 'TECHLONG_SANDBOX_FIRST_PURCHASE_WEBHOOK_DB']) {
+      assert.ok(process.env[key]);
+      assert.equal(child[key], undefined);
+    }
   }
 }
 const environment = canonicalJson(firstOpenTestEnvironment('402010193138', 'ca-central-1', 'sandbox-fixture', 'sandbox.example.net'));
@@ -51,7 +60,7 @@ const paymentAuthorization = deployed && readFirstOpenInstallation(deployed.vari
   ? createPaymentAuthorizationWebFixture(deployedEnvironment, requestParent) : undefined;
 const webDatabase = purchase?.database('web');
 const requests = new AsyncLocalStorage();
-const stripe = independent && stripeDatabaseFixture(deployedEnvironment.region, deployedEnvironment.region.replaceAll('-', ''), 'test', {
+const stripe = independent && stripeDatabaseFixture(deployedEnvironment.region, deployedEnvironment.region.replaceAll('-', ''), deployed.variables.TECHLONG_PLATFORM_STRIPE_MODE, {
   productPlan: { ...stripePlan, id: 'plan_basic', template_version_id: 'tplver_restaurant_standard_v1' },
   deployment: {
     scope: deployedEnvironment, kind: deployed.environmentKind, environment: process.env,
@@ -68,6 +77,11 @@ const stripe = independent && stripeDatabaseFixture(deployedEnvironment.region, 
     },
   },
 });
+if (deployed?.historicalSubscription) {
+  const row = deployed.historicalSubscription;
+  stripe.addSubscription({ ...row, current_period_start: Number(row.current_period_start),
+    current_period_end: Number(row.current_period_end), created_at: Number(row.created_at), updated_at: Number(row.updated_at) });
+}
 let approvalDatabase;
 globalThis[mocks] = {
   authorize,
@@ -103,13 +117,23 @@ globalThis[mocks] = {
     }), ...(paymentAuthorization && { TECHLONG_TENANT_PAYMENT_AUTHORIZATION: paymentAuthorization.authorize }) },
 };
 const mockSource = name => `data:text/javascript,${encodeURIComponent(`const p=globalThis[Symbol.for("techlong.test.first-open-web-ports")];${name}`)}`;
-if (stripe) globalThis[mocks].openPool = options => {
+if (deployed) globalThis[mocks].openPool = options => {
   assert.equal(options.host, deployedEnvironment.rds.host);
   assert.equal(options.database, 'techlong_control');
   assert.ok(['techlong_platform_web_acceptance_v1', 'techlong_sandbox_first_purchase_webhook'].includes(options.user));
   assert.equal(options.ssl.rejectUnauthorized, true);
   assert.equal(options.ssl.servername, deployedEnvironment.rds.host);
-  return { ...stripe.pool(options.user), on() {} };
+  const pool = stripe ? stripe.pool(options.user) : undefined;
+  return { ...pool, on() {}, query(statement, parameters) {
+    if (typeof statement === 'string') {
+      assert.ok(pool, 'unexpected native operation in the legacy Web fixture');
+      return pool.query(statement, parameters);
+    }
+    assert.equal(statement.query_timeout, 2000);
+    assert.match(statement.text, options.user === 'techlong_sandbox_first_purchase_webhook' ?
+      /FROM public\.payment_webhook_events WHERE FALSE/ : /FROM public\.subscriptions WHERE FALSE/);
+    return { rows: [{ role: options.user, database: options.database, permitted: false }] };
+  } };
 };
 const aliases = {
   '@/db': independent ? new URL('../../db/index.ts', import.meta.url).href :
@@ -136,7 +160,7 @@ const independentOnly = new Set(['@/lib/admin/management', '@/lib/purchases/mana
 const sourceModule = context => context.parentURL?.startsWith('file:') && context.parentURL.startsWith(new URL('../../', import.meta.url).href);
 const adminRoutePath = fileURLToPath(route);
 registerHooks({ resolve(specifier, context, next) {
-  if (independent && specifier === 'pg' && context.parentURL?.endsWith('/ops/platform-hosting-v1/control-database.mjs')) {
+  if (deployed && specifier === 'pg' && context.parentURL?.endsWith('/ops/platform-hosting-v1/control-database.mjs')) {
     return { url: mockSource('export default {Pool: class {constructor(options){return p.openPool(options);}}};'), shortCircuit: true };
   }
   if (Object.hasOwn(aliases, specifier) && (context.parentURL?.startsWith('file:') && fileURLToPath(context.parentURL) === adminRoutePath ||
@@ -161,13 +185,15 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 const handlers = await import(route);
-let checkout, webhook, billing, paymentAuthorizationRoute;
+let checkout, subscriptionCheckout, webhook, billing, paymentAuthorizationRoute, health;
 if (purchase) {
+  const { env: nodeBindings } = await import('../../ops/platform-hosting-v1/bindings.mjs');
+  globalThis[mocks].env.TECHLONG_PLATFORM_WEB_READY = nodeBindings.TECHLONG_PLATFORM_WEB_READY;
+  health = await import(healthUrl);
   const { createPortableApprovalDatabase } = await import('./first-open-approval-db.mjs');
   approvalDatabase = createPortableApprovalDatabase(requestParent, deployedEnvironment);
   purchase.configure(await import(portablePurchase));
   if (independent) {
-    const { env: nodeBindings } = await import('../../ops/platform-hosting-v1/bindings.mjs');
     const db = nodeBindings.TECHLONG_SAAS_CONTROL_NATIVE_DB;
     const scopedWebDb = {
       prepare(sql) {
@@ -186,6 +212,7 @@ if (purchase) {
     assert.equal(nodeBindings.TECHLONG_PLATFORM_STRIPE_CONFIGURATION.status, 'ready');
     assert.equal(nodeBindings.TECHLONG_PLATFORM_FIRST_PURCHASE, undefined);
     billing = await import(billingUrl);
+    subscriptionCheckout = await import(subscriptionCheckoutUrl);
   }
   globalThis.fetch = independent ? stripe.stripe : purchase.fetch;
   checkout = await import(checkoutUrl);
@@ -198,7 +225,8 @@ globalThis[adapter] = async ({ port, host }) => {
     try {
       const url = new URL(req.url, `${req.headers['x-forwarded-proto'] ?? 'http'}://${req.headers.host}`);
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        res.writeHead(200, { 'content-type': 'application/json' });
+        const readiness = health && await health.GET();
+        res.writeHead(readiness?.status ?? 200, { ...readiness && Object.fromEntries(readiness.headers), 'content-type': 'application/json' });
         const purchaseCounts = independent ? stripe.snapshot() : null;
         res.end(JSON.stringify({ pid: process.pid, ...(purchaseCounts ? { sessions: stripe.counters.stripeCreates,
           orders: purchaseCounts.orders.length, payments: purchaseCounts.payments.filter(payment => payment.status === 'paid').length } : purchase?.counters()) }));
@@ -207,6 +235,7 @@ globalThis[adapter] = async ({ port, host }) => {
       const instanceId = /^\/api\/admin\/instances\/([a-zA-Z0-9_-]+)\/first-open$/.exec(url.pathname)?.[1];
       const workspaceId = /^\/api\/workspaces\/(wsp_[a-f0-9]{24})\/purchase-orders$/.exec(url.pathname)?.[1];
       const billingWorkspace = /^\/api\/workspaces\/(wsp_[a-f0-9]{24})\/billing$/.exec(url.pathname)?.[1];
+      const checkoutWorkspace = /^\/api\/workspaces\/(wsp_[a-f0-9]{24})\/checkout$/.exec(url.pathname)?.[1];
       const authorizationWorkspace = /^\/api\/workspaces\/(wsp_[a-f0-9]{24})\/tenant-payment-authorization$/.exec(url.pathname)?.[1];
       const method = req.method;
       if (paymentAuthorizationRoute && authorizationWorkspace && ['GET', 'POST', 'DELETE'].includes(method)) {
@@ -220,13 +249,15 @@ globalThis[adapter] = async ({ port, host }) => {
         res.end(await reply.text());
         return;
       }
-      if (purchase && (workspaceId && ['GET', 'POST'].includes(method) || url.pathname === '/api/stripe/webhook' && method === 'POST' || billing && billingWorkspace && method === 'GET')) {
+      if (purchase && (workspaceId && ['GET', 'POST'].includes(method) || url.pathname === '/api/stripe/webhook' && method === 'POST' ||
+          billing && billingWorkspace && method === 'GET' || subscriptionCheckout && checkoutWorkspace && method === 'POST')) {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const request = new Request(url, { method, headers: req.headers, ...(method === 'POST' && { body: Buffer.concat(chunks) }) });
         const reply = await requests.run(request, () => purchase.inRequest(request, () => workspaceId
           ? checkout[method](request, { params: Promise.resolve({ workspaceId }) }) : billingWorkspace
-            ? billing.GET(request, { params: Promise.resolve({ workspaceId: billingWorkspace }) }) : webhook.POST(request)));
+            ? billing.GET(request, { params: Promise.resolve({ workspaceId: billingWorkspace }) }) : checkoutWorkspace
+              ? subscriptionCheckout.POST(request, { params: Promise.resolve({ workspaceId: checkoutWorkspace }) }) : webhook.POST(request)));
         res.writeHead(reply.status, Object.fromEntries(reply.headers));
         res.end(await reply.text());
         return;

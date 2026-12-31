@@ -26,7 +26,7 @@ import { renderFirstOpenSharedRdsCandidate } from "./first-open-rds-candidate.mj
 import { renderFirstOpenDedicatedNetwork } from "./first-open-shared-dedicated-network.mjs";
 import { resolveFirstOpenSharedTrialTiming } from "./first-open-shared-trial-timing.mjs";
 import { readFirstOpenSharedPlatformTrialReview } from "./first-open-shared-platform-trial-review.mjs";
-import { platformStripeMode } from "../platform-hosting-deploy-v1/permanent-target.mjs";
+import { platformStripeSettings } from "../platform-hosting-deploy-v1/permanent-target.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -288,31 +288,39 @@ export function renderPermanentSharedEnvironment(target, network) {
 }
 
 export function renderPermanentSharedWeb(target, environment, { platform, publicSubnets }, release, control, firstOpenEnvironment,
-  { purchaseReady = false, openingVariables } = {}) {
+  { purchaseReady = false, stripeReady = false, openingVariables } = {}) {
   const web = structuredClone(platform);
   const hasOpeningBinding = Boolean(firstOpenEnvironment);
   requireScope(hasOpeningBinding === Boolean(target.firstOpen) && hasSharedWebDatabaseLogins(control.logins, hasOpeningBinding),
     "PERMANENT_OPENING_BINDING");
   const env = { NODE_ENV: "production", PORT: "3000", AWS_REGION: target.scope.region,
     TECHLONG_PLATFORM_INGRESS: "alb-https-v1", TECHLONG_PLATFORM_PUBLIC_ORIGIN: `https://${target.edge.domain}`,
+    TECHLONG_PLATFORM_WEB_READINESS: "v1",
     TECHLONG_PLATFORM_HOSTED_SOURCE_COMMIT: release.sourceCommit, TECHLONG_SAAS_CONTROL_DATABASE_MODE: "rds-postgresql",
     TECHLONG_SAAS_CONTROL_RDS_HOST: environment.rds.host, TECHLONG_SAAS_CONTROL_RDS_DATABASE: control.database,
     TECHLONG_PLATFORM_RDS_CA_SHA256: target.rds.ca.sha256, TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED: "false" };
   const pins = { [webDbLogins.web[1]]: control.logins.web,
     TECHLONG_PLATFORM_RDS_CA_PEM: target.rds.ca.pin };
   if (hasOpeningBinding) Object.assign(env, fixedInput("TECHLONG_FIRST_OPEN_ENVIRONMENT", firstOpenEnvironment));
-  const stripe = target.firstOpen?.stripe;
-  requireScope(!stripe || hasOpeningBinding && purchaseReady, "PERMANENT_PURCHASE_BINDING");
-  if (stripe) {
-    env.TECHLONG_PLATFORM_FIRST_PURCHASE = "enabled-v1";
-    env.TECHLONG_PLATFORM_STRIPE_MODE = platformStripeMode(target);
+  const stripe = platformStripeSettings(target);
+  requireScope(!stripe?.enabled || (stripe.legacy ? hasOpeningBinding && purchaseReady :
+    stripeReady && (!hasOpeningBinding || purchaseReady)), "PERMANENT_PURCHASE_BINDING");
+  if (target.stripe !== undefined) env.TECHLONG_PLATFORM_STRIPE_ENABLED = String(target.stripe.enabled);
+  if (stripe?.enabled) {
+    if (stripe.legacy) env.TECHLONG_PLATFORM_FIRST_PURCHASE = "enabled-v1";
+    else env.STRIPE_PUBLISHABLE_KEY = stripe.publishableKey;
+    if (stripe.draining) {
+      env.TECHLONG_PLATFORM_STRIPE_ACCEPT_NEW_CHECKOUTS = "false";
+      env.TECHLONG_PLATFORM_STRIPE_DRAIN_FIXTURE = target.owner.slice(0, 24);
+    }
+    env.TECHLONG_PLATFORM_STRIPE_MODE = stripe.mode;
     pins.STRIPE_SECRET_KEY = stripe.secretKey;
     pins.STRIPE_WEBHOOK_SECRET = stripe.webhookSecret;
     pins[webDbLogins.stripe[1]] = control.logins.stripe;
   }
   const active = Boolean(openingVariables);
   requireScope(active === (target.firstOpen?.enabled === true) &&
-    (!active || purchaseReady && stripe && target.firstOpen?.installation), "PERMANENT_OPENING_INSTALLATION");
+    (!active || target.firstOpen?.installation), "PERMANENT_OPENING_INSTALLATION");
   if (active) {
     env.TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED = "true";
     Object.assign(env, openingVariables, fixedInput("TECHLONG_FIRST_OPEN_WEB_CHILD_BINDING", {
@@ -321,6 +329,7 @@ export function renderPermanentSharedWeb(target, environment, { platform, public
       controlHost: control.host ?? environment.rds.host, controlDatabase: control.database,
       writeDbRole: webDbLogins.writer[0], readDbRole: webDbLogins.reader[0],
     }));
+    env.TECHLONG_FIRST_OPEN_ECS_TASK_PROTECTION = "required-v1";
     readFirstOpenWebChildBinding(env);
     for (const name of ["writer", "reader"]) pins[webDbLogins[name][1]] = control.logins[name];
   }
@@ -330,6 +339,8 @@ export function renderPermanentSharedWeb(target, environment, { platform, public
     ...(active && { TaskRoleArn: firstOpenEnvironment.webRoleArn }),
     ContainerDefinitions: [{ Name: "web", Image: release.image, Command: ["node", "ops/platform-hosting-v1/start.mjs"],
       Essential: true, PortMappings: [{ ContainerPort: 3000, Protocol: "tcp" }],
+      HealthCheck: { Command: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(3500)}).then(r=>{if(r.status!==200||r.headers.get('x-techlong-web-readiness')!=='v1')process.exit(1)},()=>process.exit(1))"],
+        Interval: 15, Timeout: 5, Retries: 3, StartPeriod: 30 },
       Environment: Object.entries(env).map(([Name, Value]) => ({ Name, Value })),
       Secrets: Object.entries(pins).map(([Name, pin]) => ({ Name, ValueFrom: `${pin.arn}:${pin.jsonKey}::${pin.versionId}` })),
     }],
@@ -337,7 +348,7 @@ export function renderPermanentSharedWeb(target, environment, { platform, public
   web.Resources.Service = { Type: "AWS::ECS::Service", DependsOn: [webRule, "FirstOpenSharedAlbToWeb", "FirstOpenSharedWebToRds"],
     Properties: { Cluster: ref("Cluster"), ServiceName: target.names.service, TaskDefinition: ref("TaskDefinition"),
       LaunchType: "FARGATE", PlatformVersion: "1.4.0", DesiredCount: 1, EnableExecuteCommand: false,
-      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100, DeploymentCircuitBreaker: { Enable: true, Rollback: true } },
+      DeploymentConfiguration: { MinimumHealthyPercent: 100, MaximumPercent: 200, DeploymentCircuitBreaker: { Enable: true, Rollback: true } },
       NetworkConfiguration: { AwsvpcConfiguration: { AssignPublicIp: "ENABLED", SecurityGroups: [get(webGroup, "GroupId")], Subnets: publicSubnets } },
       LoadBalancers: [{ ContainerName: "web", ContainerPort: 3000, TargetGroupArn: ref(webTarget) }],
     },

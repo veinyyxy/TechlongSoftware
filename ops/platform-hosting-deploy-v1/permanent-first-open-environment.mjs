@@ -60,7 +60,8 @@ export function permanentFirstOpenTenantParameters(target, foundation, binding) 
     SubnetIds: foundation.publicSubnets.map(row => row.id).join(','),
     TaskSecurityGroupId: binding.ingress.tenantSecurityGroupId, HttpsListenerArn: binding.ingress.httpsListenerArn,
     TaskExecutionRoleArn: binding.tenantExecutionRoleArn, ControlPublicKeyValueFrom: binding.controlPublicKey.arn,
-    ControlIssuer: `https://${binding.platformHost}`, StripePublishableKey: target.firstOpen.stripePublishableKey,
+    ControlIssuer: `https://${binding.platformHost}`,
+    StripePublishableKey: target.firstOpen.stripePublishableKey,
   }
 }
 

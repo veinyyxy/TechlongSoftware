@@ -1,10 +1,18 @@
 import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { portableFirstPurchaseCatalog } from '../platform-web-database-role-v1/sandbox-first-purchase-ddl.ts'
-import { platformStripeMode } from './permanent-target.mjs'
+import { platformPurchaseMode } from './permanent-target.mjs'
+import { readFile } from 'node:fs/promises'
+import { migrationChecksum } from '../../scripts/migration-checksum.mjs'
 import { requireState } from './permanent-cli.mjs'
 
 const browser = 'techlong_platform_web_acceptance_v1'
 const webhook = 'techlong_sandbox_first_purchase_webhook'
+export const stripeBillingMigrations = ['0025_platform_stripe_billing.sql', '0026_stripe_subscription_settlement.sql',
+  '0027_stripe_settlement_confirmation.sql', '0028_stripe_original_event_and_review.sql', '0029_stripe_signed_payment_event.sql']
+export async function stripeBillingDigest() {
+  return hash(await Promise.all(stripeBillingMigrations.map(async filename => ({ filename,
+    checksum: migrationChecksum(await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8')) }))))
+}
 const absentSql = `SELECT pg_catalog.to_regnamespace($1) IS NOT NULL AS schema_exists,
   EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = $2) AS owner_exists`
 const tableSql = `SELECT pg_catalog.pg_get_userbyid(n.nspowner) AS schema_owner,
@@ -43,13 +51,14 @@ const routineSql = `SELECT p.prosrc AS source, p.prosecdef AS definer, p.proconf
   FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure($1)`
 
 export function permanentPurchaseDigest(target, environment, { legacy = false } = {}) {
-  const mode = platformStripeMode(target)
-  return mode ? hash({ stripe: target.firstOpen.stripe, mode, catalog: portableFirstPurchaseCatalog(environment, mode, { legacy }) }) : null
+  const mode = platformPurchaseMode(target)
+  return mode ? hash({ ...(target.stripe === undefined && { stripe: target.firstOpen.stripe }),
+    mode, catalog: portableFirstPurchaseCatalog(environment, mode, { legacy }) }) : null
 }
 
 /** Allow only an empty schema slot, the original v1 catalog or the complete recovery catalog. */
 export async function readPermanentPurchaseCatalog(client, target, environment) {
-  const mode = platformStripeMode(target)
+  const mode = platformPurchaseMode(target)
   if (!mode) return null
   const { schema, owner, functions } = portableFirstPurchaseCatalog(environment, mode)
   const { rows: presence } = await client.query(absentSql, [schema, owner])
@@ -78,6 +87,9 @@ export async function readPermanentPurchaseCatalog(client, target, environment) 
       check.expression.replace(/^[\s(]+|[\s)]+$/g, '') === "checkout_request_sha256 ~ '^[a-f0-9]{64}$'::text"),
   'CONTROL_PURCHASE_CONSTRAINT_DRIFT')
   const installedFunctions = legacy ? portableFirstPurchaseCatalog(environment, mode, { legacy: true }).functions : functions
+  const alternateMode = mode === 'test' ? 'live' : 'test'
+  const alternative = target.stripe?.enabled && !legacy ? portableFirstPurchaseCatalog(environment, alternateMode).functions : null
+  let matchesRequested = true, matchesAlternative = Boolean(alternative)
   const { rows: names } = await client.query(routineNamesSql, [schema])
   const expectedNames = installedFunctions.map(row => row.signature.split('(')[0]).sort()
   requireState(names.length === expectedNames.length && names.every((row, index) => row.name === expectedNames[index]),
@@ -85,10 +97,14 @@ export async function readPermanentPurchaseCatalog(client, target, environment) 
   for (const { signature, role, source } of installedFunctions) {
     const { rows } = await client.query(routineSql, [`${schema}.${signature}`, role, role === browser ? webhook : browser])
     const routine = rows[0]
-    requireState(rows.length === 1 && routine.source === source && routine.owner === owner && routine.definer === true &&
+    requireState(rows.length === 1 && routine.owner === owner && routine.definer === true &&
       routine.config?.length === 1 && routine.config[0] === 'search_path=pg_catalog, public, pg_temp' &&
       routine.allowed === true && routine.other_allowed === false && routine.routine_acl_drift === false, 'CONTROL_PURCHASE_ROUTINE_ACL')
+    matchesRequested &&= routine.source === source
+    matchesAlternative &&= routine.source === alternative.find(entry => entry.signature === signature)?.source
   }
+  requireState(matchesRequested || matchesAlternative, 'CONTROL_PURCHASE_ROUTINE_ACL')
+  if (!matchesRequested) return { state: 'mode-change', priorMode: alternateMode }
   if (legacy) return { state: 'upgrade', priorSha256: permanentPurchaseDigest(target, environment, { legacy: true }) }
   return { state: 'verified', sha256: permanentPurchaseDigest(target, environment) }
 }

@@ -6,6 +6,8 @@ import { hash } from '../temporary-idle/environment-cfn.mjs'
 import { errorCode, requireState, writeNew } from './permanent-cli.mjs'
 import { readPermanentTarget, targetOwnsStack, targetStackId } from './permanent-target.mjs'
 import { firstOpenSharedInstallCost } from '../aws-sandbox/first-open-shared-install-cost.mjs'
+import { assertIncrementalTarget, readDeploymentHistory } from './deployment-history.mjs'
+import { checkFoundationPreparationReceipt } from './foundation-prepare-receipt.mjs'
 
 const digest = /^[a-f0-9]{64}$/
 export const permanentRdsWarning = '⚠️ 本次操作将永久删除测试环境的 RDS 实例及其中的全部数据库和数据，包括可能存在的租户数据库。不会创建最终快照，自动备份也将删除，数据不可恢复。'
@@ -15,7 +17,7 @@ const isMissingStack = (error, name) => error.providerCode === 'ValidationError'
 async function files(directory, prefix = '') {
   const found = []
   for (const entry of await readdir(directory, { withFileTypes: true })) {
-    if (entry.name === 'delete-runs' || entry.isSymbolicLink()) continue
+    if (entry.name.startsWith('.') || entry.name === 'delete-runs' || entry.isSymbolicLink()) continue
     const name = join(prefix, entry.name)
     if (entry.isDirectory()) found.push(...await files(join(directory, entry.name), name))
     else if (entry.isFile() && /(?:plan|receipt|journal|result|execution|deploy|target|readiness).*\.json$/i.test(entry.name)) found.push(name)
@@ -29,18 +31,28 @@ export async function loadDeleteMaterials(directory) {
   const evidence = []
   for (const file of await files(root)) {
     const bytes = await readFile(join(root, file))
-    source[file] = JSON.parse(bytes.toString('utf8'))
-    evidence.push({ file, sha256: createHash('sha256').update(bytes).digest('hex') })
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const object = file.replaceAll('\\', '/').match(/^history\/objects\/([a-f0-9]{64})\//)
+    requireState(!object || object[1] === sha256, 'DEPLOYMENT_HISTORY_OBJECT_CHANGED')
+    source[file] = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+    evidence.push({ file, sha256 })
   }
   const config = source['deploy.json']
   const raw = config?.target ?? source['target.json']
   requireState(raw, 'DELETE_MATERIALS_TARGET_REQUIRED')
   const target = readPermanentTarget(raw)
+  const history = await readDeploymentHistory(root, target.scope)
   requireState(!config || hash(config.scope) === hash(target.scope) && config.coordinationTableId === target.coordinationTableId,
     'DELETE_MATERIALS_SCOPE_MISMATCH')
-  requireState(!config || !source['target.json'] || hash(source['target.json']) === hash(raw), 'DELETE_MATERIALS_TARGET_CHANGED')
-  const preparation = config?.foundationPreparation ?? source['foundation-prepare.receipt.json']
-  requireState(!preparation || !source['foundation-prepare.receipt.json'] ||
+  const desired = source['target.json'] ?? raw
+  if (history) {
+    assertIncrementalTarget(history, raw)
+    assertIncrementalTarget(history, desired)
+  } else requireState(!config || hash(desired) === hash(raw), 'DELETE_MATERIALS_TARGET_CHANGED')
+  const preparation = history && source['foundation-prepare.receipt.json'] ?
+    checkFoundationPreparationReceipt(source['foundation-prepare.receipt.json'], readPermanentTarget(desired)) :
+    config?.foundationPreparation ?? source['foundation-prepare.receipt.json']
+  requireState(history || !preparation || !source['foundation-prepare.receipt.json'] ||
     hash(preparation) === hash(source['foundation-prepare.receipt.json']), 'DELETE_MATERIALS_PREPARATION_CHANGED')
   const stages = []
   for (const [file, plan] of Object.entries(source)) {
@@ -55,6 +67,11 @@ export async function loadDeleteMaterials(directory) {
       const token = 'techlong-platform-' + hash([approval, stage.kind, stage.side]).slice(0, 32) + '-execute'
       const receiptIds = completed.map(receipt => receipt.result.environment[stage.side === 'platform' ? 'stackId' : 'cellStackId'])
         .filter(id => targetStackId(target.scope, stage.name, id))
+      // Independently accepted Web history can follow a lost write response.
+      // It proves this exact live template, while stack creation still needs
+      // the original creation evidence or service-side events.
+      if (stage.kind === 'web' && stage.side === 'platform' && history?.manifest.approval === approval &&
+        history.manifest.webTemplateSha256 === stage.targetSha256) receiptIds.push(history.manifest.stackIds.platform)
       stages.push({ file, approval, side: stage.side, kind: stage.kind, name: stage.name, token, receiptIds: [...new Set(receiptIds)],
         action: stage.action, template: stage.target, templateSha256: stage.targetSha256,
         stackId: stage.before?.stackId ?? null })
@@ -80,7 +97,11 @@ export async function loadDeleteMaterials(directory) {
           (!row.roleId || row.roleId === entry.roleId))
       const approval = prior && (prior.entry.creationApproval ?? prior.receipt.approval)
       if (digest.test(approval ?? '') && plans.some(plan => plan.approval === approval &&
-        (plan.resources?.[key]?.disposition === 'create' || plan.baseResources?.[key]?.disposition === 'create'))) {
+        (plan.resources?.[key]?.disposition === 'create' || plan.baseResources?.[key]?.disposition === 'create' ||
+          /^stripe(Api|Webhook)(Test|Live)$/.test(key) &&
+          key.endsWith(plan.stripe?.mode === 'test' ? 'Test' : 'Live') &&
+          plan.stripe?.entries?.[key.startsWith('stripeApi') ? 'secretKey' : 'webhookSecret']?.name === row.name &&
+          plan.stripe.entries[key.startsWith('stripeApi') ? 'secretKey' : 'webhookSecret'].disposition === 'create'))) {
         created[key] = approval
       }
     }
@@ -90,7 +111,7 @@ export async function loadDeleteMaterials(directory) {
       runtimePrincipalArns: [...Object.values(target.roles).filter(arn => arn !== target.scope.principalArn),
         ...['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn', 'cleanupCallerArn']
           .map(key => target.firstOpen?.[key]).filter(Boolean)] },
-    materials: { target: raw, preparation, evidence, stages, created } }
+    materials: { target: history?.documents['target.json'].value ?? raw, preparation, evidence, stages, created } }
 }
 
 async function paged(request, service, action, input, field, region) {

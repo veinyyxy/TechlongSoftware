@@ -10,12 +10,14 @@ import {
 } from "../../lib/deployments/execution/first-open-shared-media.mjs";
 import { PUBLIC_ORIGIN } from "../platform-hosting-v1/ingress.mjs";
 import { OWNER_TAG, platformStripePins, targetImage, targetOwnsStack } from "./permanent-target.mjs";
+import { readRunningStripe, requireStripeTransition, verifyStripePins } from "./platform-stripe-preparation.mjs";
+import { legacyWebOpeningSource, verifyLegacyWebOpeningFence } from "./legacy-web-opening-handoff.mjs";
 import { checkLegacyStackPassRole, checkTargetPrerequisites, checkTargetWebRole, targetNetwork } from "./permanent-target-cloud.mjs";
 import { verifyPermanentFirstOpenInputs, verifyPermanentOpeningIam, verifyPermanentOpeningInstallation } from "./permanent-first-open-environment.mjs";
 import { renderPermanentFirstOpenIamCandidate } from "../aws-sandbox/first-open-web-iam-candidate.mjs";
 import { readFirstOpenInstallation } from "../platform-hosting-v1/first-open-installation.ts";
 import { readRdsEncryptionKey } from './rds-encryption-key.mjs';
-import { platformOperationIntentKey } from "./permanent-cli.mjs";
+import { isExactStackMissing, platformOperationIntentKey } from "./permanent-cli.mjs";
 
 const originalDomain = new URL(PUBLIC_ORIGIN).hostname;
 const permanentPurpose = "platform-permanent-hosting";
@@ -39,13 +41,6 @@ function only(rows, code) {
 
 function stackName(id) {
   return id.split("/")[1];
-}
-
-function isExactStackMissing(err, name) {
-  const code = err?.providerCode ?? err?.code ?? err?.name;
-  return code === "ValidationError" && new RegExp(
-    "^Stack with id " + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + " does not exist\\.?$"
-  ).test(err?.providerDetail ?? err?.message);
 }
 
 function normalizeStackId(scope, name, id) {
@@ -196,7 +191,7 @@ const dnsName = value => String(value ?? "").replace(/\.$/, "").toLowerCase();
 const readyResource = row => ["CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"].includes(row?.ResourceStatus);
 const missingChangeSet = err => ["ChangeSetNotFound", "ChangeSetNotFoundException"].includes(err?.providerCode);
 
-export function createPermanentCloud({ scope, inputs, target, request, foundationPreparation, sleep = delay, now = Date.now }) {
+export function createPermanentCloud({ scope, inputs, target, request, foundationPreparation, verifyStripeDrain, sleep = delay, now = Date.now }) {
   requireFact(scope?.partition === "aws" && typeof request === "function" && (target ? hash(scope) === hash(target.scope) :
     scope.account === "402010193138" && scope.region === "ca-central-1" && scope.stackName === stackName(WEB_INSTALL_STACKS.platform)), "SCOPE");
   const names = target?.names ?? { platform: scope.stackName, cell: stackName(WEB_INSTALL_STACKS.cell) };
@@ -218,6 +213,7 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
   const knownInstallChanges = new Map();
   const completedInstalls = new Map();
   const observedStacks = new Map();
+  const rolloutReadback = [];
 
   function changeRequest(stage, token, current) {
     const name = changeSetName(stage, token);
@@ -598,9 +594,12 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     requireFact(scopedImage(image), "EXISTING_IMAGE_NOT_PINNED");
     requireFact(!target || (dnsName(record.Name) === domain && record.HostedZoneId === target.edge.hostedZoneId &&
       service.ServiceName === target.names.service && definition.ExecutionRoleArn === target.roles.webExecution), "EXISTING_WEB_TARGET_SCOPE");
+    const physicalCluster = stack.bindings.Cluster.physicalId;
+    const cluster = target ? `arn:${scope.partition}:ecs:${scope.region}:${scope.account}:cluster/${target.names.cluster}` : physicalCluster;
+    requireFact(!target || [cluster, target.names.cluster].includes(physicalCluster), "EXISTING_WEB_TARGET_SCOPE");
     return { stackId: stack.stackId, stackStatus: stack.stackStatus, image, imageDigest: digestOf(image),
       domain: dnsName(record.Name), zoneId: record.HostedZoneId, serviceArn: stack.bindings.Service.physicalId,
-      taskDefinitionArn: stack.bindings.TaskDefinition.physicalId, cluster: stack.bindings.Cluster.physicalId,
+      taskDefinitionArn: stack.bindings.TaskDefinition.physicalId, cluster,
       definition };
   }
 
@@ -742,6 +741,100 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     return { platform: platform.template, cell: cell.template };
   }
 
+  function webDeploymentConfiguration(service, minimum, maximum) {
+    const config = service?.deploymentConfiguration;
+    return service?.desiredCount === 1 && config?.minimumHealthyPercent === minimum &&
+      config.maximumPercent === maximum && config.deploymentCircuitBreaker?.enable === true &&
+      config.deploymentCircuitBreaker.rollback === true;
+  }
+
+  async function checkWebRollout(current, candidate, legacyOpeningFence) {
+    const prior = describeRelease(current);
+    if (!target || !prior) return;
+    const configuration = candidate.Resources.Service.Properties.DeploymentConfiguration;
+    requireFact(candidate.Resources.Service.Properties.DesiredCount === 1 &&
+      configuration.MinimumHealthyPercent === 100 && configuration.MaximumPercent === 200 &&
+      configuration.DeploymentCircuitBreaker?.Enable === true && configuration.DeploymentCircuitBreaker?.Rollback === true,
+    "WEB_ROLLOUT_REQUIRES_HEALTHY_OVERLAP");
+    const old = current.template.Resources.Service.Properties.DeploymentConfiguration;
+    const response = await call("ecs", "describe-services", { cluster: prior.cluster, services: [prior.serviceArn] });
+    const service = only(response.services, "ECS_SERVICE");
+    requireFact(!response.failures?.length && service.serviceArn === prior.serviceArn && service.status === "ACTIVE" &&
+      service.taskDefinition === prior.taskDefinitionArn && service.runningCount === 1 && service.pendingCount === 0 &&
+      service.deployments?.length === 1 && service.deployments[0].rolloutState === "COMPLETED" &&
+      webDeploymentConfiguration(service, old.MinimumHealthyPercent, old.MaximumPercent), "WEB_ROLLOUT_SOURCE_UNCONFIRMED");
+    const variables = prior.definition.ContainerDefinitions.find(row => row.Name === "web")?.Environment ?? [];
+    if (!variables.some(row => row.Name === "TECHLONG_FIRST_OPEN_WEB_CHILD_ENABLED" && row.Value === "true")) return;
+    if (legacyWebOpeningSource(prior)) {
+      verifyLegacyWebOpeningFence(prior, legacyOpeningFence);
+      return;
+    }
+    const tasks = await call("ecs", "list-tasks", { cluster: prior.cluster, serviceName: service.serviceName, desiredStatus: "RUNNING" });
+    requireFact(!tasks.nextToken && tasks.taskArns?.length === 1, "WEB_ROLLOUT_SOURCE_UNCONFIRMED");
+    const protectedTasks = await call("ecs", "get-task-protection", { cluster: prior.cluster, tasks: tasks.taskArns });
+    const protection = only(protectedTasks.protectedTasks, "WEB_OPENING_TASK_PROTECTION_UNCONFIRMED");
+    requireFact(!protectedTasks.failures?.length && protection.taskArn === tasks.taskArns[0] &&
+      typeof protection.protectionEnabled === "boolean", "WEB_OPENING_TASK_PROTECTION_UNCONFIRMED");
+    requireFact(!protection.protectionEnabled, "WEB_OPENING_IN_PROGRESS");
+  }
+
+  async function observeWebOverlap(current, stage) {
+    const previous = describeRelease(current);
+    const service = current.template.Resources.Service.Properties.ServiceName;
+    const group = current.bindings.FirstOpenSharedWebTargetGroup.physicalId;
+    const { taskArns, nextToken } = await call("ecs", "list-tasks", { cluster: previous.cluster, serviceName: service, desiredStatus: "RUNNING" });
+    requireFact(!nextToken && taskArns?.length >= 1 && taskArns.length <= 2 && new Set(taskArns).size === taskArns.length,
+      "WEB_ROLLOUT_TASKS_UNCONFIRMED");
+    const [{ tasks, failures }, { TargetHealthDescriptions }] = await Promise.all([
+      call("ecs", "describe-tasks", { cluster: previous.cluster, tasks: taskArns }),
+      call("elbv2", "describe-target-health", { TargetGroupArn: group }),
+    ]);
+    requireFact(!failures?.length && tasks?.length === taskArns.length &&
+      new Set(tasks.map(task => task.taskArn)).size === taskArns.length &&
+      tasks.every(task => taskArns.includes(task.taskArn) && task.group === "service:" + service &&
+        task.clusterArn === previous.cluster), "WEB_ROLLOUT_TASKS_UNCONFIRMED");
+    const nextTasks = tasks.filter(task => task.taskDefinitionArn !== previous.taskDefinitionArn);
+    if (nextTasks.length) {
+      const { StackResourceDetail: resource } = await cfn("describe-stack-resource", {
+        StackName: current.stackId, LogicalResourceId: "TaskDefinition",
+      });
+      requireFact(resource?.StackId === current.stackId && resource.LogicalResourceId === "TaskDefinition" &&
+        resource.ResourceType === "AWS::ECS::TaskDefinition" && nextTasks.every(task => task.taskDefinitionArn === resource.PhysicalResourceId),
+      "WEB_ROLLOUT_CANDIDATE_UNCONFIRMED");
+      const { taskDefinition } = await call("ecs", "describe-task-definition", { taskDefinition: resource.PhysicalResourceId });
+      const intended = stage.target.Resources.TaskDefinition.Properties;
+      const expected = intended.ContainerDefinitions.find(row => row.Name === "web");
+      const actual = taskDefinition?.containerDefinitions?.find(row => row.name === "web");
+      const values = (pairs, key, value) => Object.fromEntries((pairs ?? []).map(row => [row[key], row[value]]));
+      requireFact(taskDefinition?.taskDefinitionArn === resource.PhysicalResourceId && taskDefinition.status === "ACTIVE" &&
+        taskDefinition.family === intended.Family && taskDefinition.executionRoleArn === intended.ExecutionRoleArn &&
+        actual?.image === expected.Image &&
+        hash(values(actual.environment, "name", "value")) === hash(values(expected.Environment, "Name", "Value")) &&
+        hash(values(actual.secrets, "name", "valueFrom")) === hash(values(expected.Secrets, "Name", "ValueFrom")),
+      "WEB_ROLLOUT_CANDIDATE_UNCONFIRMED");
+    }
+    const health = tasks.map(task => {
+      const ip = task.attachments?.flatMap(row => row.details ?? []).find(row => row.name === "privateIPv4Address")?.value;
+      const targetHealth = TargetHealthDescriptions?.find(row => row.Target?.Id === ip && row.Target.Port === 3000)?.TargetHealth?.State;
+      const revision = task.taskDefinitionArn === previous.taskDefinitionArn ? "previous" : "candidate";
+      const expectedImage = revision === "previous" ? previous.imageDigest : stage.imageDigest;
+      const running = task.containers?.length === 1 && task.containers[0].lastStatus === "RUNNING" &&
+        task.containers[0].imageDigest === expectedImage;
+      const ready = task.lastStatus === "RUNNING" && targetHealth === "healthy" &&
+        running &&
+        (revision === "previous" && [undefined, "UNKNOWN"].includes(task.healthStatus) && !previous.definition.ContainerDefinitions[0].HealthCheck ||
+          task.healthStatus === "HEALTHY");
+      return { revision, state: task.lastStatus, health: task.healthStatus ?? null, targetHealth: targetHealth ?? null, ready };
+    });
+    requireFact(health.some(task => task.revision === "previous" && task.ready) ||
+      health.some(task => task.revision === "candidate" && task.ready) &&
+      (health.some(task => task.revision === "previous" && task.targetHealth === "draining") ||
+        rolloutReadback.some(rows => rows.some(task => task.revision === "candidate" && task.ready))),
+    "WEB_ROLLOUT_HANDOFF_UNCONFIRMED");
+    if (hash(rolloutReadback.at(-1) ?? null) !== hash(health)) rolloutReadback.push(health);
+    requireFact(health.some(task => task.ready), "WEB_ROLLOUT_NO_HEALTHY_TARGET");
+  }
+
   async function prepareWeb({ environment, receipt }) {
     const current = await readAll();
     requireFact(environment?.ready && hash(environment) === hash(current.environment), "ENVIRONMENT_CHANGED");
@@ -750,7 +843,14 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     const control = inputs.control ?? inputs.native?.control;
     requireFact(control?.database === "techlong_control" && (!control.host || control.host === environment.rds.host),
       "CONTROL_TARGET");
-    requireFact(target?.firstOpen?.enabled !== true || receipt?.purchaseReady && receipt?.firstOpenEnvironment && receipt.lifecycleReady,
+    const priorStripe = target && await readRunningStripe(request, current.release);
+    if (target) requireStripeTransition(priorStripe, target, { receipt: receipt?.stripeDrain, now });
+    if (priorStripe?.enabled && target.stripe?.enabled === false) {
+      requireFact(typeof verifyStripeDrain === "function", "STRIPE_DRAIN_LIVE_READBACK_REQUIRED");
+      await verifyStripeDrain(priorStripe);
+    }
+    await verifyStripePins(request, target ?? {});
+    requireFact(target?.firstOpen?.enabled !== true || receipt?.firstOpenEnvironment && receipt.lifecycleReady,
       "OPENING_INSTALLATION_RECEIPT");
     const openingVariables = target?.firstOpen?.enabled === true ?
       await verifyPermanentOpeningInstallation(request, target, environment, receipt.firstOpenEnvironment, control) : undefined;
@@ -763,7 +863,7 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
       openingIam = await verifyPermanentOpeningIam(request, iam);
     }
     const template = target ? renderPermanentSharedWeb(target, environment, portableFoundation(), release, control, receipt?.firstOpenEnvironment,
-      { purchaseReady: receipt?.purchaseReady, openingVariables }) :
+      { purchaseReady: receipt?.purchaseReady, stripeReady: receipt?.stripeReady, openingVariables }) :
       legacyWebTemplate(current, environment, release, control, receipt);
     const existingOpeningRole = current.platform.template.Resources.FirstOpenWebTaskRole;
     if (existingOpeningRole && !template.Resources.FirstOpenWebTaskRole) {
@@ -771,6 +871,7 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
       template.Resources.FirstOpenWebTaskRole = existingOpeningRole;
     }
     const stage = makeStackStage("platform", current.platform, template, "web");
+    if (stage.action !== "noop") await checkWebRollout(current.platform, template, receipt?.legacyOpeningFence);
     const [registry, path] = release.image.split(/\/(.*)/s);
     const repositoryName = path.split("@")[0];
     const imageDigest = digestOf(release.image);
@@ -806,6 +907,8 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     }
     const firstOpenInputs = target?.firstOpen && await verifyPermanentFirstOpenInputs(request, target);
     return { ...stage, domain, image: release.image, imageDigest, versions, ...(executionRole && { executionRole }),
+      ...(priorStripe && stage.action !== "noop" && { priorStripe, ...(receipt?.stripeDrain && { stripeDrain: receipt.stripeDrain }) }),
+      ...(receipt?.legacyOpeningFence && { legacyOpeningFence: receipt.legacyOpeningFence }),
       ...(firstOpenInputs && { firstOpenInputs }), ...(openingIam && { openingIam }) };
   }
 
@@ -838,11 +941,12 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     }
   }
 
-  async function runStackStage(stage, { token, writeOnce }) {
+  async function runStackStage(stage, { token, writeOnce, resuming }) {
     const name = changeSetName(stage, token);
     const current = await readExact(stage.side);
     if (readTarget(stage, current)) return;
     requireFact(stage.action !== "noop" && hash(snapshot(current)) === hash(stage.before), "UNAPPROVED_STACK_DRIFT");
+    if (stage.kind === "web") await checkWebRollout(current, stage.target, stage.legacyOpeningFence);
     if (stage.removal) {
       const retirement = managementRetirement(current);
       requireFact(hash(retirement) === hash(stage.removal[oldManagementListener]) &&
@@ -855,11 +959,17 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     "OTHER_CHANGE_SET");
     const plan = changeRequest(stage, token, current);
     const pendingInstall = target?.mode === "install" && await describe(stage.name);
+    const pendingUpdate = stage.kind === "web" && resuming && current && other.find(row => row.ChangeSetName === name);
     let changeRef;
     if (pendingInstall) {
       requireFact(approvedInstall?.token === token && pendingInstall.StackStatus === "REVIEW_IN_PROGRESS" &&
         targetOwnsStack(target, stage.side, pendingInstall), "APPROVED_INSTALL_STACK_STATE");
       changeRef = (await readInstallChange(stage, token, pendingInstall)).ref;
+    } else if (pendingUpdate) {
+      requireFact(pendingUpdate.StackId === current.stackId && pendingUpdate.ChangeSetId?.startsWith(
+        `arn:${scope.partition}:cloudformation:${scope.region}:${scope.account}:changeSet/${name}/`
+      ), "CHANGE_SET_ACK");
+      changeRef = { StackName: current.stackId, ChangeSetName: pendingUpdate.ChangeSetId };
     } else {
       const ack = await writeOnce(key + "/create", plan, () => cfn("create-change-set", plan));
       requireFact(typeof ack?.Id === "string" && ack.Id.startsWith(
@@ -877,7 +987,17 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     reviewChangeSet(preview, stage, changeSetId, stackId);
     await checkChangeTemplate(stage, changeRef);
     if (current) {
-      requireFact(hash(snapshot(await readExact(stage.side))) === hash(stage.before), "STACK_CHANGED_BEFORE_EXECUTE");
+      const beforeExecute = await readExact(stage.side);
+      requireFact(hash(snapshot(beforeExecute)) === hash(stage.before), "STACK_CHANGED_BEFORE_EXECUTE");
+      if (stage.kind === "web") {
+        await checkWebRollout(beforeExecute, stage.target, stage.legacyOpeningFence);
+        if (target) {
+          const live = await readRunningStripe(request, describeRelease(beforeExecute));
+          requireFact(hash(live) === hash(stage.priorStripe ?? null), "STRIPE_RUNNING_APPROVAL_CHANGED");
+          requireStripeTransition(live, target, { receipt: stage.stripeDrain, now });
+          if (live?.enabled && target.stripe?.enabled === false) await verifyStripeDrain(live);
+        }
+      }
     } else {
       const pending = await describe(stage.name, stackId);
       requireFact(pending?.StackStatus === "REVIEW_IN_PROGRESS", "CREATE_STACK_CHANGED_BEFORE_EXECUTE");
@@ -888,6 +1008,9 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     await writeOnce(key + "/execute", execute, () => cfn("execute-change-set", execute));
     await poll(async () => {
       const status = await describe(stage.name, stackId);
+      if (target && current && stage.kind === "web" && status?.StackStatus === "UPDATE_IN_PROGRESS") {
+        await observeWebOverlap(current, stage);
+      }
       let change;
       try { change = await cfn("describe-change-set", changeRef); }
       catch (err) {
@@ -920,7 +1043,7 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     }
   }
 
-  async function confirmApprovedFoundation(approved) {
+  async function confirmApprovedFoundation(approved, publishedWeb) {
     const proposed = await prepareEnvironment();
     requireFact(approved.stacks.length === sides.length, "APPROVED_FOUNDATION_SCOPE");
     requireFact(new Set(approved.stacks.map(stage => stage.side)).size === sides.length &&
@@ -928,6 +1051,8 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
     for (const stage of approved.stacks) {
       const current = proposed.stacks.find(row => row.side === stage.side);
       requireFact(current, "APPROVED_FOUNDATION_SCOPE");
+      if (publishedWeb?.kind === "web" && stage.side === "platform" && stage.action === "noop" &&
+          current.action === "noop" && readTarget(publishedWeb, current.before)) continue;
       requireFact(hash(current) === hash(stage) || (current.side === stage.side && current.action === "noop" &&
         readTarget(stage, { ...current.before })), "UNAPPROVED_STACK_DRIFT");
     }
@@ -957,9 +1082,9 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
         service.loadBalancers?.length === 1 && service.loadBalancers[0].targetGroupArn === actual.environment.ingress.webTargetGroupArn &&
         service.loadBalancers[0].containerName === "web" && service.loadBalancers[0].containerPort === 3000,
       "ECS_BINDING");
-      const circuit = service.deploymentConfiguration?.deploymentCircuitBreaker;
       const network = service.networkConfiguration?.awsvpcConfiguration;
-      requireFact(circuit?.enable === true && circuit.rollback === true && service.desiredCount === 1 &&
+      const expected = actual.platform.template.Resources.Service.Properties.DeploymentConfiguration;
+      requireFact(webDeploymentConfiguration(service, expected.MinimumHealthyPercent, expected.MaximumPercent) &&
         service.platformVersion === "1.4.0" && network?.assignPublicIp === "ENABLED" &&
         hash((network.subnets ?? []).slice().sort()) === hash(actual.environment.publicSubnets.map(row => row.id).sort()) &&
         hash(network.securityGroups ?? []) === hash([actual.platform.bindings.FirstOpenPlatformWebSecurityGroup.physicalId]),
@@ -969,6 +1094,8 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
       const td = taskDefinitionResponse.taskDefinition;
       const container = only(td?.containerDefinitions, "TASK_CONTAINER");
       const intended = only(target.definition.ContainerDefinitions, "TASK_TEMPLATE_CONTAINER");
+      const expectedHealth = intended.HealthCheck && { command: intended.HealthCheck.Command, interval: intended.HealthCheck.Interval,
+        timeout: intended.HealthCheck.Timeout, retries: intended.HealthCheck.Retries, startPeriod: intended.HealthCheck.StartPeriod };
       const sameByName = (a, b) => hash((a ?? []).slice().sort((x, y) => x.name.localeCompare(y.name))) ===
         hash((b ?? []).slice().sort((x, y) => x.name.localeCompare(y.name)));
       const roleName = actual.platform.bindings.FirstOpenWebTaskRole?.physicalId;
@@ -980,6 +1107,7 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
         td.cpu === target.definition.Cpu && td.memory === target.definition.Memory &&
         container.name === "web" && container.image === target.image &&
         hash(container.command ?? []) === hash(intended.Command) && !container.logConfiguration &&
+        hash(container.healthCheck ?? null) === hash(expectedHealth ?? null) &&
         sameByName(container.secrets, intended.Secrets.map(s => ({ name: s.Name, valueFrom: s.ValueFrom }))) &&
         sameByName(container.environment, intended.Environment.map(e => ({ name: e.Name, value: e.Value }))),
       "TASK_DEFINITION_BINDING");
@@ -990,7 +1118,8 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
       const running = only(task.containers, "RUNNING_CONTAINER");
       const privateIp = task.attachments?.flatMap(a => a.details ?? []).find(d => d.name === "privateIPv4Address")?.value;
       if (runtime.failures?.length || !privateIp || task.taskArn !== active.taskArns[0] || task.lastStatus !== "RUNNING" ||
-          task.taskDefinitionArn !== target.taskDefinitionArn || running.lastStatus !== "RUNNING" || running.imageDigest !== target.imageDigest) return null;
+          task.taskDefinitionArn !== target.taskDefinitionArn || running.lastStatus !== "RUNNING" || running.imageDigest !== target.imageDigest ||
+          intended.HealthCheck && task.healthStatus !== "HEALTHY") return null;
       const { webTargetGroupArn, httpsListenerArn } = actual.environment.ingress;
       const [health, rule, dns] = await Promise.all([
         call("elbv2", "describe-target-health", { TargetGroupArn: webTargetGroupArn }),
@@ -1020,5 +1149,6 @@ export function createPermanentCloud({ scope, inputs, target, request, foundatio
   }
 
   return { inspect, prepareEnvironment, prepareWeb, applyStage, verifyWeb, completedStages: () => [...completedInstalls.values()],
+    rolloutReadback: () => [...rolloutReadback],
     ...(target && { preflight, confirmApprovedFoundation }) };
 }

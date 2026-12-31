@@ -8,9 +8,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { readPlatformStripe } from '../lib/payments/platform-stripe-config.ts';
+import { platformStripeCheckoutFlag, readPlatformStripe } from '../lib/payments/platform-stripe-config.ts';
 import { ingressHandler, ingressPolicy } from '../ops/platform-hosting-v1/ingress.mjs';
 import { fixture, plan, partialIndex, settlementDdl } from './fixtures/platform-stripe-database.mjs';
+import { resolvePortableWebTaskSecrets } from './fixtures/platform-portable-web-secrets.mjs';
 
 const requestScope = new AsyncLocalStorage();
 const root = new URL('../', import.meta.url);
@@ -44,6 +45,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 const checkout = await import('../app/api/workspaces/[workspaceId]/checkout/route.ts');
 const purchase = await import('../app/api/workspaces/[workspaceId]/purchase-orders/route.ts');
+const orderRead = await import('../app/api/workspaces/[workspaceId]/purchase-orders/[orderId]/route.ts');
 const webhook = await import('../app/api/stripe/webhook/route.ts');
 const { default: billingPage } = await import('../app/dashboard/billing/page.tsx');
 const { default: plansPage } = await import('../app/dashboard/plans/page.tsx');
@@ -64,9 +66,9 @@ function useStripeDouble(t) {
   });
 }
 
-function auditRoutes(model, workspaceId = model.account.workspace.id) {
+function auditRoutes(model, workspaceId = model.account.workspace.id, userId = model.account.user.id, planId = plan.id) {
   const base = `${model.origin}/api/workspaces/${workspaceId}`;
-  const context = { ...model, account: { ...model.account, workspace: { id: workspaceId } } };
+  const context = { ...model, account: { ...model.account, user: { ...model.account.user, id: userId }, workspace: { id: workspaceId } } };
   const params = { params: Promise.resolve({ workspaceId }) };
   const post = (url, body) => new Request(url, {
     method: 'POST', headers: { 'content-type': 'application/json', origin: model.origin }, body: JSON.stringify(body),
@@ -75,11 +77,11 @@ function auditRoutes(model, workspaceId = model.account.workspace.id) {
     run: fn => requestScope.run(context, fn),
     checkout: subscriptionId => requestScope.run(context, () => checkout.POST(post(base + '/checkout', { subscriptionId }), params)),
     openResponse: renewalSubscriptionId => requestScope.run(context, () => purchase.POST(post(base + '/purchase-orders', {
-      planId: plan.id, renewalSubscriptionId,
+      planId, renewalSubscriptionId,
     }), params)),
     async open(renewalSubscriptionId) {
       const response = await requestScope.run(context, () => purchase.POST(post(base + '/purchase-orders', {
-        planId: plan.id, renewalSubscriptionId,
+        planId, renewalSubscriptionId,
       }), params));
       assert.ok(response.ok, await response.clone().text());
       return (await response.json()).data.purchaseOrderId;
@@ -109,6 +111,152 @@ function settlementFixture(adapter, label) {
   }
   return model;
 }
+
+if (process.env.TEST_STRIPE_STANDALONE_WEB_TASK) test('S13 deployed Stripe task pays and renews with no first-open configuration', async t => {
+  useStripeDouble(t);
+  const task = JSON.parse(process.env.TEST_STRIPE_STANDALONE_WEB_TASK);
+  const runtimeEnvironment = { ...task.variables, ...resolvePortableWebTaskSecrets(task),
+    AWS_EXECUTION_ENV: 'AWS_ECS_FARGATE', ECS_CONTAINER_METADATA_URI_V4: 'http://169.254.170.2/v4/offline-fixture' };
+  assert.equal(runtimeEnvironment.TECHLONG_PLATFORM_STRIPE_ENABLED, 'true');
+  assert.equal(runtimeEnvironment.TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON, undefined);
+  const history = task.controlHistory;
+  const productPlan = history && { ...plan, ...history.plans[0],
+    product_id: history.products[0].id, template_version_id: history.app_instance_template_versions[0].id,
+    template_id: history.app_instance_templates[0].id, template_version_status: 'published', template_status: 'active' };
+  const model = fixture(task.region, 'standalone', task.variables.TECHLONG_PLATFORM_STRIPE_MODE,
+    { runtimeEnvironment, ...(history && { controlHistory: history, productPlan }) });
+  const start = model.snapshot();
+  const existing = start.subscriptions.find(row => row.status === 'active');
+  const manual = start.subscriptions.find(row => row.status === 'manual_pending');
+  const renewal = auditRoutes(model, existing.workspace_id, history?.workspaces.find(row => row.id === existing.workspace_id)?.owner_id, productPlan?.id);
+  const missingFulfillment = await renewal.openResponse();
+  assert.equal(missingFulfillment.status, 409);
+  assert.equal((await missingFulfillment.json()).error.code, 'PURCHASE_FULFILLMENT_NOT_READY');
+  const renewals = task.renewals ?? 1;
+  for (let count = 0; count < renewals; count++) {
+    const orderId = await renewal.open(existing.id);
+    assert.equal((await renewal.deliver(renewal.event(orderId))).status, 200);
+  }
+  const billing = auditRoutes(model, manual.workspace_id, history?.workspaces.find(row => row.id === manual.workspace_id)?.owner_id);
+  const checkout = await billing.checkout(manual.id);
+  assert.equal(checkout.status, 200);
+  const checkoutId = (await checkout.json()).data.checkoutId;
+  const { env: realBindings } = await import('../ops/platform-hosting-v1/bindings.mjs');
+  const before = process.env[platformStripeCheckoutFlag];
+  try {
+    process.env[platformStripeCheckoutFlag] = task.drainCheckoutFlag;
+    assert.equal(realBindings[platformStripeCheckoutFlag], 'false');
+    model.bindings[platformStripeCheckoutFlag] = realBindings[platformStripeCheckoutFlag];
+  } finally {
+    if (before === undefined) delete process.env[platformStripeCheckoutFlag];
+    else process.env[platformStripeCheckoutFlag] = before;
+  }
+  const refused = await renewal.openResponse(existing.id);
+  assert.equal(refused.status, 503);
+  assert.equal((await refused.json()).error.code, 'STRIPE_CHECKOUT_DRAINING');
+  const inFlight = billing.event(checkoutId);
+  assert.equal((await billing.deliver(inFlight)).status, 200);
+  const after = model.snapshot();
+  assert.equal((await billing.deliver(inFlight)).status, 200);
+  assert.deepEqual(model.snapshot(), after);
+  assert.equal(after.subscriptionUpdates, renewals + 1);
+  assert.equal(after.subscriptions.length, 3);
+  assert.deepEqual(after.payments.slice(0, start.payments.length), start.payments);
+  assert.deepEqual(after.payments.slice(start.payments.length).map(payment => payment.status), Array(renewals + 1).fill('paid'));
+  assert.deepEqual([after.instances.length, after.jobs.length, model.counters.childDispatchCalls],
+    [start.instances.length, start.jobs.length, 0]);
+  if (history) assert.ok(after.subscriptions.find(row => row.id === existing.id).current_period_end > existing.current_period_end);
+  t.diagnostic(`S13 payment=1, renewal=${renewals}, new subscriptions=0, tenant instances=0, child starts=0`);
+});
+
+test('A09 the deployed order endpoint rechecks current drain state with the bound acceptance user', async t => {
+  const suffix = 'a'.repeat(24);
+  const workspaceId = 'wsp_' + suffix, orderId = 'ord_' + suffix, paymentId = 'pay_' + suffix, userId = 'usr_' + suffix;
+  const settings = {
+    TECHLONG_PLATFORM_STRIPE_ENABLED: 'true', TECHLONG_PLATFORM_STRIPE_MODE: 'test',
+    TECHLONG_PLATFORM_STRIPE_ACCEPT_NEW_CHECKOUTS: 'false', TECHLONG_PLATFORM_STRIPE_DRAIN_FIXTURE: suffix,
+    AWS_EXECUTION_ENV: 'AWS_ECS_FARGATE', AWS_REGION: 'ca-central-1',
+    ECS_CONTAINER_METADATA_URI_V4: 'http://169.254.170.2/v4/offline',
+  };
+  const saved = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const history = {
+    subscriptions: [], deployment_jobs: [], app_instances: [], payment_checkout_sessions: [], payment_webhook_events: [],
+    users: [{ id: userId, email: suffix + '@acceptance.invalid', status: 'active', is_platform_admin: 0 }],
+    workspaces: [{ id: workspaceId, owner_id: userId }],
+    workspace_members: [{ workspace_id: workspaceId, user_id: userId, role: 'owner' }],
+    payment_records: [{ id: paymentId, workspace_id: workspaceId, provider: 'manual', status: 'pending', payment_method: 'manual',
+      recorded_by_user_id: userId, amount: 100, currency: 'CAD' }],
+    subscription_purchase_orders: [{ id: orderId, workspace_id: workspaceId, payment_record_id: paymentId,
+      status: 'draft', provider: 'stripe', created_by_user_id: userId, order_type: 'new_subscription', amount: 100, currency: 'CAD' }],
+  };
+  const base = 'arn:aws:ecs:ca-central-1:111122223333';
+  const identity = { taskArn: base + ':task/offline/' + 'b'.repeat(32), taskDefinitionArn: base + ':task-definition/offline:12' };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, settings.ECS_CONTAINER_METADATA_URI_V4 + '/task');
+    assert.equal(options.redirect, 'error');
+    return Response.json({ TaskARN: identity.taskArn, Cluster: base + ':cluster/offline', Family: 'offline', Revision: '12', LaunchType: 'FARGATE' });
+  });
+  const read = (rows, actor = userId) => {
+    const model = fixture('ca-central-1', 'drain-audit', 'test', { controlHistory: rows });
+    const request = new Request(`${model.origin}/api/workspaces/${workspaceId}/purchase-orders/${orderId}`, {
+      headers: { 'x-techlong-stripe-drain': 'readback-v1' },
+    });
+    return auditRoutes(model, workspaceId, actor).run(() => orderRead.GET(request, { params: Promise.resolve({ workspaceId, orderId }) }));
+  };
+  assert.equal((await read(history, 'another-user')).status, 403);
+  assert.deepEqual(await (await read(history)).json(), { ready: true, mode: 'test', ...identity });
+  history.payment_webhook_events.push({ provider: 'stripe', processing_status: 'pending' });
+  const late = await read(history);
+  assert.equal(late.status, 409);
+  assert.deepEqual(await late.json(), { ready: false, mode: 'test', ...identity });
+  history.payment_webhook_events[0].processing_status = 'processed';
+  assert.equal((await read(history)).status, 200);
+  history.payment_records[0].reference = 'cs_test_fixture';
+  assert.equal((await read(history)).status, 409);
+  delete history.payment_records[0].reference;
+  history.payment_records[0].amount = 1;
+  assert.equal((await read(history)).status, 409);
+  history.payment_records[0].amount = 100;
+  history.subscription_purchase_orders[0].provider_payment_id = 'pi_linked_fixture';
+  assert.equal((await read(history)).status, 409);
+});
+
+test('A15 overlapping Web revisions confirm a signed renewal exactly once across Webhook keys', async t => {
+  useStripeDouble(t);
+  const previous = fixture('ca-central-1', 'rollover');
+  const subscription = previous.snapshot().subscriptions.find(row => row.status === 'active');
+  const original = auditRoutes(previous);
+  const order = await original.open(subscription.id);
+  const event = original.event(order);
+  const nextKey = 'whsec_rotated_webhook_for_offline_overlap';
+  const candidate = auditRoutes({ ...previous,
+    environment: { ...previous.environment, STRIPE_WEBHOOK_SECRET: nextKey },
+    bindings: { ...previous.bindings, STRIPE_WEBHOOK_SECRET: nextKey } });
+  const raw = JSON.stringify(event);
+  const writesBefore = previous.snapshot().subscriptionUpdates ?? 0;
+  assert.equal((await candidate.deliver(event, sign(previous, raw))).status, 400);
+  assert.equal(previous.snapshot().subscriptionUpdates ?? 0, writesBefore);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = sign(previous, raw, timestamp) + ',' +
+    sign({ environment: { STRIPE_WEBHOOK_SECRET: nextKey } }, raw, timestamp).split(',')[1];
+  const replies = await Promise.all([original.deliver(event, signature, raw), candidate.deliver(event, signature, raw)]);
+  assert.ok(replies.some(response => response.ok));
+  assert.equal((await candidate.deliver(event, signature, raw)).status, 200);
+  const reconciled = previous.snapshot();
+  assert.equal(reconciled.subscriptionUpdates, writesBefore + 1);
+  assert.equal(reconciled.events.filter(row => row.provider_event_id === event.id).length, 1);
+  assert.equal(reconciled.orders.find(row => row.id === order).status, 'paid');
+  assert.equal(previous.counters.childDispatchCalls, 0);
+  assert.equal((await original.deliver(event, signature, raw)).status, 200);
+  assert.deepEqual(previous.snapshot(), reconciled);
+});
 
 for (const adapter of ['RDS', 'Neon']) test(`settlement audit counterexamples through ${adapter}`, async t => {
   useStripeDouble(t);

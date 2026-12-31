@@ -2,7 +2,17 @@
 
 2026-10-27，America/Winnipeg。本手册将用户已确认的讨论固化为后续工作的执行准则；不是新的生产读取、数据库写入、权限安装、调度、部署或删除许可。未来明确的用户指示可调整主线，但必须先记录调整，不静默扩展范围。
 
-## 当前工作：SaaS 平台 Stripe 独立支付第一阶段
+## 当前工作：SaaS 平台 Stripe 独立支付第二阶段
+
+**当前检查点｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。原 249 项全部匹配，新增 2 项独立测试含 31 个参数化场景，共 251 项通过。三条审核反例均阻断写入，原固定版本权限保留。真实部署另行授权，T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
+
+**上一轮侧线程四项审核修正记录。** 原 246 项按名称及出现次数全部匹配，新增 3 项，共 249 项通过。A01–A20、S01–S32 和三组双环境业务联测通过。 [第 6.1 节历史记录](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-side-review)
+
+**上一轮第二阶段验收记录。** 原 244 项和新增 2 项均通过，A01–A20、S01–S32 全部通过。加拿大同批完成旧 Web 接管及已有订阅付款。两套环境各完成三单开通和三次续费。 [第 6.1 节历史记录](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-followup)
+
+**第二阶段第一部分历史回执。** S01–S20、原 165 项及另 46 项定向测试通过，两套模拟环境各完成三单开通和原订阅三次续费。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2)
+
+### 第一阶段历史回执
 
 **当前检查点｜第一阶段 SaaS 平台 Stripe 独立支付离线验收通过。** E09 和 E12 修复完成，E01–E15、M01–M12、H01–H15、原 157 个测试及两套环境完整开通和续费均重新通过。合计 165 项通过，失败、跳过和取消均为零。唯一下一步是等待独立审核。T4.3 正式切换继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-independence)
 

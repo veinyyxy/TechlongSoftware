@@ -1,4 +1,20 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+export function resolvePortableWebTaskSecrets(deployed, allow = () => true) {
+  const provider = JSON.parse(readFileSync(deployed.providerLedgerPath, 'utf8')).environments[deployed.foundationStackName];
+  const secrets = [...Object.values(provider.stripeSecrets), ...Object.values(provider.controlFoundation.secrets)];
+  return Object.fromEntries(deployed.secretBindings.filter(row => row.Name !== 'TECHLONG_PLATFORM_RDS_CA_PEM' && allow(row.Name))
+    .map(({ Name, ValueFrom }) => {
+      const [,,,,,,, key,, version] = ValueFrom.split(':');
+      const arn = ValueFrom.split(':').slice(0, 7).join(':');
+      const secret = secrets.find(row => row.ARN === arn);
+      assert.ok(secret?.VersionIdsToStages[version]?.length, 'ECS must resolve the exact simulated Secret version');
+      const value = (secret.versions?.[version] ?? JSON.parse(secret.value))[key];
+      assert.equal(typeof value, 'string');
+      return [Name, value];
+    }));
+}
 
 export function portableWebInjectedSecrets(variables, secretNames) {
   if (variables.TECHLONG_PLATFORM_FIRST_PURCHASE !== 'enabled-v1') return {};

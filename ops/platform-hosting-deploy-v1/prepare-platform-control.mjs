@@ -1,10 +1,12 @@
+import { platformStripeDrainColumns, platformStripeDrainSql } from '../../lib/payments/platform-stripe-drain.mjs'
+import { installLegacyWebOpeningFence, legacyWebOpeningSource, readLegacyWebOpeningFence } from './legacy-web-opening-handoff.mjs'
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { readRdsControlDatabaseTarget, rdsControlPoolOptions } from '../../db/postgres-rds.ts'
 import { STATEMENTS as WEB_ROLE_STATEMENTS } from '../platform-web-database-role-v1/contract.mjs'
-import { portableFirstPurchaseInstallStatements, portableFirstPurchaseUpgradeStatements } from '../platform-web-database-role-v1/sandbox-first-purchase-ddl.ts'
+import { portableFirstPurchaseInstallStatements, portableFirstPurchaseModeChangeStatements, portableFirstPurchaseUpgradeStatements } from '../platform-web-database-role-v1/sandbox-first-purchase-ddl.ts'
 import { firstOpenRdsControlGrantPlan, firstOpenRdsReleaseDirectoryGrants,
   writerLifecycleClaimRead } from '../aws-sandbox/first-open-rds-control-grants.mjs'
 import { checkRdsCaBytes } from '../platform-hosting-v1/rds-ca.mjs'
@@ -16,8 +18,9 @@ import { describePlatformError, errorCode, isEntryPoint, printCli, readAwsIdenti
 import { createPermanentCloud } from './permanent-cloud.mjs'
 import { bindPermanentFirstOpenEnvironment, permanentFirstOpenTenantParameters,
   verifyPermanentFirstOpenInputs } from './permanent-first-open-environment.mjs'
-import { platformStripeMode, readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
-import { permanentPurchaseDigest, readPermanentPurchaseCatalog } from './permanent-purchase.mjs'
+import { platformPurchaseMode, platformStripeSettings, readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
+import { readRunningStripe, readStripeDrainTask, requireStripeTransition } from './platform-stripe-preparation.mjs'
+import { permanentPurchaseDigest, readPermanentPurchaseCatalog, stripeBillingDigest, stripeBillingMigrations } from './permanent-purchase.mjs'
 import { installPermanentReleaseDirectory, readPermanentReleaseDirectory, registerPermanentTenantRelease,
   releaseOwnerRole, verifyPermanentTenantRelease } from './permanent-release-catalog.mjs'
 import { checkManagedControlPreparation, managedAcceptanceToken, managedAdminUrl, readControlCa, readControlLogin } from './control-preparation-runtime.mjs'
@@ -34,8 +37,6 @@ const firstOpenLifecycleMigrations = ['0017_first_open_approval_snapshots.sql', 
   '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql',
   '0022_first_open_payment_reapproval.sql', '0023_first_open_writer_lifecycle_claim.sql',
   '0024_first_open_tenant_namespace.sql']
-const stripeBillingMigrations = ['0025_platform_stripe_billing.sql', '0026_stripe_subscription_settlement.sql',
-  '0027_stripe_settlement_confirmation.sql', '0028_stripe_original_event_and_review.sql', '0029_stripe_signed_payment_event.sql']
 const readStripeIndexSql = `SELECT i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
     AND i.indnkeyatts = 1 AND i.indnatts = 1 AND a.attname = 'subscription_id' AS "validKey",
     pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate
@@ -476,8 +477,8 @@ async function seedAcceptance(client, target, record, sessionToken, stamp) {
   await client.query(`INSERT INTO public.payment_records(id,workspace_id,amount,currency,payment_method,recorded_by_user_id,created_at,updated_at)
     VALUES($1,$2,$3,$4,'manual',$5,$6,$6)`, [paymentRecordId, workspaceId, amount, currency, user, stamp])
   await client.query(`INSERT INTO public.subscription_purchase_orders
-    (id,workspace_id,product_id,plan_id,template_version_id,payment_record_id,amount,currency,billing_interval,created_by_user_id,created_at,updated_at)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'monthly',$9,$10,$10)`, [orderId, workspaceId, product, plan, version, paymentRecordId, amount, currency, user, stamp])
+    (id,workspace_id,product_id,plan_id,template_version_id,payment_record_id,amount,currency,billing_interval,created_by_user_id,created_at,updated_at,provider,status)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'monthly',$9,$10,$10,'manual','draft')`, [orderId, workspaceId, product, plan, version, paymentRecordId, amount, currency, user, stamp])
   await client.query(`INSERT INTO public.auth_sessions(id,user_id,token_hash,expires_at,last_seen_at,created_at) VALUES($1,$2,$3,$4,$5,$5)`,
     [id, user, sha256(sessionToken), stamp + acceptanceTtlMs, stamp])
 }
@@ -499,7 +500,7 @@ async function readAcceptanceSession(client, target, record, tokenHash) {
   return { session, tokenMatches: row.tokenMatches === true }
 }
 
-export async function inspectControlFoundation({ config, target, request }) {
+export async function inspectControlFoundation({ config, target, request, now }) {
   const { scope } = target
   const { control } = targetReleaseInputs(config.target, target)
   const cloud = createPermanentCloud({ scope, target, inputs: { network: target.network, databases: target.rds, roles: target.roles }, request })
@@ -507,7 +508,14 @@ export async function inspectControlFoundation({ config, target, request }) {
   requireState(control && environment?.ready && (!control.host || environment.rds.host === control.host), 'CONTROL_FOUNDATION_REQUIRED')
   await verifyControlSecretPins({ request, scope, control, target, enableOpening: Boolean(target.firstOpen) })
   const firstOpenInputs = await verifyPermanentFirstOpenInputs(request, target)
-  return { environment, release: Boolean(release), firstOpenInputs: firstOpenInputs ?? null }
+  const stripeDeployment = await readRunningStripe(request, release)
+  requireStripeTransition(stripeDeployment, target, { receipt: config.controlReceipt?.stripeDrain, now })
+  const stripeDrainTask = platformStripeSettings(target)?.draining && stripeDeployment?.draining
+    ? await readStripeDrainTask(request, release) : null
+  const legacyOpeningSource = legacyWebOpeningSource(release)
+  return { environment, release: Boolean(release), firstOpenInputs: firstOpenInputs ?? null,
+    ...(stripeDeployment && { stripeDeployment }), ...(stripeDrainTask && { stripeDrainTask }),
+    ...(legacyOpeningSource && { legacyOpeningSource }) }
 }
 
 export async function createControlAdapter({ config, scope, request, transport, privateHandoff }) {
@@ -524,7 +532,8 @@ export async function createControlAdapter({ config, scope, request, transport, 
   requireState(tables.length > 0 && new Set(tables).size === tables.length, 'CONTROL_BASELINE_TABLES')
   const record = fixture(target.owner)
   const registration = targetEnvironment(target)
-  const purchaseMode = platformStripeMode(target)
+  const purchaseMode = platformPurchaseMode(target)
+  const needsTenantRelease = Boolean(purchaseMode || target.firstOpen?.enabled)
   const now = transport?.now ?? Date.now
   const portable = { region: scope.region, instanceId: target.rds.identifier, caSha256: target.rds.ca.sha256 }
   let ca, adminUrl, actualEnvironment
@@ -575,29 +584,59 @@ export async function createControlAdapter({ config, scope, request, transport, 
     return { ...catalog, purchase: { ...purchase, sha256: permanentPurchaseDigest(target, binding) } }
   }
   async function inspectFoundation() {
-    const { environment, release, firstOpenInputs } = privateHandoff?.foundation ?? await inspectControlFoundation({ config, target, request })
+    const { environment, release, firstOpenInputs, stripeDeployment, stripeDrainTask, legacyOpeningSource } = privateHandoff?.foundation ??
+      await inspectControlFoundation({ config, target, request, now })
     requireState(environment?.ready && (control.host === undefined || environment.rds.host === control.host), 'CONTROL_FOUNDATION_REQUIRED')
     control.host = environment.rds.host
     actualEnvironment = environment
     const projection = { stackId: environment.stackId, cellStackId: environment.cellStackId, rds: environment.rds }
     if (firstOpenInputs) Object.assign(projection, { ready: environment.ready, ingress: environment.ingress, media: environment.media,
       bindings: { Cluster: environment.bindings.Cluster }, publicSubnets: environment.publicSubnets, firstOpenInputs })
-    return { environment: projection, release }
+    return { environment: projection, release, stripeDeployment, stripeDrainTask, legacyOpeningSource }
+  }
+
+  async function readStripeDrain(client, task) {
+    if (!task) return null
+    const { user, email } = acceptanceIdentity(target.owner)
+    const counts = one(await client.query(platformStripeDrainSql,
+    [record.orderId, record.workspaceId, record.paymentRecordId, user, email, record.amount, record.currency]),
+    'STRIPE_DRAIN_CONTROL_READBACK')
+    requireState(counts.acceptanceVerified === true, 'STRIPE_DRAIN_ACCEPTANCE_BINDING')
+    requireState(['purchaseOrders', 'checkouts', 'webhooks'].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0),
+      'STRIPE_DRAIN_CONTROL_READBACK')
+    return { ...task, purchaseOrders: counts.purchaseOrders, checkouts: counts.checkouts, webhooks: counts.webhooks }
+  }
+
+  async function readStripeDrainAcl(client) {
+    const columns = Object.entries(platformStripeDrainColumns).flatMap(([table, names]) =>
+      names.map(name => `('${table}', '${name}')`)).join(', ')
+    return one(await client.query(`SELECT bool_and(pg_catalog.has_column_privilege($1, 'public.' || t.relation, t.column_name, 'SELECT'))
+      AS "stripeDrainAcl" FROM (VALUES ${columns}) AS t(relation, column_name)`, [control.logins.stripe.role]),
+    'STRIPE_DRAIN_ACL_READBACK').stripeDrainAcl === true
   }
 
   async function inspect() {
-    const { environment, release } = await inspectFoundation()
+    const { environment, release, stripeDeployment, stripeDrainTask, legacyOpeningSource } = await inspectFoundation()
     const bindings = { host: environment.rds.host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' }
     migrationPlan ??= (await planFirstOpenRds0014(bindings, portable)).plan
     const ledger = [...migrationPlan.priorLedger, migrationPlan.migration, ...later]
-    const verified = purchaseMode ? (privateHandoff ? privateHandoff.tenantRelease : await verifyPermanentTenantRelease(request, target.firstOpen, now)) : null
-    requireState(!purchaseMode || verified, 'CONTROL_TENANT_RELEASE_REVIEW_REQUIRED')
+    const verified = needsTenantRelease ? (privateHandoff ? privateHandoff.tenantRelease : await verifyPermanentTenantRelease(request, target.firstOpen, now)) : null
+    requireState(!needsTenantRelease || verified, 'CONTROL_TENANT_RELEASE_REVIEW_REQUIRED')
     const tenantRelease = verified?.release ?? null
-    const catalog = await inTransaction(connectAdmin, true, client => inspectCatalog(client, true, environment, undefined, tenantRelease))
+    const { catalog, stripeDrain, stripeDrainAcl, legacyOpeningFence } = await inTransaction(connectAdmin, true, async client => ({
+      catalog: await inspectCatalog(client, true, environment, undefined, tenantRelease), stripeDrain: await readStripeDrain(client, stripeDrainTask),
+      stripeDrainAcl: stripeDrainTask && await readStripeDrainAcl(client),
+      legacyOpeningFence: legacyOpeningSource && await readLegacyWebOpeningFence(client, legacyOpeningSource),
+    }))
     requireState(!verified || now() < verified.validUntil || catalog.releaseDirectory?.record === 'verified',
       'CONTROL_TENANT_RELEASE_REVIEW_EXPIRED')
-    requireState(catalog.mode !== 'initialize' || !release, 'CONTROL_INITIALIZATION_WITH_LIVE_WEB')
-    return { environment, catalog, record, registration, tenantRelease,
+    requireState(catalog.mode !== 'initialize' || !release && !config.controlReceipt, 'CONTROL_INITIALIZATION_WITH_LIVE_WEB')
+    if (config.controlReceipt?.migrationBinding?.databaseOid) requireState(
+      String(catalog.databaseOid) === String(config.controlReceipt.migrationBinding.databaseOid), 'CONTROL_EXISTING_DATABASE_OID_CHANGED')
+    requireState(catalog.purchase?.state !== 'mode-change' || !release || stripeDeployment?.enabled === false,
+      'STRIPE_ACTIVE_MODE_CHANGE_REQUIRES_DRAIN')
+    return { environment, catalog, record, registration, tenantRelease, ...(stripeDrain && { stripeDrain, stripeDrainAcl }),
+      ...(legacyOpeningSource && { legacyOpeningSource, legacyOpeningFence }),
       baselineSha256: sha256(baseline), ledger, pinsSha256: hash(control.logins) }
   }
 
@@ -690,6 +729,10 @@ export async function createControlAdapter({ config, scope, request, transport, 
         actual.baselineSha256 === approved.baselineSha256 && actual.pinsSha256 === approved.pinsSha256 &&
         hash(actual.ledger) === hash(approved.ledger) && hash(actual.tenantRelease) === hash(approved.tenantRelease),
       'APPROVED_CONTROL_TARGET_CHANGED')
+      requireState(hash(actual.stripeDrain ?? null) === hash(approved.stripeDrain ?? null), 'STRIPE_DRAIN_READBACK_CHANGED')
+      requireState(hash(actual.legacyOpeningSource ?? null) === hash(approved.legacyOpeningSource ?? null),
+        'LEGACY_OPENING_FENCE_SCOPE_CHANGED')
+      if (actual.legacyOpeningSource) requireState(actual.legacyOpeningFence.idle, 'WEB_OPENING_IN_PROGRESS')
       const credentials = await urls()
       requireState(new Set(Object.values(credentials).map(({ login }) => login.password)).size === Object.keys(credentials).length,
         'CONTROL_LOGIN_PASSWORD_COLLISION')
@@ -769,8 +812,10 @@ export async function createControlAdapter({ config, scope, request, transport, 
         initializes = true
       } else if (approved.catalog.mode === 'verify') {
         requireState(controlCatalogMatches(approved.catalog, actual.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
-        if (actual.catalog.appliedStripe !== stripeMigrations.length ||
-          ['absent', 'upgrade'].includes(actual.catalog.purchase?.state) || ['pending', 'upgrade'].includes(actual.catalog.lifecycle) ||
+        const needsFence = actual.legacyOpeningSource && !actual.legacyOpeningFence.installed
+        const needsDrainAcl = actual.stripeDrain && !actual.stripeDrainAcl
+        if (needsFence || needsDrainAcl || actual.catalog.appliedStripe !== stripeMigrations.length ||
+          ['absent', 'upgrade', 'mode-change'].includes(actual.catalog.purchase?.state) || ['pending', 'upgrade'].includes(actual.catalog.lifecycle) ||
           actual.catalog.releaseDirectory?.schema === 'absent' || actual.tenantRelease && actual.catalog.releaseDirectory?.record === 'absent') {
           await writeOnce('install-control-opening', approved, async () => {
             initiated = true
@@ -779,6 +824,10 @@ export async function createControlAdapter({ config, scope, request, transport, 
               const catalog = await inspectCatalog(client, false, approved.environment, databaseOid, actual.tenantRelease)
               requireState(hash(catalog) === hash(actual.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
               const { firstOpenEnvironment } = await verifyTargetEnvironment(client, registration, target, approved.environment)
+              if (needsFence) await installLegacyWebOpeningFence(client, actual.legacyOpeningSource)
+              if (needsDrainAcl) for (const [table, columns] of Object.entries(platformStripeDrainColumns)) {
+                await client.query(`GRANT SELECT (${columns.join(', ')}) ON public.${table} TO ${quote(control.logins.stripe.role)}`)
+              }
               if (catalog.releaseDirectory?.schema === 'absent') {
                 await client.query(`CREATE ROLE ${releaseOwnerRole} NOLOGIN NOINHERIT`)
                 await installPermanentReleaseDirectory(client)
@@ -788,6 +837,8 @@ export async function createControlAdapter({ config, scope, request, transport, 
                 for (const sql of portableFirstPurchaseInstallStatements(firstOpenEnvironment, purchaseMode)) await client.query(sql)
               } else if (catalog.purchase?.state === 'upgrade') {
                 for (const sql of portableFirstPurchaseUpgradeStatements(firstOpenEnvironment, purchaseMode)) await client.query(sql)
+              } else if (catalog.purchase?.state === 'mode-change') {
+                for (const sql of portableFirstPurchaseModeChangeStatements(firstOpenEnvironment, purchaseMode)) await client.query(sql)
               }
               if (['pending', 'upgrade'].includes(catalog.lifecycle)) {
                 if (catalog.lifecycle === 'pending') await assertNoUnresolvedLegacyExecution(client)
@@ -809,11 +860,20 @@ export async function createControlAdapter({ config, scope, request, transport, 
           })
         }
       }
-      const { independent, deploymentEnvironment, businessTables } = await inTransaction(connectAdmin, true, async client => ({
-        independent: await inspectCatalog(client, true, approved.environment, databaseOid, actual.tenantRelease),
-        deploymentEnvironment: await verifyTargetEnvironment(client, registration, target, approved.environment),
-        businessTables: await verifyBusinessSchemas(client, tables),
-      }))
+      const { independent, deploymentEnvironment, businessTables, stripeDrain } = await inTransaction(connectAdmin, true, async client => {
+        if (actual.stripeDrain) requireState(await readStripeDrainAcl(client), 'STRIPE_DRAIN_ACL_READBACK')
+        return { independent: await inspectCatalog(client, true, approved.environment, databaseOid, actual.tenantRelease),
+          deploymentEnvironment: await verifyTargetEnvironment(client, registration, target, approved.environment),
+          businessTables: await verifyBusinessSchemas(client, tables), stripeDrain: await readStripeDrain(client, actual.stripeDrain) }
+      })
+      let legacyOpeningFence
+      if (actual.legacyOpeningSource) {
+        const { body: fenceBody, ...identity } = actual.legacyOpeningSource
+        const installed = await inTransaction(connectAdmin, true, client => readLegacyWebOpeningFence(client, { ...identity, body: fenceBody }))
+        requireState(installed.idle && installed.installed, 'LEGACY_OPENING_FENCE_READBACK')
+        legacyOpeningFence = { ...identity, ...installed }
+      }
+      requireState(hash(stripeDrain) === hash(actual.stripeDrain ?? null), 'STRIPE_DRAIN_READBACK_CHANGED')
       requireState(independent.mode === 'verify', 'CONTROL_LEDGER_READBACK')
       requireState(independent.appliedStripe === stripeMigrations.length, 'CONTROL_STRIPE_LEDGER_READBACK')
       requireState(target.firstOpen?.enabled !== true || independent.lifecycle === 'verified', 'CONTROL_FIRST_OPEN_LIFECYCLE_READBACK')
@@ -848,11 +908,15 @@ export async function createControlAdapter({ config, scope, request, transport, 
         instance, database, logins: control.logins, record, migrationBinding, deploymentEnvironment, businessTables,
         ...(managedSession && { acceptanceNonce }),
         ...(tenantRelease && { tenantRelease }),
+        ...(stripeDrain && { stripeDrain: { ...stripeDrain, observedAt: new Date(now()).toISOString() } }),
+        ...(legacyOpeningFence && { legacyOpeningFence }),
         migration: { outcome: initializes ? 'applied' : 'already_applied', planSha256,
           migration: [migrationPlan.migration.filename, migrationPlan.migration.checksum] },
         evidence: { databaseSwitchSha256: hash({ physical: approved.environment, connections, deploymentEnvironment, businessTables }),
+          controlLedgerSha256: hash(actual.ledger), controlLedgerVersion: actual.ledger.at(-1).filename,
           ...(deploymentEnvironment.firstOpenEnvironment && { firstOpenEnvironmentSha256: hash(deploymentEnvironment.firstOpenEnvironment) }),
           ...(independent.purchase && { portablePurchaseSha256: independent.purchase.sha256 }),
+          ...(target.stripe !== undefined && { stripeBillingSha256: await stripeBillingDigest() }),
           ...(independent.lifecycle === 'verified' && { firstOpenLifecycleSha256:
             hash({ version: 'lifecycle/v4', environment: deploymentEnvironment.firstOpenEnvironment, tenantRelease }) }),
           migration0014ReadbackSha256: hash({ ...independent, ledger: actual.ledger }), secretBindingsSha256: hash(control.logins) } }
@@ -869,7 +933,7 @@ function controlCatalogMatches(expected, actual) {
   const { purchase: actualPurchase, lifecycle: actualLifecycle, appliedLifecycle: actualCount, appliedStripe: actualStripe,
     releaseDirectory: actualDirectory, ...actualCatalog } = actual
   const samePurchase = hash(expectedPurchase ?? null) === hash(actualPurchase ?? null) ||
-    ['absent', 'upgrade'].includes(expectedPurchase?.state) && actualPurchase?.state === 'verified' && expectedPurchase.sha256 === actualPurchase.sha256
+    ['absent', 'upgrade', 'mode-change'].includes(expectedPurchase?.state) && actualPurchase?.state === 'verified' && expectedPurchase.sha256 === actualPurchase.sha256
   const sameDirectory = hash(expectedDirectory ?? null) === hash(actualDirectory ?? null) ||
     expectedDirectory?.record === 'absent' && actualDirectory?.schema === 'verified' &&
       (expectedDirectory.schema === 'absent' || actualDirectory.record === 'verified')

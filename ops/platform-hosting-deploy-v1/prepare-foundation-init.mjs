@@ -11,6 +11,8 @@ import { checkTargetPrerequisites } from './permanent-target-cloud.mjs'
 import { boundIdentity, createAwsRequest, describePlatformError, errorCode, guardedAwsRequest, isEntryPoint, platformOperationLockKey,
   readAwsIdentity, readPlatformJson, requireState, writeNew } from './permanent-cli.mjs'
 import { lock, replaceJson } from './prepare-foundation.mjs'
+import { archiveDeploymentMaterial, assertIncrementalTarget, preserveDeployment } from './deployment-history.mjs'
+import { readPlatformStripeRelease, readRunningStripe, requireStripeTransition } from './platform-stripe-preparation.mjs'
 import { bootstrapSource, controlInitFiles, digestBytes, packControlInit } from './control-init-package.mjs'
 import { initAttemptNames, initPolicies, initResources, readControlInitTarget } from './control-init-cloud.mjs'
 import { checkFoundationInitPlan as checkPlan, checkWebReleaseReceipt, initializationReadback, initPlanSchema,
@@ -256,6 +258,7 @@ async function storeReceipt(directory, plan, name, value) {
   const prior = await optional(path)
   if (prior && !same(prior, value)) {
     requireState(['account', 'region', 'environment', 'stackName'].every(key => prior.scope?.[key] === plan.scope[key]), 'CONTROL_INIT_LOCAL_RECEIPT_SCOPE')
+    await archiveDeploymentMaterial(directory, path)
     await writeNew(join(evidence, name.replace('.json','') + '-previous-' + hash(prior) + '.json'), prior).catch(e => {
       if (e.code !== 'EEXIST') throw e
     })
@@ -414,6 +417,8 @@ export async function foundationInitMain(args) {
   process.on('SIGINT', interrupt)
   process.on('SIGTERM', interrupt)
   try {
+    const history = await preserveDeployment(directory, target)
+    assertIncrementalTarget(history, config.target)
     const engine = offline && resolve(offline)
     const execution = engine ? { adapter: createHash('sha256').update(await readFile(engine)).digest('hex') } : { profile }
     const adapter = engine && await (await import(pathToFileURL(engine).href)).createFoundationInitOfflineTransport?.({ directory, config, scope })
@@ -435,19 +440,33 @@ export async function foundationInitMain(args) {
     requireState(!apply || (!approve || approve === plan.approval) && same(plan.execution, execution) &&
       same(plan.identity, identity) && same(plan.scope, scope) && plan.tableId === target.coordinationTableId, 'CONTROL_INIT_PLAN_SCOPE_CHANGED')
     const priorReadiness = await optional(join(directory, 'control-readiness.json'))
+    let journal = apply ? await optional(journalFile(plan.approval)) : null
+    if (journal) validateJournal(journal, plan.approval)
+    if (journal?.finished) {
+      const release = await prepareWebRelease({ directory, config, target, plan, journal, readiness: priorReadiness, request })
+      if (!journal.deferred || release?.releaseReadback) return webHandoff(journal.finished, directory, release)
+      const cleanup = await reconcileControlInit({ directory, receipt: priorReadiness, scope, identity, request, currentPlan: plan, directoryLocked: true })
+      requireState(cleanup, 'CONTROL_INIT_SAVED_READBACK_MISMATCH')
+      return webHandoff({ ...(await readPlatformJson(journalFile(plan.approval))).finished, ...cleanup }, directory, release)
+    }
+    const runningStripe = await readRunningStripe(request, await readPlatformStripeRelease(request, target), history)
+    requireStripeTransition(runningStripe, target, { receipt: priorReadiness?.stripeDrain, now })
     const workConfig = { target: config.target, scope, coordinationTableId: config.coordinationTableId,
       controlPreparation: config.controlPreparation, ...(priorReadiness && { controlReceipt: priorReadiness }) }
     if (!apply) {
-      const [files, bootstrap, live] = await Promise.all([controlInitFiles(), bootstrapSource(), readControlInitTarget(request, config, target, image, now)])
+      const [files, bootstrap, live] = await Promise.all([controlInitFiles(), bootstrapSource(), readControlInitTarget(request, workConfig, target, image, now)])
       if (priorReadiness) await bindControlReceipt({ receipt: priorReadiness, target, scope,
-        environment: live.handoff.foundation.environment, control: config.target.control })
+        environment: live.handoff.foundation.environment, control: config.target.control, requirePaymentReadiness: false })
+      if (history) requireState(priorReadiness, 'DEPLOYMENT_INCREMENTAL_CONTROL_READY_RECEIPT_REQUIRED')
       const id = randomBytes(12).toString('hex')
       const createdAt = now()
       const body = { schema: initPlanSchema, id, scope, tableId: target.coordinationTableId, identity, execution, configSha256: hash(workConfig),
         packageSha256: hash(files), bootstrapSha256: digestBytes(bootstrap), orchestrationSha256: await orchestrationSha(),
-        createdAt, validUntil: createdAt + validFor, live,
+        createdAt, validUntil: createdAt + validFor, live, ...(history && { historyVersion: history.manifest.version }),
+        ...(runningStripe && { runningStripe }),
         databaseState: 'AWAITING_PRIVATE_READ_ONLY_CATALOG', maximumPrimaryTasks: 1, maximumReadOnlyRecoveryTasks: 1, cost: controlTaskCost(scope.region) }
       const savedPlan = { ...body, approval: hash(body) }
+      if (history) await archiveDeploymentMaterial(directory, join(directory, planFile))
       await replaceJson(join(directory, planFile), savedPlan)
       const sample = packControlInit(files, { config: workConfig, handoff: live.handoff, ledger: live.ledger, pins: live.pins, deadline: createdAt + timeout })
       const rows = transportRows(savedPlan, 0, sample.parts.length)
@@ -457,15 +476,9 @@ export async function foundationInitMain(args) {
         cleanup: ['Task', 'TaskDefinition', '托管 ENI 和公网 IPv4', '本次 RDS 入站规则及专用安全组', '两个临时 IAM 角色', '本次 DynamoDB 传输项'],
         next: command(directory, profile, savedPlan.approval) }
     }
-    let journal = await optional(journalFile(plan.approval))
-    if (journal) validateJournal(journal, plan.approval)
-    if (journal?.finished) {
-      const release = await prepareWebRelease({ directory, config, target, plan, journal, readiness: priorReadiness, request })
-      if (!journal.deferred || release?.releaseReadback) return webHandoff(journal.finished, directory, release)
-      const cleanup = await reconcileControlInit({ directory, receipt: priorReadiness, scope, identity, request, currentPlan: plan, directoryLocked: true })
-      requireState(cleanup, 'CONTROL_INIT_SAVED_READBACK_MISMATCH')
-      return webHandoff({ ...(await readPlatformJson(journalFile(plan.approval))).finished, ...cleanup }, directory, release)
-    }
+    requireState(same(plan.runningStripe ?? null, runningStripe), 'STRIPE_RUNNING_APPROVAL_CHANGED')
+    if (history) requireState(priorReadiness && plan.historyVersion === history.manifest.version,
+      'DEPLOYMENT_HISTORY_APPROVAL_CHANGED')
     const { blockers } = await checkTargetPrerequisites(request, target, undefined, { selected: ['coordination'] })
     requireState(!blockers.length, 'CONTROL_INIT_COORDINATION_UNCONFIRMED')
     let permitted = false, files, bootstrap, preflightError
@@ -475,7 +488,7 @@ export async function foundationInitMain(args) {
         journal.attempts?.[0]?.cleaned && !journal.attempts?.[1]) && now() < plan.validUntil) {
       try {
         let live
-        ;[files, bootstrap, live] = await Promise.all([controlInitFiles(), bootstrapSource(), readControlInitTarget(request, config, target, plan.live.image, now)])
+        ;[files, bootstrap, live] = await Promise.all([controlInitFiles(), bootstrapSource(), readControlInitTarget(request, workConfig, target, plan.live.image, now)])
         const withoutTags = ({ webRelease, ...rest }) => ({ ...rest, webRelease: webRelease && { image: webRelease.image, sourceCommit: webRelease.sourceCommit } })
         requireState(same(withoutTags(live), withoutTags(plan.live)) && hash(workConfig) === plan.configSha256 && hash(files) === plan.packageSha256 &&
           digestBytes(bootstrap) === plan.bootstrapSha256 && await orchestrationSha() === plan.orchestrationSha256, 'CONTROL_INIT_APPROVED_TARGET_CHANGED')

@@ -3,11 +3,13 @@ import { checkFoundationPreparationReceipt, foundationOwner } from './foundation
 import { errorCode, requireState } from './permanent-cli.mjs'
 import { createPreparedNetworkDeletion } from './platform-delete-prepared-network.mjs'
 import { createPreparedBaseDeletion } from './platform-delete-prepared-base.mjs'
+import { stripeSecretName, targetSecretPin } from './permanent-target.mjs'
 
 const ownerTag = 'techlong:foundation-owner'
 const globalRegion = 'us-east-1'
 const names = { hostedZone: 'hosted-zone', certificate: 'certificate', trustStore: 'trust-store', rdsCa: 'secret',
-  vpc: 'vpc', internetGateway: 'internet-gateway' }
+  vpc: 'vpc', internetGateway: 'internet-gateway',
+  stripeApiTest: 'secret', stripeApiLive: 'secret', stripeWebhookTest: 'secret', stripeWebhookLive: 'secret' }
 const networkKeys = ['vpc', 'internetGateway']
 const attachmentKey = 'gatewayAttachment'
 const absent = { state: 'absent' }
@@ -118,17 +120,28 @@ export function createPreparedFoundationDeletion({ receipt, target, request, cre
         return present({ references: associations.map(association => association.ResourceArn) })
       }
       const secret = await read('secretsmanager', 'describe-secret', { SecretId: id })
-      requireState(secret.ARN === id && Array.isArray(secret.VersionIdsToStages?.[resources.rdsCa.versionId]),
+      requireState(secret.ARN === id && Array.isArray(secret.VersionIdsToStages?.[resources[key].versionId]),
         'FOUNDATION_PREPARED_CA_IDENTITY_CHANGED')
-      if (creationEvidence?.rdsCa && !secret.DeletedDate) requireState(
+      if (key === 'rdsCa' && creationEvidence?.rdsCa && !secret.DeletedDate) requireState(
         secret.VersionIdsToStages[resources.rdsCa.versionId].includes('AWSCURRENT') && Object.keys(secret.VersionIdsToStages).length === 1,
       'FOUNDATION_PREPARED_CA_VERSION_CHANGED')
+      if (key !== 'rdsCa') {
+        const { arn, jsonKey, versionId, kmsKeyArn, creationApproval } = resources[key]
+        targetSecretPin(scope, { arn, jsonKey, versionId, ...(kmsKeyArn && { kmsKeyArn }) })
+        const mode = key.endsWith('Test') ? 'test' : 'live'
+        const purpose = key.startsWith('stripeApi') ? 'secretKey' : 'webhookSecret'
+        const tags = Object.fromEntries((secret.Tags ?? []).map(tag => [tag.Key, tag.Value]))
+        requireState(id === arn && tags['techlong:stripe-purpose'] === purpose && tags['techlong:stripe-mode'] === mode &&
+          (!own || secret.Name === stripeSecretName(target, purpose, mode) &&
+            tags['techlong:foundation-prepare-approval'] === creationApproval) &&
+          !secret.OwningService && !secret.PrimaryRegion && !secret.ReplicationStatus?.length, 'FOUNDATION_PREPARED_STRIPE_SECRET_SCOPE')
+      }
       verifyTags(secret.Tags)
-      return secret.DeletedDate ? { state: 'pending' } : present()
+      return secret.DeletedDate ? { state: 'pending', reconcileAfter: secret.DeletedDate } : present()
     } catch (error) {
       const missing = { hostedZone: 'NoSuchHostedZone', certificate: 'ResourceNotFound', trustStore: 'TrustStoreNotFound',
         rdsCa: 'ResourceNotFound' }
-      if (!identityRead && notFound(error, missing[key])) return absent
+      if (!identityRead && notFound(error, names[key] === 'secret' ? 'ResourceNotFound' : missing[key])) return absent
       return { state: 'unknown', code: errorCode(error) }
     }
   }
@@ -236,18 +249,21 @@ export function createPreparedFoundationDeletion({ receipt, target, request, cre
     // Secret consumers can be outside the stack. Only a proven creation, exact
     // version, no resource policy and a verified execution-role retirement can
     // authorize this separate deletion.
-    let caDeletion = false
-    if (creationEvidence?.rdsCa && resources.rdsCa.ownership === 'exclusive' && base) {
-      if (observations.rdsCa.state === 'absent' || observations.rdsCa.state === 'pending') {
-        caDeletion = previousObjects.some(item => item.id === 'prepared-foundation:rdsCa' && item.action === 'delete') || observations.rdsCa.state === 'pending'
-      } else try {
-        const response = await request('secretsmanager', 'get-resource-policy', { SecretId: resources.rdsCa.id }, scope.region)
-        caDeletion = !response.ResourcePolicy && await base.canRetireWebRole(owned, resources.rdsCa.id)
-      } catch (error) { inventory.blockers.push({ id: 'prepared-foundation:rdsCa', code: errorCode(error) }) }
+    for (const key of keys.filter(key => names[key] === 'secret')) {
+      let retire = false
+      if (creationEvidence?.[key] && resources[key].ownership === 'exclusive' && base) {
+        if (observations[key].state === 'absent' || observations[key].state === 'pending') {
+          retire = previousObjects.some(item => item.id === 'prepared-foundation:' + key && item.action === 'delete') ||
+            observations[key].state === 'pending'
+        } else try {
+          const response = await request('secretsmanager', 'get-resource-policy', { SecretId: resources[key].id }, scope.region)
+          retire = !response.ResourcePolicy && await base.canRetireWebRole(owned, resources[key].id)
+        } catch (error) { inventory.blockers.push({ id: 'prepared-foundation:' + key, code: errorCode(error) }) }
+      }
+      const roleAfter = retire && (await base.observeWebRole()).state !== 'absent' ? ['prepared-foundation-base:webExecutionRole'] : []
+      prepared.push(object(key, retire ? 'delete' : 'retain', retire ? [...stackIds, ...roleAfter] : [], retire ? undefined :
+        creationEvidence && !creationEvidence[key] ? 'CREATION_EVIDENCE_MISSING' : 'SECRET_CONSUMERS_NOT_ENUMERABLE'))
     }
-    const caAfter = caDeletion && (await base.observeWebRole()).state !== 'absent' ? ['prepared-foundation-base:webExecutionRole'] : []
-    prepared.push(object('rdsCa', caDeletion ? 'delete' : 'retain', caDeletion ? [...stackIds, ...caAfter] : [], caDeletion ? undefined :
-      creationEvidence && !creationEvidence.rdsCa ? 'CREATION_EVIDENCE_MISSING' : 'SECRET_CONSUMERS_NOT_ENUMERABLE'))
     const attachments = []
     if (network) await appendNetwork(prepared, attachments, inventory, observations, stackIds, owned)
     for (const item of [...prepared, ...dns, ...attachments]) {
@@ -284,7 +300,7 @@ export function createPreparedFoundationDeletion({ receipt, target, request, cre
     } else {
       requireState(Object.hasOwn(names, key) && item.id === 'prepared-foundation:' + key &&
         item.kind === names[key] && item.physicalId === resources[key]?.id &&
-        (item.action === 'retain' || createdHere(key) && (key !== 'rdsCa' || Boolean(creationEvidence?.rdsCa)) && resources[key].ownership === 'exclusive' &&
+        (item.action === 'retain' || createdHere(key) && (names[key] !== 'secret' || Boolean(creationEvidence?.[key])) && resources[key].ownership === 'exclusive' &&
          (!networkKeys.includes(key) || network.eligible.length === 2)),
       'FOUNDATION_PREPARED_RECEIPT_SCOPE_MISMATCH')
     }
@@ -329,12 +345,13 @@ export function createPreparedFoundationDeletion({ receipt, target, request, cre
 
   return { append, observe, guardRemove,
     isPrepared: item => Object.hasOwn(item.data ?? {}, 'preparedFoundation') || base?.isPrepared(item),
-    handlesRemoval: item => base?.handlesRemoval(item) || item.data?.preparedFoundation === 'rdsCa' && item.action === 'delete' && Boolean(creationEvidence?.rdsCa) ||
+    handlesRemoval: item => base?.handlesRemoval(item) ||
+      names[item.data?.preparedFoundation] === 'secret' && item.action === 'delete' && Boolean(creationEvidence?.[item.data.preparedFoundation]) ||
       network && [...networkKeys, attachmentKey].includes(item.data?.preparedFoundation),
     async remove(item, options) {
       if (base?.isPrepared(item)) return base.remove(item, options)
       const key = checkedKey(item)
-      if (key === 'rdsCa') {
+      if (names[key] === 'secret') {
         await guardRemove(item)
         requireState(await base.canRetireWebRole([], item.physicalId) && (await base.observeWebRole()).state === 'absent', 'FOUNDATION_PREPARED_CA_ROLE_STILL_PRESENT')
         const policy = await request('secretsmanager', 'get-resource-policy', { SecretId: item.physicalId }, scope.region)
@@ -344,7 +361,7 @@ export function createPreparedFoundationDeletion({ receipt, target, request, cre
       }
       return network.remove(item, options)
     },
-    exclusiveChecks: [...keys.filter(key => key !== 'rdsCa' && resources[key].ownership === 'exclusive' &&
+    exclusiveChecks: [...keys.filter(key => names[key] !== 'secret' && resources[key].ownership === 'exclusive' &&
       (!networkKeys.includes(key) || network.eligible.length === 2)), ...(base?.exclusiveChecks ?? [])],
   }
 }

@@ -65,7 +65,7 @@ export function targetImage(target, image) {
 }
 
 const targetKeys = ['schema', 'mode', 'account', 'region', 'environment', 'principalArn', 'principalId', 'prefix', 'repository',
-  'network', 'edge', 'rds', 'roles', 'names', 'coordinationTableId', 'stackIds', 'release', 'control', 'deletion', 'publication', 'firstOpen']
+  'network', 'edge', 'rds', 'roles', 'names', 'coordinationTableId', 'stackIds', 'release', 'control', 'deletion', 'publication', 'firstOpen', 'stripe']
 const nameKeys = ['platform', 'cell', 'cluster', 'cellCluster', 'service', 'taskFamily', 'alb', 'mediaBucket',
   'mediaViewer', 'mediaOrigin', 'exports', 'coordination']
 const iamPrincipal = /^arn:aws:iam::(\d{12}):(user|role)\/[A-Za-z0-9+=,.@_/-]+$/
@@ -74,18 +74,16 @@ const iamInAccount = (account, arn, roleOnly = false) => {
   return parts && parts[1] === account && (!roleOnly || parts[2] === 'role')
 }
 
-function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
+function validateFirstOpen(diagnostics, scope, firstOpen, prefix, independentStripe) {
   if (firstOpen === undefined) return undefined
   const { add, shape } = diagnostics
   const code = 'PLATFORM_TARGET_FIRST_OPEN'
   const roles = ['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn']
   shape(firstOpen, [...roles, 'cleanupCallerArn', 'tenantImage', 'tenantStackPrefix', 'tenantMediaRolePrefix',
-    'ownershipTableArn', 'baselineBucket', 'controlPublicKey', 'stripePublishableKey', 'stripe', 'installation', 'enabled', 'tenantReleaseCandidate'], 'firstOpen', code)
+    'ownershipTableArn', 'baselineBucket', 'controlPublicKey', 'stripePublishableKey', 'stripe', 'stripeDraining', 'installation', 'enabled', 'tenantReleaseCandidate'], 'firstOpen', code)
   add(firstOpen?.enabled === undefined || typeof firstOpen.enabled === 'boolean', 'firstOpen.enabled',
     'The opening switch must be a boolean.', 'Set true after supplying the approved environment bindings.', code)
   if (firstOpen?.enabled === true) {
-    add(Boolean(firstOpen.stripe), 'firstOpen.stripe', 'Opening requires fixed platform payment references.',
-      'Supply both the platform payment and webhook Secret pins.', code)
     add(Boolean(firstOpen.installation), 'firstOpen.installation', 'Opening requires environment installation references.',
       'Supply the environment baseline, credential references, media boundary and cleanup policy.', code)
   }
@@ -125,8 +123,8 @@ function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
     add(false, 'firstOpen.controlPublicKey', 'The public-key Secret ARN or fixed version is invalid.',
       'Supply arn, jsonKey and versionId in the target account and region.', code)
   }
-  add(matches(/^pk_(test|live)_[A-Za-z0-9]+$/, firstOpen?.stripePublishableKey), 'firstOpen.stripePublishableKey',
-    'The public Stripe key is missing or invalid.', 'Use a Stripe publishable integration key.', code)
+  add(matches(/^pk_(test|live)_[A-Za-z0-9]{16,}$/, firstOpen?.stripePublishableKey), 'firstOpen.stripePublishableKey',
+    'The tenant workload requires its own valid public Stripe integration key.', 'Use the reviewed tenant public key.', code)
   if (firstOpen?.stripe !== undefined) {
     const stripe = firstOpen.stripe
     shape(stripe, ['secretKey', 'webhookSecret'], 'firstOpen.stripe', code)
@@ -146,6 +144,9 @@ function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
       'Select distinct JSON keys at one version, or use separate Secrets.', code)
     }
   }
+  add(firstOpen?.stripeDraining === undefined || firstOpen.stripeDraining === true && Boolean(firstOpen.stripe),
+    'firstOpen.stripeDraining', 'Drain requires the existing legacy Stripe binding.',
+    'Use foundation:prepare --drain-stripe with the current Stripe pins.', code)
   if (firstOpen?.installation !== undefined) {
     const item = firstOpen.installation
     shape(item, ['baselineVersions', 'control', 'bootstrapLogin', 'bootstrapSeed', 'tenantPayment', 'mediaRoleBoundaryArn',
@@ -166,20 +167,79 @@ function validateFirstOpen(diagnostics, scope, firstOpen, prefix) {
     'Supply the exact tenant runtime Secret injection permission boundary ARN.', code)
     const payment = item?.tenantPayment
     shape(payment, payment?.mode === 'test' ? ['mode', 'pin'] : ['mode'], 'firstOpen.installation.tenantPayment', code)
-    add(payment?.mode === 'tenant-authorized' || payment?.mode === 'test' && firstOpen.stripePublishableKey?.startsWith('pk_test_'),
-      'firstOpen.installation.tenantPayment.mode', 'Test tenant credentials require a test platform payment environment.',
+    add(payment?.mode === 'tenant-authorized' || payment?.mode === 'test' &&
+      (independentStripe !== undefined || firstOpen.stripePublishableKey?.startsWith('pk_test_')),
+      'firstOpen.installation.tenantPayment.mode', 'Specify authorized tenant payments or a test tenant payment pin.',
       'Use tenant-authorized for independently authorized tenant payments.', code)
   }
   return { tenantStackPrefix: `${prefix}-`, tenantMediaRolePrefix: `${prefix}-media-`, ...firstOpen }
 }
 
 export function platformStripePins(target) {
-  const config = target.firstOpen?.stripe
-  return config ? [config.secretKey, config.webhookSecret] : []
+  const config = platformStripeSettings(target)
+  return config?.enabled ? [config.secretKey, config.webhookSecret].filter(Boolean) : []
+}
+export const platformStripeAccessPins = target => [...platformStripePins(target), ...Object.values(target.stripe?.previous ?? {})]
+
+export function platformStripeSettings(target) {
+  if (target.stripe !== undefined) return target.stripe
+  if (!target.firstOpen?.stripe) return null
+  const publishableKey = target.firstOpen.stripePublishableKey
+  return { enabled: true, legacy: true, mode: publishableKey.split('_')[1], publishableKey,
+    draining: target.firstOpen.stripeDraining === true, ...target.firstOpen.stripe }
 }
 
 export function platformStripeMode(target) {
-  return target.firstOpen?.stripe ? target.firstOpen.stripePublishableKey.split('_')[1] : null
+  const stripe = platformStripeSettings(target)
+  return stripe?.enabled ? stripe.mode : null
+}
+
+export const platformPurchaseMode = target => target.firstOpen ? platformStripeMode(target) : null
+export const stripePinKeys = Object.freeze({ secretKey: 'secret_key', webhookSecret: 'webhook_secret' })
+export const stripeSecretName = (target, key, mode = platformStripeMode(target)) =>
+  `${target.prefix}/platform-web/stripe-${key === 'secretKey' ? 'api' : 'webhook'}-${mode}`
+
+function validateStripe(diagnostics, scope, raw, firstOpen, prepare) {
+  if (raw.stripe === undefined) return undefined
+  const { add, shape } = diagnostics
+  const stripe = raw.stripe
+  const code = 'PLATFORM_TARGET_STRIPE'
+  if (!shape(stripe, stripe?.enabled === false ? ['enabled'] :
+    ['enabled', 'mode', 'publishableKey', ...Object.keys(stripePinKeys), 'previous', 'draining'], 'stripe', code)) return undefined
+  add(typeof stripe.enabled === 'boolean', 'stripe.enabled', 'Set Stripe enabled to true or false.', 'Use a boolean value.', code)
+  if (!stripe.enabled) return stripe
+  add(stripe.draining === undefined || stripe.draining === true, 'stripe.draining', 'Invalid Stripe drain state.',
+    'Use foundation:prepare --drain-stripe to stop new checkouts and retain the webhook.', code)
+  add(['test', 'live'].includes(stripe.mode), 'stripe.mode', 'Stripe mode must be test or live.', 'Use the matching Stripe Dashboard mode.', code)
+  add(matches(/^pk_(test|live)_[A-Za-z0-9_]{8,256}$/, stripe.publishableKey) && stripe.publishableKey.split('_')[1] === stripe.mode,
+    'stripe.publishableKey', 'Publishable key does not match the selected mode.', 'Copy the publishable key of the selected mode.', code)
+  const otherArns = [raw.rds?.ca?.pin?.arn, ...Object.values(raw.control?.logins ?? {}).map(pin => pin?.arn),
+    firstOpen?.controlPublicKey?.arn, firstOpen?.installation?.tenantPayment?.pin?.arn,
+    firstOpen?.installation?.bootstrapLogin?.arn, firstOpen?.installation?.bootstrapSeed?.arn, firstOpen?.installation?.control?.credentials?.arn]
+  for (const [key, jsonKey] of Object.entries(stripePinKeys)) {
+    const checkPin = (pin, field) => {
+      let valid = false
+      try { valid = targetSecretPin(scope, pin).jsonKey === jsonKey && !otherArns.includes(pin.arn) } catch { /* report field */ }
+      add(valid, field, 'Stripe requires a scoped, fixed, purpose-specific Secret.', 'Use the reference generated by foundation:prepare.', code)
+    }
+    if (stripe[key] !== undefined || !prepare) checkPin(stripe[key], `stripe.${key}`)
+    if (stripe.previous?.[key]) {
+      const pin = stripe.previous[key]
+      checkPin(pin, `stripe.previous.${key}`)
+      add(pin.arn === stripe[key]?.arn && pin.kmsKeyArn === stripe[key]?.kmsKeyArn && pin.versionId !== stripe[key]?.versionId,
+        `stripe.previous.${key}`, 'Rollback pin must use a different version of the same Secret.', 'Use the pin retained by the approved rotation.', code)
+    }
+    if (firstOpen?.stripe?.[key]) add(stripe[key] && hash(firstOpen.stripe[key]) === hash(stripe[key]), `stripe.${key}`,
+      'Top-level and legacy Stripe references conflict.', 'Retain the old materials as history and remove legacy platform Stripe configuration before conversion.', code)
+  }
+  if (stripe.previous !== undefined) shape(stripe.previous, Object.keys(stripePinKeys), 'stripe.previous', code)
+  add(!firstOpen?.stripePublishableKey || firstOpen.stripePublishableKey === stripe.publishableKey || !firstOpen.stripe,
+    'stripe.publishableKey', 'Top-level and legacy Stripe keys conflict.', 'Use one platform Stripe configuration.', code)
+  add(Boolean(firstOpen?.stripe) || firstOpen?.stripePublishableKey !== stripe.publishableKey,
+    'stripe.publishableKey', 'The platform payment configuration reuses the tenant public key.', 'Use the platform account public key.', code)
+  add(!stripe.secretKey || !stripe.webhookSecret || stripe.secretKey.arn !== stripe.webhookSecret.arn,
+    'stripe', 'API and webhook secrets must be separate resources.', 'Prepare the two independent Stripe Secrets.', code)
+  return stripe
 }
 
 function targetDiagnostics() {
@@ -413,7 +473,8 @@ function normalizePermanentTarget(value, prepare) {
   validateNetwork(diagnostics, network, region, automaticNetwork)
   const instanceId = rds?.identifier ?? `${prefix}-control-pg16`
   validateRds(diagnostics, scope, rds, instanceId, prepare)
-  const firstOpen = validateFirstOpen(diagnostics, scope, raw.firstOpen, prefix)
+  const firstOpen = validateFirstOpen(diagnostics, scope, raw.firstOpen, prefix, raw.stripe)
+  const stripe = validateStripe(diagnostics, scope, raw, firstOpen, prepare)
   if (firstOpen) add(!['webRoleArn', 'provisionerRoleArn', 'cloudFormationRoleArn', 'tenantExecutionRoleArn'].some(key =>
     firstOpen[key] === principalArn || firstOpen[key] === roles?.webExecution), 'firstOpen',
   'Application and tenant runtime identities must be isolated from the administrator and Web execution role.',
@@ -436,7 +497,8 @@ function normalizePermanentTarget(value, prepare) {
   }
   const owner = hash([scope.partition, account, region, environment, names.platform, names.cell])
   const target = { scope, prefix, names, repository, network, edge, roles: Object.fromEntries(Object.entries(roles ?? {}).filter(([, value]) => value != null)), stackIds, owner, mode: raw.mode, firstOpen,
-    rds: { ...rds, identifier: instanceId }, coordinationTableId: raw.coordinationTableId, deletion, publication }
+    rds: { ...rds, identifier: instanceId }, coordinationTableId: raw.coordinationTableId, deletion, publication,
+    ...(stripe !== undefined && { stripe }) }
   if (prepare) validateReleaseInputs(diagnostics, raw, target)
   finish(prepare)
   return target
@@ -531,7 +593,7 @@ export function configuredPlatformDeletion(raw) {
     edge.certificateArn, edge.trustStoreArn, rds.kmsKeyArn, repository, ...principals,
     `arn:aws:dynamodb:${scope.region}:${scope.account}:table/${scope.coordinationTable}`,
     `arn:aws:ecr:${scope.region}:${scope.account}:repository/${repository}`,
-    ...principals.map(arn => arn.split('/').at(-1)), rds.ca.pin.arn]
+    ...principals.map(arn => arn.split('/').at(-1)), rds.ca.pin.arn, ...platformStripePins(target).map(pin => pin.arn)]
   const isProtected = value => value && protectedIds.includes(value)
   const assets = [...(deletion.assets ?? [])]
   // Login pins are provided out of stack. List their disposition explicitly even

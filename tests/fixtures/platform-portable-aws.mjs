@@ -15,6 +15,7 @@ import { migrationChecksum } from '../../scripts/migration-checksum.mjs'
 import { regionalCa } from './platform-foundation-prepare-aws.mjs'
 import { privateInitProvider } from './platform-control-init-provider.mjs'
 import { connectImportDatabase } from './platform-control-import-db.mjs'
+import { applyControlHistorySql, controlHistoryReadback } from './platform-control-history-sql.mjs'
 
 export const cookie = 'saas_session=' + '5'.repeat(64)
 export const at = '2026-01-01T12:00:00.000Z'
@@ -73,7 +74,7 @@ export async function createFoundationImportOfflineTransport({ config, scope }) 
 }
 
 export async function createOfflineTransport({ config, scope, operation, acceptanceRecovery, stateFile = process.env.TECHLONG_PORTABILITY_TEST_STATE }) {
-  const target = readPermanentTarget(config.target)
+  const target = readPermanentTarget(config.target ?? config.materials?.target)
   const filename = stateFile
   const all = JSON.parse(await readFile(filename, 'utf8'))
   const current = all.environments[scope.stackName]
@@ -100,6 +101,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
   const cluster = name => readArn('ecs', `cluster/${name}`)
   const svc = readArn('ecs', `service/${names.cluster}/${names.service}`)
   const task = readArn('ecs', `task/${names.cluster}/${'1'.repeat(32)}`)
+  const activeTask = () => current.activeWebTask ?? task
   const taskIp = '10.12.10.42'
   const dbArn = readArn('rds', 'db:' + rds.identifier)
   const outputPairs = {
@@ -175,10 +177,52 @@ export async function createOfflineTransport({ config, scope, operation, accepta
     launchType: 'FARGATE', enableExecuteCommand: false, desiredCount: current.scaled ?? 1, runningCount: current.scaled ?? 1,
     pendingCount: 0, platformVersion: '1.4.0', taskDefinition: bindings('TaskDefinition'), deployments: [{ rolloutState: 'COMPLETED' }],
     loadBalancers: [{ targetGroupArn: tg, containerName: 'web', containerPort: 3000 }],
-    deploymentConfiguration: { deploymentCircuitBreaker: { enable: true, rollback: true } },
+    deploymentConfiguration: {
+      minimumHealthyPercent: platform().Service?.Properties.DeploymentConfiguration.MinimumHealthyPercent,
+      maximumPercent: platform().Service?.Properties.DeploymentConfiguration.MaximumPercent,
+      deploymentCircuitBreaker: { enable: true, rollback: true }, ...current.rolloutConfiguration,
+    },
     networkConfiguration: { awsvpcConfiguration: { assignPublicIp: 'ENABLED',
       subnets: subnetData().filter(row => row.MapPublicIpOnLaunch).map(row => row.SubnetId),
       securityGroups: [physical.FirstOpenPlatformWebSecurityGroup] } } })
+  const rolloutNewTask = () => readArn('ecs', `task/${names.cluster}/${String((current.revision ?? 1) + 1).padStart(32, '0')}`)
+  const rolloutIp = () => current.activeWebIp === '172.31.127.20' ? '172.31.127.21' : '172.31.127.20'
+  const webTargets = () => {
+    const pending = current.webRollout
+    if (!pending) return [{ ip: current.activeWebIp ?? taskIp, state: current.webTargetUnhealthy ? 'unhealthy' : 'healthy' }]
+    return [{ ip: current.activeWebIp ?? taskIp, state: pending.phase < 4 ? 'healthy' : 'draining' },
+      { ip: rolloutIp(), state: pending.phase >= 3 || current.observeWebRollout === 'other-revision' && pending.phase === 2 ? 'healthy' :
+        current.observeWebRollout === 'alb-health' && pending.phase === 2 ? 'unhealthy' : 'initial' }]
+  }
+  const webTasks = () => {
+    const pending = current.webRollout
+    const describe = (taskArn, definition, image, privateIPv4Address, state) => ({
+      taskArn, lastStatus: state, healthStatus: state === 'RUNNING' ? current.webTaskHealth ?? 'HEALTHY' : 'UNKNOWN',
+      clusterArn: cluster(names.cluster), group: 'service:' + names.service, taskDefinitionArn: definition,
+      containers: [{ lastStatus: state, imageDigest: image.split('@')[1] }],
+      attachments: [{ details: [{ name: 'privateIPv4Address', value: privateIPv4Address }] }],
+    })
+    const previous = describe(activeTask(), bindings('TaskDefinition'), web().Image, current.activeWebIp ?? taskIp,
+      current.scaled === 0 ? 'STOPPED' : 'RUNNING')
+    if (!pending) return [previous]
+    const next = describe(rolloutNewTask(), bindings('TaskDefinition').replace(/:\d+$/, ':' + ((current.revision ?? 1) + 1)),
+      pending.next.template.Resources.TaskDefinition.Properties.ContainerDefinitions[0].Image, rolloutIp(),
+      pending.phase === 1 ? 'PENDING' :
+        ['startup', 'secret-read'].includes(current.observeWebRollout) ? 'STOPPED' : 'RUNNING')
+    if (pending.phase < 3) next.healthStatus = pending.phase !== 2 ? 'UNKNOWN' :
+      current.webRolloutReadiness ? current.webRolloutReadiness.status === 200 && current.webRolloutReadiness.readiness === 'v1' ? 'HEALTHY' : 'UNHEALTHY' :
+        current.observeWebRollout === 'alb-health' ? 'HEALTHY' : 'UNKNOWN'
+    if (pending.phase === 2 && current.webRolloutFaultCode) {
+      pending.observedFault = current.webRolloutFaultCode
+      if (next.lastStatus === 'STOPPED') next.stoppedReason = pending.observedFault
+    }
+    if (pending.phase === 2 && current.observeWebRollout === 'other-revision') {
+      next.taskDefinitionArn = next.taskDefinitionArn.replace(/:\d+$/, ':901')
+      next.healthStatus = 'HEALTHY'
+      return [next]
+    }
+    return [previous, next]
+  }
   const changeResponse = (side, input, before, template) => {
     const from = before?.template.Resources ?? {}, to = template.Resources
     const changed = new Set(Object.keys(to).filter(id => hash(to[id]) !== hash(from[id] ?? null)))
@@ -218,6 +262,26 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       [entry.response.ChangeSetId, entry.response.ChangeSetId.split('/')[1]].includes(input.ChangeSetName))
     if (action === 'describe-stacks') {
       if (!row) throw exactMissing(input.StackName)
+      if (side === 'platform' && current.webRollout) {
+        const pending = current.webRollout
+        pending.phase++
+        const readiness = current.webRolloutReadiness
+        const runtimeFault = ['configuration', 'database'].includes(current.observeWebRollout)
+        if (pending.phase === 3 && current.observeWebRollout !== true && (!runtimeFault || readiness && readiness.status !== 200)) {
+          current.lastWebRolloutFailure = pending.observedFault
+          row.status = 'UPDATE_ROLLBACK_COMPLETE'
+          row.updated = pending.next.updated
+          current.changes[pending.next.changeSetId].response.ExecutionStatus = 'EXECUTE_COMPLETE'
+          delete current.webRollout
+        } else if (pending.phase === 5) {
+          current.activeWebTask = rolloutNewTask()
+          current.activeWebIp = rolloutIp()
+          current.revision = (current.revision ?? 1) + 1
+          Object.assign(row, pending.next)
+          current.changes[pending.next.changeSetId].response.ExecutionStatus = 'EXECUTE_COMPLETE'
+          delete current.webRollout
+        }
+      }
       return { Stacks: [{ StackName: names[side], StackId: current.fault === 'wrong-stack' && side === 'platform' ?
         stackIds[side].replace(/[^/]+$/, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') : stackIds[side], StackStatus: row.status,
       RoleARN: row.role, ...(row.changeSetId && { ChangeSetId: row.changeSetId }), Tags: row.tags,
@@ -243,15 +307,28 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       const id = input.LogicalResourceId
       const resource = (row ?? current.deletedStacks?.[side])?.template.Resources[id]
       assert.ok(resource, `${side}/${id}`)
+      const candidate = side === 'platform' && id === 'TaskDefinition' && current.webRollout
+      const physicalId = candidate ? bindings(id).replace(/:\d+$/, ':' + ((current.revision ?? 1) + 1)) : bindings(id)
       return { StackResourceDetail: { StackId: stackIds[side], LogicalResourceId: id,
-        PhysicalResourceId: bindings(id), ResourceType: resource.Type, ResourceStatus: row ? 'CREATE_COMPLETE' : 'DELETE_COMPLETE' } }
+        PhysicalResourceId: physicalId, ResourceType: resource.Type, ResourceStatus: row ? 'CREATE_COMPLETE' : 'DELETE_COMPLETE' } }
     }
-    if (action === 'list-change-sets') return { Summaries: [] }
+    if (action === 'list-change-sets') {
+      const faults = current.installEvidenceFaults?.[side]
+      if (row?.status === 'CREATE_COMPLETE' && faults?.gone || row?.status === 'REVIEW_IN_PROGRESS' && faults?.pendingGone)
+        return { Summaries: [] }
+      const Summaries = Object.values(current.changes ?? {}).filter(({ response }) => response.StackId === stackIds[side])
+        .map(({ response: { ChangeSetId, StackId, Status, ExecutionStatus } }) =>
+          ({ ChangeSetId, ChangeSetName: ChangeSetId.split('/')[1], StackId, Status, ExecutionStatus }))
+      return { Summaries }
+    }
     if (action === 'create-change-set') {
       const template = JSON.parse(input.TemplateBody)
       const response = changeResponse(side, input, row, template)
       current.changes ??= {}
       current.changes[response.ChangeSetId] = { template, response, role: input.RoleARN ?? row?.role, type: input.ChangeSetType }
+      if (current.openingArrivesOnChangeSet && input.ChangeSetType === 'UPDATE' && row?.template.Resources.Service && template.Resources.Service) {
+        current.openingProtected = true
+      }
       if (!row) current.stacks[side] = { template, role: input.RoleARN, tags: input.Tags, status: 'REVIEW_IN_PROGRESS',
         changeSetId: response.ChangeSetId }
       if (side === 'platform' && current.fault === 'install-lost-create-ack') throw providerError('OFFLINE_CHANGE_SET_ACK_LOST')
@@ -271,6 +348,14 @@ export async function createOfflineTransport({ config, scope, operation, accepta
     }
     if (action === 'execute-change-set') {
       const hasWeb = change.template.Resources.TaskDefinition
+      if (current.observeWebRollout && hasWeb && web() && change.type === 'UPDATE') {
+        row.status = 'UPDATE_IN_PROGRESS'
+        current.webRollout = { phase: 0, next: { template: change.template, role: change.role,
+          tags: change.response.Tags, status: 'UPDATE_COMPLETE', updated: new Date(Date.parse(at) + all.calls.length * 1000).toISOString(),
+          changeSetId: change.response.ChangeSetId } }
+        change.response.ExecutionStatus = 'EXECUTE_IN_PROGRESS'
+        return {}
+      }
       if (hasWeb && current.fault === 'web-rollback') {
         row.status = 'UPDATE_ROLLBACK_COMPLETE'
         row.updated = '2026-01-02T12:00:00.000Z'
@@ -289,6 +374,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       if (change.type === 'CREATE' && (side === 'platform' && current.fault === 'install-lost-execute-ack' ||
           side === 'cell' && current.fault === 'install-lost-cell-execute-ack'))
         throw providerError('OFFLINE_CHANGE_SET_ACK_LOST')
+      if (hasWeb && current.fault === 'web-lost-execute-ack') throw providerError('OFFLINE_WEB_EXECUTE_ACK_LOST')
       return {}
     }
     if (action === 'delete-stack') {
@@ -308,8 +394,8 @@ export async function createOfflineTransport({ config, scope, operation, accepta
     connectImport: binding=>connectImportDatabase(binding,current), save: () => save(),
     networkSubnets: () => subnetData().filter(row => row.MapPublicIpOnLaunch).map(row => row.SubnetId) })
   async function respond(service, action, input) {
-    if (acceptanceRecovery && service === 'ecs' && (action === 'describe-task-definition' && !input.taskDefinition.includes('techlong-control-init-') ||
-        action === 'describe-tasks' && !input.tasks.every(arn => current.privateInit.tasks[arn]))) return respondBase(service, action, input)
+    if (privateInit && service === 'ecs' && (action === 'describe-task-definition' && input.taskDefinition === bindings('TaskDefinition') ||
+        action === 'describe-tasks' && input.tasks.every(arn => arn === activeTask()))) return respondBase(service, action, input)
     if (operation === 'deploy' && service === 'ecs' && current.privateInit &&
         (action === 'list-task-definitions' && input.familyPrefix?.startsWith('techlong-control-init-') ||
         action === 'describe-task-definition' && input.taskDefinition?.includes(':task-definition/techlong-control-init-')) && !acceptanceRecovery) {
@@ -560,6 +646,12 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       }
     }
     if (service === 'secretsmanager' && action === 'describe-secret') {
+      const stripe = Object.values(current.stripeSecrets ?? {}).find(secret => [secret.Name, secret.ARN].includes(input.SecretId))
+      if (stripe) {
+        const metadata = { ...stripe }
+        delete metadata.versions
+        return metadata
+      }
       if (current.controlFoundation) {
         const state = current.controlFoundation
         const found = [state.master, ...Object.values(state.secrets)].find(row => [row.ARN, row.Name].includes(input.SecretId))
@@ -658,7 +750,8 @@ export async function createOfflineTransport({ config, scope, operation, accepta
         if (!live('FirstOpenSharedWebTargetGroup')) throw providerError('TargetGroupNotFound')
         return { TargetGroups: [{ TargetGroupArn: tg, VpcId: network.vpcId, LoadBalancerArns: [alb] }] }
       }
-      if (action === 'describe-target-health') return { TargetHealthDescriptions: [{ Target: { Id: taskIp, Port: 3000 }, TargetHealth: { State: 'healthy' } }] }
+      if (action === 'describe-target-health') return { TargetHealthDescriptions: webTargets().map(({ ip, state }) =>
+        ({ Target: { Id: ip, Port: 3000 }, TargetHealth: { State: state } })) }
       if (action === 'describe-rules') {
         if (!live('FirstOpenSharedWebListenerRule') && input.RuleArns) throw providerError('RuleNotFound')
         const conditions = platform().FirstOpenSharedWebListenerRule?.Properties.Conditions
@@ -713,21 +806,29 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       if (action === 'describe-services') return live('Service') ? { services: [serviceRow()] } :
         { services: [], failures: [{ reason: 'MISSING', arn: input.services[0] }] }
       if (action === 'describe-task-definition') {
-        const props = platform().TaskDefinition?.Properties ?? current.retainedTaskDefinition
+        const rollout = current.webRollout
+        const nextArn = rollout && bindings('TaskDefinition').replace(/:\d+$/, ':' + ((current.revision ?? 1) + 1))
+        const candidate = nextArn && input.taskDefinition === nextArn
+        const props = candidate ? rollout.next.template.Resources.TaskDefinition.Properties :
+          platform().TaskDefinition?.Properties ?? current.retainedTaskDefinition
         if (!props) throw providerError('ClientException', 'Unable to describe task definition.')
         const container = props.ContainerDefinitions[0]
-        return { taskDefinition: { taskDefinitionArn: bindings('TaskDefinition'), family: props.Family, status: current.taskStatus ?? 'ACTIVE', networkMode: props.NetworkMode,
+        const health = container.HealthCheck
+        return { taskDefinition: { taskDefinitionArn: candidate ? nextArn : bindings('TaskDefinition'), family: props.Family, status: current.taskStatus ?? 'ACTIVE', networkMode: props.NetworkMode,
           executionRoleArn: props.ExecutionRoleArn, taskRoleArn: props.TaskRoleArn, requiresCompatibilities: props.RequiresCompatibilities, cpu: props.Cpu, memory: props.Memory,
           containerDefinitions: [{ name: 'web', image: container.Image, command: container.Command,
+            ...(health && { healthCheck: { command: health.Command, interval: health.Interval, timeout: health.Timeout,
+              retries: health.Retries, startPeriod: health.StartPeriod } }),
             environment: container.Environment.map(({ Name: name, Value: value }) => ({ name, value })),
             secrets: container.Secrets.map(({ Name: name, ValueFrom: valueFrom }) => ({ name, valueFrom })) }] } }
       }
-      if (action === 'list-tasks') return { taskArns: live('Service') && input.cluster === cluster(names.cluster) && current.scaled !== 0 ? [task] : [] }
-      if (action === 'describe-tasks') return !live('Service') ? { tasks: [], failures: [{ arn: task, reason: 'MISSING' }] } :
-        { tasks: [{ taskArn: task, lastStatus: current.scaled === 0 ? 'STOPPED' : 'RUNNING',
-          clusterArn: cluster(names.cluster), group: 'service:' + names.service, taskDefinitionArn: bindings('TaskDefinition'),
-          containers: [{ lastStatus: 'RUNNING', imageDigest: web().Image.split('@')[1] }],
-          attachments: [{ details: [{ name: 'privateIPv4Address', value: taskIp }] }] }] }
+      if (action === 'list-tasks') return { taskArns: live('Service') && input.cluster === cluster(names.cluster) && current.scaled !== 0
+        ? webTasks().map(row => row.taskArn) : [] }
+      if (action === 'get-task-protection') return { protectedTasks: input.tasks.map(taskArn => ({
+        taskArn, protectionEnabled: current.openingProtected === true,
+      })) }
+      if (action === 'describe-tasks') return !live('Service') ? { tasks: [], failures: [{ arn: activeTask(), reason: 'MISSING' }] } :
+        { tasks: webTasks().filter(row => input.tasks.includes(row.taskArn)) }
       if (action === 'list-services') return { serviceArns: live('Service') && input.cluster === cluster(names.cluster) ? [svc] : [] }
       if (action === 'list-task-definitions') return { taskDefinitionArns: input.status === (current.taskStatus ?? 'ACTIVE') &&
         (web() || current.retainedTaskDefinition) ? [bindings('TaskDefinition')] : [] }
@@ -772,7 +873,9 @@ export async function createOfflineTransport({ config, scope, operation, accepta
     await save()
     if (url.pathname === '/login') return new Response('登录')
     const json = value => Response.json(value, { headers: { 'cache-control': 'no-store' } })
-    if (url.pathname === '/api/health') return json({ data: { service: 'saas-platform', status: 'ok' } })
+    if (url.pathname === '/api/health') return Response.json({ data: { service: 'saas-platform', status: 'ok' } }, { headers: {
+      'cache-control': 'no-store', ...(env.TECHLONG_PLATFORM_WEB_READINESS === 'v1' && { 'x-techlong-web-readiness': 'v1' }),
+    } })
     if (!config.controlPreparation) assert.equal(options.headers.cookie, sessionCookie)
     const record = current.controlSim?.record ?? config.controlReceipt.record
     assert.equal(url.pathname, `/api/workspaces/${record.workspaceId}/purchase-orders/${record.orderId}`)
@@ -782,6 +885,19 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       if (!session || session.expiresAt <= now() || session.tokenHash !== sha256(options.headers.cookie.slice('saas_session='.length))) {
         return Response.json({ success: false }, { status: 401, headers: { 'cache-control': 'no-store' } })
       }
+    }
+    if (options.headers['x-techlong-stripe-drain'] === 'readback-v1') {
+      assert.equal(env.TECHLONG_PLATFORM_STRIPE_DRAIN_FIXTURE, record.orderId.slice(4))
+      assert.equal(env.TECHLONG_PLATFORM_STRIPE_ACCEPT_NEW_CHECKOUTS, 'false')
+      const { purchaseOrders = [], paymentCheckouts = [], paymentEvents = [], controlSim } = current
+      const fixtureOrder = controlSim.acceptanceOrder
+      const ready = fixtureOrder?.id === record.orderId && !fixtureOrder.session && !fixtureOrder.intent &&
+        !purchaseOrders.some(row => row.provider === 'stripe' && ['draft', 'checkout_pending'].includes(row.status)) &&
+        !paymentCheckouts.some(row => row.provider === 'stripe' && ['creating', 'open'].includes(row.status)) &&
+        !paymentEvents.some(row => row.provider === 'stripe' && ['pending', 'failed'].includes(row.status))
+      return Response.json({ ready, mode: env.TECHLONG_PLATFORM_STRIPE_MODE, taskArn: activeTask(),
+        taskDefinitionArn: bindings('TaskDefinition'), ...current.stripeDrainHttpIdentity },
+        { status: ready ? 200 : 409, headers: { 'cache-control': 'no-store' } })
     }
     return json({ success: true, error: null, data: { ...record, id: record.orderId, status: record.orderStatus } })
   }
@@ -796,7 +912,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
   async function connectControl(binding) {
     assert.deepEqual([binding.host, binding.database], [host, 'techlong_control'])
     if (current.controlFoundation?.databaseFailure) throw Object.assign(Error('synthetic private database failure'), { code: current.controlFoundation.databaseFailure })
-    let tx, readOnly, explicitPath, mutatedReleaseDdl
+    let tx, readOnly, explicitPath, mutatedReleaseDdl, mutatedHistory
     const role = binding.role
     all.databaseReads++
     return {
@@ -805,6 +921,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           readOnly = sql.endsWith('READ ONLY')
           tx = structuredClone(current.controlSim ?? { writes: 0, roles: [] })
           mutatedReleaseDdl = false
+          mutatedHistory = false
           return {}
         }
         if (sql.startsWith('SET LOCAL search_path = ')) {
@@ -813,6 +930,7 @@ export async function createOfflineTransport({ config, scope, operation, accepta
         }
         if (sql === 'ROLLBACK' || sql.startsWith('SET LOCAL')) {
           if (sql === 'ROLLBACK' && mutatedReleaseDdl) all.controlReleaseDdlMutationOutcome = 'rolled-back'
+          if (sql === 'ROLLBACK' && mutatedHistory) current.controlHistoryMutationOutcome = 'rolled-back'
           return {}
         }
         if (sql.startsWith('SELECT pg_catalog.current_schema() AS schema')) {
@@ -825,7 +943,18 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           public_objects: tx.ledger ? '42' : current.fault === 'nonempty' ? '1' : '0' }] }
         if (sql.startsWith('SELECT rolname')) return { rows: tx.roles.filter(row => args[0].includes(row.name)) }
         if (sql.startsWith('SELECT pg_try_advisory_xact_lock')) return { rows: [{ locked: true }] }
-        if (sql.startsWith('SELECT filename, checksum')) return { rows: [...tx.ledger].sort((a, b) => a.filename.localeCompare(b.filename)) }
+        if (sql.startsWith('SELECT filename, checksum')) {
+          if (mutatedHistory) {
+            const before = current.controlSim.businessTables
+            assert.deepEqual(controlHistoryReadback(tx.businessTables, before), controlHistoryReadback(before),
+              'CONTROL_HISTORY_UNEXPECTED_CHANGE')
+          }
+          return { rows: [...tx.ledger].sort((a, b) => a.filename.localeCompare(b.filename)) }
+        }
+        if (sql === 'SELECT tables FROM offline_control_history') {
+          assert.equal(readOnly, true)
+          return { rows: [{ tables: structuredClone(tx.businessTables) }] }
+        }
         if (sql.includes('AS "validKey"') && sql.includes('pg_catalog.pg_index')) return { rows: [{
           validKey: tx.stripeIndex !== 'missing', predicate: tx.stripeIndex === 'partial' ? "(order_type = 'new_subscription'::text)" : null,
         }] }
@@ -973,8 +1102,53 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           return { rows: routine ? [{ ...routine, owner: tx.purchase.owner, allowed: routine.role === role,
             other_allowed: routine.role === other, routine_acl_drift: !routine.revoked || Boolean(routine.foreignGrant) }] : [] }
         }
+        if (sql.includes('AS "purchaseOrders"') && sql.includes('AS "checkouts"') && sql.includes('AS "webhooks"')) {
+          assert.equal(readOnly, true)
+          const [orderId, workspaceId, paymentId, user, email, amount, currency] = args
+          const order = tx.acceptanceOrder, payment = tx.acceptancePayment
+          const checkouts = current.paymentCheckouts ?? [], webhooks = current.paymentEvents ?? []
+          const acceptanceVerified = order?.id === orderId && order.workspaceId === workspaceId &&
+            order.paymentId === paymentId && order.user === user && order.amount === amount && order.currency === currency &&
+            order.status === 'draft' && ['manual','stripe'].includes(order.provider) && !order.session && !order.intent &&
+            payment?.id === paymentId && payment.workspaceId === workspaceId && payment.user === user &&
+            payment.amount === amount && payment.currency === currency && payment.method === 'manual' && !payment.intent &&
+            tx.user?.id === user && tx.user.email === email && tx.acceptanceWorkspace?.id === workspaceId &&
+            tx.acceptanceWorkspace.owner === user && tx.acceptanceMember?.workspaceId === workspaceId &&
+            tx.acceptanceMember.user === user && !checkouts.some(row => row.paymentId === paymentId) &&
+            !webhooks.some(row => row.orderId === orderId)
+          const pending = row => row?.provider === 'stripe' && ['draft','checkout_pending'].includes(row.status)
+          return { rows: [{ acceptanceVerified,
+            purchaseOrders: (current.purchaseOrders ?? []).filter(pending).length + Number(!acceptanceVerified && pending(order)),
+            checkouts: checkouts.filter(row => row.provider === 'stripe' && ['creating','open'].includes(row.status)).length,
+            webhooks: webhooks.filter(row => row.provider === 'stripe' && ['pending','failed'].includes(row.status)).length,
+            ...current.stripeDrainCounts,
+          }] }
+        }
+        if (sql.includes('AS "stripeDrainAcl"')) return { rows: [{ stripeDrainAcl: tx.stripeDrainAcl === true }] }
+        if (sql.includes("t.tgname = 'platform_legacy_web_opening_fence'")) {
+          return { rows: tx.legacyOpeningTrigger === true ? [{ body: tx.legacyOpeningBody, valid: true }] : [] }
+        }
+        if (sql.includes('AS "legacyOpeningIdle"')) return { rows: [{ legacyOpeningIdle:
+          !current.legacyOpeningBusy && !(current.legacyOpeningArrivesOnLock && tx.legacyOpeningTableLocked) }] }
         assert.equal(readOnly, false, 'unexpected SQL in READ ONLY')
+        if (/^GRANT SELECT \(.+\) ON public\.(users|workspaces|workspace_members|payment_records) TO "techlong_sandbox_first_purchase_webhook"$/.test(sql))
+          tx.stripeDrainAcl = true
+        if (sql === 'LOCK TABLE public.first_open_executions IN SHARE ROW EXCLUSIVE MODE NOWAIT') tx.legacyOpeningTableLocked = true
+        if (sql.startsWith('CREATE FUNCTION public.platform_legacy_web_opening_fence()')) {
+          assert.equal(tx.legacyOpeningTableLocked, true)
+          tx.legacyOpeningBody = /\$fence\$([\s\S]+)\$fence\$/.exec(sql)?.[1]
+          assert.ok(tx.legacyOpeningBody)
+        }
+        if (sql === 'ALTER TABLE public.first_open_executions ENABLE ALWAYS TRIGGER platform_legacy_web_opening_fence') {
+          assert.ok(tx.legacyOpeningBody)
+          tx.legacyOpeningTrigger = true
+        }
         if (sql === 'COMMIT') {
+          if (tx.businessTables) {
+            const before = current.controlSim.businessTables
+            assert.deepEqual(controlHistoryReadback(tx.businessTables, before), controlHistoryReadback(before),
+              'CONTROL_HISTORY_UNEXPECTED_CHANGE')
+          }
           if (mutatedReleaseDdl) all.controlReleaseDdlMutationOutcome = 'committed'
           tx.writes++
           current.controlSim = tx
@@ -992,6 +1166,26 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           all.controlReleaseDdlMutationOutcome = 'submitted'
         }
         modelControlReleaseAndGrants(tx, submittedSql, current.fault)
+        if (tx.businessTables) {
+          const billingMigration = /(?:^|\n)\s*(?:DO \$platform_stripe\$|ALTER TABLE public\.payment_records\s+ADD COLUMN IF NOT EXISTS stripe_)/.test(submittedSql)
+          const execute = text => {
+            if (billingMigration) {
+              tx.billingSql ??= []
+              const digest = migrationChecksum(text)
+              assert.ok(!tx.billingSql.includes(digest), 'CONTROL_HISTORY_MIGRATION_REPLAY')
+              tx.billingSql.push(digest)
+            }
+            try { applyControlHistorySql(tx.businessTables, text) } catch (error) {
+              current.controlHistorySqlError = error.message
+              throw error
+            }
+          }
+          if (billingMigration) execute(submittedSql)
+          if (billingMigration && current.controlMigrationFault) {
+            mutatedHistory = true
+            execute(current.controlMigrationFault === 'REPLAY' ? submittedSql : current.controlMigrationFault)
+          }
+        }
         if (sql.includes('DROP INDEX IF EXISTS public.subscription_purchase_orders_subscription_unique')) {
           if (!/CREATE UNIQUE INDEX subscription_purchase_orders_subscription_unique\s+ON public\.subscription_purchase_orders \(subscription_id\)\s+WHERE order_type = 'new_subscription'/.test(sql) ||
               !/CREATE FUNCTION public\.require_stripe_billing_write/.test(sql)) throw Error('OFFLINE_CONTROL_STRIPE_INDEX_DDL')
@@ -1108,6 +1302,11 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           assert.match(sql, /CONSTRAINT order_scope_checkout_request_sha256_check/)
           tx.purchase.recoveryColumn = true
         }
+        if (sql.startsWith('CREATE OR REPLACE FUNCTION platform_first_purchase.')) {
+          const name = sql.match(/^CREATE OR REPLACE FUNCTION ([a-z_.]+)\(/)[1]
+          assert.ok(tx.purchase.routines[name])
+          tx.purchase.routines[name].source = sql.split('$purchase$')[1]
+        }
         if (sql.startsWith('CREATE FUNCTION platform_first_purchase.')) {
           const name = sql.slice('CREATE FUNCTION '.length).split('(')[0]
           tx.purchase.routines[name] = { source: sql.split('$purchase$')[1], definer: sql.includes('SECURITY DEFINER'),
@@ -1127,7 +1326,21 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           actor.login = true
         }
         if (sql.startsWith('INSERT INTO public.users')) tx.user = { id: args[0], email: args[1] }
+        if (sql.startsWith('INSERT INTO public.workspaces') && sql.includes("'Deployment acceptance'")) {
+          tx.acceptanceWorkspace = { id: args[0], owner: args[1] }
+        }
+        if (sql.startsWith('INSERT INTO public.workspace_members') && sql.includes("'owner'")) {
+          tx.acceptanceMember = { workspaceId: args[1], user: args[2] }
+        }
+        if (sql.startsWith('INSERT INTO public.payment_records') && sql.includes("'manual'")) {
+          const [id, workspaceId, amount, currency, user] = args
+          tx.acceptancePayment = { id, workspaceId, amount, currency, user, method: 'manual' }
+        }
         if (sql.startsWith('INSERT INTO public.subscription_purchase_orders')) {
+          const [id, workspaceId,,,, paymentId, amount, currency, user] = args
+          const explicitManual = /provider\s*,\s*status\)\s*VALUES\([\s\S]+,'manual','draft'\)/.test(sql)
+          tx.acceptanceOrder = { id, workspaceId, paymentId, amount, currency, user,
+            status: 'draft', provider: explicitManual ? 'manual' : 'stripe' }
           tx.orderWrites = (tx.orderWrites ?? 0) + 1
           tx.record = { workspaceId: args[1], orderId: args[0], orderStatus: 'draft', paymentRecordId: args[5],
             paymentStatus: 'pending', amount: args[6], currency: args[7] }
@@ -1149,6 +1362,8 @@ export async function createOfflineTransport({ config, scope, operation, accepta
   return { request, fetch, readDatabase, connectControl, now, acceptanceToken, sessionCookie,
     sleep: async ms => {
       if (operation === 'foundation-init' || operation === 'foundation-import' || acceptanceRecovery) { current.clock = now() + ms; await save(); return }
+      if (operation === 'deploy' && current.webRollout) { current.clock = now() + ms; await save(); return }
+      if (operation === 'deploy' && current.webTargetUnhealthy) throw Error('OFFLINE_OPERATOR_INTERRUPTED_BEFORE_WEB_READY')
       if ([250, 500].includes(ms) && Object.values(current.installEvidenceFaults ?? {}).some(f => f.changeReadError === 'AWS_REQUEST_UNCONFIRMED')) return
       throw Error('UNEXPECTED_OFFLINE_POLL')
     } }

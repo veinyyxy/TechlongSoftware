@@ -118,8 +118,8 @@ export async function managedAcceptanceToken(request, target, control, binding, 
 // For the password-bearing mutation, keep the request inside the process. The
 // same explicitly selected Profile is independently bound using the SDK's actual
 // STS identity before the credential is used for this single Secret write.
-export async function createPrivateControlSecret({ profile, scope, identity, input }, sdkModules) {
-  const [{ defaultProvider }, { STSClient, GetCallerIdentityCommand }, { SecretsManagerClient, CreateSecretCommand }] = sdkModules ?? await Promise.all([
+export async function createPrivateControlSecret({ profile, scope, identity, input, versionOnly = false }, sdkModules) {
+  const [{ defaultProvider }, { STSClient, GetCallerIdentityCommand }, { SecretsManagerClient, CreateSecretCommand, PutSecretValueCommand }] = sdkModules ?? await Promise.all([
     import('@aws-sdk/credential-provider-node'), import('@aws-sdk/client-sts'), import('@aws-sdk/client-secrets-manager'),
   ])
   let sts, secrets, invoked = false
@@ -132,7 +132,8 @@ export async function createPrivateControlSecret({ profile, scope, identity, inp
       'CONTROL_FOUNDATION_EXECUTION_IDENTITY_MISMATCH')
     secrets = new SecretsManagerClient(settings)
     invoked = true
-    return await secrets.send(new CreateSecretCommand(input), { abortSignal: AbortSignal.timeout(60000) })
+    const Command = versionOnly ? PutSecretValueCommand : CreateSecretCommand
+    return await secrets.send(new Command(input), { abortSignal: AbortSignal.timeout(60000) })
   } catch (cause) {
     if (cause.message === 'PLATFORM_EXECUTION_IDENTITY_MISMATCH' || cause.message === 'PLATFORM_EXECUTION_PRINCIPAL_ID_MISMATCH' ||
         cause.message === 'CONTROL_FOUNDATION_EXECUTION_IDENTITY_MISMATCH') throw Object.assign(cause, { preMutation: !invoked })

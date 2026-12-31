@@ -1,6 +1,8 @@
 # SaaS 租户首次开通总方案
 
-**当前检查点｜第一阶段 SaaS 平台 Stripe 独立支付离线验收通过。** E09、E12 修复及 165 项复验通过，等待独立审核。T4.3 正式切换继续暂停。 [第 6.1 节](#platform-stripe-independence)
+**当前检查点｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。原 249 项和新增 2 项全部通过。加拿大和爱尔兰的完整开通、续费及六组双 Web 竞争均有本轮原始回执。T4.3 正式数据库切换继续暂停。 [第 6.1 节](#platform-stripe-phase2-update-web-guard)
+
+**当前检查点｜Stripe 第二阶段侧线程四项审核修正完成，联合离线验收通过，等待独立复核。** 249 项通过，A01–A20、S01–S32 和三组双环境联测通过。加拿大旧 Web 接管与已有订阅付款在同批完成。T4.3 正式数据库切换继续暂停。 [第 6.1 节](#platform-stripe-phase2-side-review)
 
 **此前独立改造｜ECS 任务分页及租户 TLS 证书恢复修复完成，平台部署与租户开通生命周期分离离线验收通过。** 真实启用须另行授权。 [第 6.1 节](#tenant-opening-ecs-task-pagination) · [真实准备暂停台账](#sandbox-live-preparation-paused)
 
@@ -171,6 +173,79 @@
 <a id="first-open-current"></a>
 
 ### 6.1 跟踪表：每次推进更新哪一行
+
+<a id="platform-stripe-phase2-update-web-guard"></a>
+#### 第二阶段 · 全部离线验收及独立审核通过
+
+- 独立审核发现，平台模板同时缺少 `TaskDefinition` 和 `Service` 时，准备工具跳过 ECS 核对。移除 Stripe、从 test 切换 live，以及批准预览后出现遗留 Web，都可能覆盖原 Web 执行角色的固定版本权限。本轮从正式入口复现，复用 install 的检查路径，并修正前次 live-to-test 场景的初始模拟状态。
+- 修复前四次执行均未读取 ECS，并返回 `FOUNDATION_PREPARE_READY`。两条移除路径各改写一次 IAM，两条切换 live 路径各创建两份模拟 Secret 并改写一次 IAM，原有固定版本权限由两份降至零。正式实现已复用按名检查，并补查该 Web 任务定义系列中尚未退出的任务。 [修复前 TAP](../outputs/platform-stripe-phase2-update-web-guard/before.tap)
+- **修复后正式入口结果。** 已有遗留服务的两条路径各读 ECS 1 次，即以 `UPDATE_WEB_SERVICE_OCCUPIED` 拒绝预览。预览后出现遗留服务的两条路径均在 6 次 ECS 读取后取得预览，apply 各读 1 次后阻断。四条路径的 IAM、Secret、CloudFormation、ECS 及其他资源写入均为零，原两份固定权限、服务、任务及回执原样保留。 [修复后 TAP](../outputs/platform-stripe-phase2-update-web-guard/complete-reverse.tap) · [修复前后逐项对照](../outputs/platform-stripe-phase2-update-web-guard/verification.md)
+- **保护范围及写入时序。** 只查询受信任集群内同名服务及 Web 任务定义系列。排空、零副本、启动中与退出中的 Web 都会阻断。清册存在后续页或归属不明时停止。明确无相关活动 Web 的环境可正常预览和幂等执行。首次写入前出现 Web 时模拟写入为零。第一份新 Secret 已经获批创建后才出现遗留 Web 时，第二份 Secret 和 IAM 写入均为零，第一份写入回执及原两份固定权限都保留。live-to-test 回归明确断言实际 live 任务、公钥和两份 live Secret 与 test 目标不同。 [边界与模式证据](../outputs/platform-stripe-phase2-update-web-guard/cases.json)
+- **最终验收。** 18 条命令重跑原 249 项，按测试名称及出现次数全数匹配。新增 2 个独立测试、31 个参数化场景。251 项通过，失败、跳过及取消均为零。A01–A20、S01–S32 共 52 个业务场景通过。E01–E15、M01–M12、H01–H15 和 FIX01–FIX04 已复验。真实 HTTP 200／503、五项 A12 回退和原 21 组错误 SQL 回滚继续通过。TypeScript 通过，ESLint 零错误、38 条既有警告。 [命令、时间、测试名及原始 TAP](../outputs/platform-stripe-phase2-update-web-guard/complete-runs.json)
+- **双环境结果。** 加拿大和爱尔兰各完成三次开通与独立回读、三次续费延期。续费新增开通、数据库和 Web 发布均为零。六组 A14 均由两个真实 Web PID 竞争同一订单，执行、启动意图、启动、领取、数据库、运行 Secret、工作负载、激活及独立回读各为 1。加拿大升级后原订阅入账一次，重复回调未再次入账，新增开通为零。 [PID、模拟任务身份与计数](../outputs/platform-stripe-phase2-update-web-guard/cases.json) · [联合 TAP](../outputs/platform-stripe-phase2-update-web-guard/complete-joint.tap)
+- **离线验收范围。** 2675 份源码、测试与配置的摘要前后一致，真实部署材料仅核对文件元数据并确认一致。真实本机 Node.js、HTTP、TLS 和签名验证参与测试，AWS、Stripe、数据库及外部路由使用替身。初次运行受到 Windows 沙箱的硬链接限制，原失败记录保留，最终使用同一历史归档实现和测试重跑通过。真实 AWS、Stripe、数据库、部署和固定月费变化均为零。 [验收前摘要](../outputs/platform-stripe-phase2-update-web-guard/sources-complete-before.sha256) · [验收后摘要](../outputs/platform-stripe-phase2-update-web-guard/sources-complete-after.sha256) · [硬链接诊断](../outputs/platform-stripe-phase2-update-web-guard/diagnose-phase2.tap)
+- **独立审核结论。** 用户确认 Stripe 第二阶段全部离线验收及独立审核通过，阶段收尾。真实部署另行授权，T4.3 正式数据库切换继续暂停。 [本轮验收索引](../outputs/platform-stripe-phase2-update-web-guard/verification.md)
+
+<a id="platform-stripe-phase2-side-review"></a>
+#### 第二阶段 · 侧线程四项审核修正完成，联合离线验收通过，等待独立复核
+
+- **FIX01 旧安装材料写入门禁。** 修复前旧批准遇到后来出现的平台栈未被拒绝。现在 `foundation:prepare` 在预览和写入前核对平台栈、Cell 栈及 Web，发现旧 install、孤立服务或任务、身份或实际绑定不一致时停止。11 个定向反例各读取两座栈，IAM、Secret、CloudFormation、ECS 写入均为零。原权限、回执和历史指针保持，原批准的正常部署续跑仍通过。 [修复前 TAP](../outputs/platform-stripe-phase2-side-review-fixes/fix01-before.tap) · [修复后 TAP](../outputs/platform-stripe-phase2-side-review-fixes/verified-reverse.tap)
+- **FIX02 Web 正式就绪。** 原健康路由对错配公钥返回 200。新版保留 `/api/health` 和共享目标组路径，正常、关闭 Stripe 和排空返回 200，错误配置、数据库身份、权限、超时或查询故障返回 503。ECS 检查及最终网站验收要求新版就绪标记。A12 由真实本机 HTTP 503 驱动模拟滚动和回退，原 Secret 固定版本、历史成功指针保持，整套删除调用为零。 [HTTP TAP](../outputs/platform-stripe-phase2-side-review-fixes/verified-audit.tap) · [A12 滚动 TAP](../outputs/platform-stripe-phase2-side-review-fixes/verified-phase2.tap)
+- **FIX03 历史业务数据对账。** SQL 替身按 PostgreSQL 规则折叠未加引号的标识符，保留字符串值大小写。`WHERE ID` 命中真实的替身行。21 个错误迁移注入均拒绝并回滚，提交为零，原 17 张业务表和账本保持。 [修复前证据](../outputs/platform-stripe-phase2-side-review-fixes/before.json) · [控制库 TAP](../outputs/platform-stripe-phase2-side-review-fixes/verified-control.tap)
+- **FIX04 A14 双 Web 竞争。** 加拿大和爱尔兰分别以两个真实 Web PID、两个模拟 ECS task ARN，通过正式审批入口竞争同一已付款订单。六次实测的执行、启动意图、子进程、领取、初始化、激活和提交后独立回读各为 1。同一笔审批的两次请求共用 executionId。 [PID、任务 ARN 和计数](../outputs/platform-stripe-phase2-side-review-fixes/cases.json) · [联合 TAP](../outputs/platform-stripe-phase2-side-review-fixes/verified-joint.tap)
+- **两套环境各由同一 Web 处理三单。** 两地各三次启动、领取、激活及独立回读，随后各续费三次。续费新增租户、开通任务、Web 发布均为零。加拿大 17 张业务表保持，合法升级 0025–0029，完成旧 Web 接管及原订阅一次入账，重复回调未重复入账，新增子进程为零。爱尔兰首次安装、排空 0/0/0、停用和模拟删除通过，加拿大及外部共享资源写入为零。 [三组联测及逐项计数](../outputs/platform-stripe-phase2-side-review-fixes/verification.md)
+- **最终证据。** 原 246 项逐名匹配，新增 3 项，共 249 项通过。失败、跳过和取消均为零。A01–A20、S01–S32 的 52 个业务场景单列，E01–E15、M01–M12、H01–H15 已在支付专项复跑。TypeScript 通过，ESLint 保留 38 条既有警告，错误为零。验收前后 2675 份源码、测试及配置摘要一致。真实部署材料元数据核对一致。 [实际命令、时间、计数和 TAP](../outputs/platform-stripe-phase2-side-review-fixes/verified-runs.json) · [逐项验收及文件摘要](../outputs/platform-stripe-phase2-side-review-fixes/verification.md)
+- **范围及继续点。** 使用真实本机 Web、子进程、HTTP 和 TLS，AWS、Stripe、数据库和外部路由使用替身。真实 API 调用、数据库连接、部署、推送及固定月费变化均为零。原 237、244、246 项回执保留。T4.3 正式数据库切换继续暂停，唯一继续点是独立复核最终源码及本轮验收证据。
+
+<a id="platform-stripe-phase2-followup"></a>
+#### 第二阶段 · 四项修正完成，联合离线验收通过，等待独立复核
+
+- 本轮按独立复核报告修正支付任务读门、排空读证、滚动与旧 Web 接管、历史 SQL 替身。补加拿大已有订阅付款的同批验收。原 244 项回执及独立复核保留。 [修复前反例](../outputs/platform-stripe-phase2-followup/before.json)
+- **四项实现已落地。** 支付读门同时校验实际任务、运行修订和同模式公钥。排空端点与控制库共用 SQL，HTTP 回执绑定任务和修订。滚动仅接纳变更集的实际任务定义。旧 Web 接管在原控制库升级事务内锁定旧修订的启动权更新并独立回读。历史 SQL 替身拒绝误放行的带引号、大小写、`UPDATE ONLY` 和删 schema 变更。
+- **已完成的定向验证。** 公钥、任务修订或排空回执漂移时模拟业务写入为零。同镜像的未批准修订不能被标为候选就绪。五种失败分别注入，模拟滚动回退后原固定版本回读成功。五个已归档对象在中断后保持，原成功指针保留到续跑验收，续跑的业务写入为零。 [支付及滚动 TAP](../outputs/platform-stripe-phase2-followup/verified-phase2.tap) · [历史增量 TAP](../outputs/platform-stripe-phase2-followup/verified-incremental.tap)
+- **双环境同批结果。** 加拿大旧任务修订的启动限制经独立回读后完成滚动。升级后的同一个 Web 进程完成一笔原有待付款订阅的签名付款及重复回调核对。原订阅激活，新增订阅、租户开通、子进程均为零。加拿大和爱尔兰各三单开通、三次领取、三次激活和三次独立回读，各给同一订阅续费三次。续费新增租户写入为零。爱尔兰排空计数 0/0/0，停用和模拟删除核销通过，加拿大及共享资源写入为零。 [联合 TAP](../outputs/platform-stripe-phase2-followup/verified-joint.tap)
+- **最终证据。** 原 244 项全部匹配，加 2 项共 246 项通过、0 失败、0 跳过、0 取消。A01–A20 和 S01–S32 合计 52 项均通过，按场景单独计数。TypeScript 通过，ESLint 零错误，保留原 38 条警告。验收前后 2674 份平台和关联后端源码、测试及配置摘要一致。真实部署材料文件元数据一致。真实本机 Web、开通子进程、HTTP 和 TLS 参与验证，AWS、Stripe、数据库和外部路由使用替身。 [逐项验收](../outputs/platform-stripe-phase2-followup/verification.md) · [命令、时间及计数](../outputs/platform-stripe-phase2-followup/verified-runs.json) · [修改文件摘要](../outputs/platform-stripe-phase2-followup/cases.json)
+- **范围和继续点。** AWS 调用、真实 Stripe 调用、真实数据库连接、部署、推送及真实固定月费变化均为零。T4.3 正式切换继续暂停。唯一继续点是独立复核最终源码及本轮验收证据。
+
+<a id="platform-stripe-phase2-independent-review"></a>
+#### 第二阶段 · 本地独立复核未通过
+
+- **回执核对通过。** 从原始 TAP 重新统计 244 通过、零失败、零跳过、零取消，原 237 个测试名称完整匹配，新增 7 项。当前平台 2566 份文件及关联后端 55 份文件的 SHA-256 一致。用最终工作区重跑旧配置及反向切换、模板和结构、独立支付和联合链，共 65 项通过。 [机器核对](../outputs/platform-stripe-phase2-independent-review/receipt-check.json) · [原开发验收](#platform-stripe-phase2-audit)
+- **四项未过。** 支付读门未核对同模式公钥漂移及非排空实际任务。排空 HTTP 回读接受身份缺失或不同的任务响应。滚动观察接受未获批的同镜像任务修订，老版开通 Web 缺保护标记时无已验证接管路径。迁移替身静默接受带引用标识符、大小写变体、`UPDATE ONLY` 和整 schema 删除四类反例。滚动观察的问题限于过程读证，最终发布仍有独立精确核对。 [反例输出](../outputs/platform-stripe-phase2-independent-review/counterexamples.json)
+- **逐项结论。** A01–A20 为 11 通过、6 失败、3 缺证。S01–S32 为 27 通过、2 失败、3 缺证。双环境联合重跑各三笔开通、各三次激活、独立回读及续费通过。爱尔兰停用与模拟删除、加拿大及共享资源保留均有证。已有开通 Web 的兼容接管，以及加拿大已有订阅付款在同一次联合链中的证据仍缺。 [逐项复核](../outputs/platform-stripe-phase2-independent-review/review.md) · [本轮联合 TAP](../outputs/platform-stripe-phase2-independent-review/joint.tap)
+- **范围和继续点。** 只做本地复核。真实 AWS 调用、真实部署和 GitHub 操作为零，T4.3 继续暂停。等待用户确认修正本次复核发现，再重新独立核验。
+
+<a id="platform-stripe-phase2-audit"></a>
+#### 第二阶段 · 独立审核修正完成，离线验收通过，等待独立复核
+
+- P1-1 支付配置误删或切换模式可能提前移除旧 Secret 权限。
+- P1-2 历史验收订单可能被误计为真实在途 Stripe 订单。
+- P1-3 Web 滚动发布需要保留旧任务和正在执行的开通作业。
+- P2 历史业务数据保护需要用执行模拟 SQL 的关联数据独立对账。
+- 上一轮 237 项回执保留。原 237 项按名称及嵌套子测试逐项比对，本轮实际执行 244 项，全部通过，失败、跳过及取消均为零。A01–A20、S01–S32、E01–E15、M01–M12、H01–H15 全部复验。定向 TypeScript 检查通过，ESLint 0 错误、38 项警告。 [逐项验收与命令](../outputs/platform-stripe-phase2-audit/verification.md) · [最终汇总](../outputs/platform-stripe-phase2-audit/acceptance.json)
+- 已完成的本轮检查。运行中的固定支付版本成为拆除或改模式的前置核对，旧验收草稿按已核验四方关联排除，关闭版交付前重新向运行中的 Web 只读核对。Web 使用 100%/200% 健康重叠并保护在途开通，控制库替身使用 17 张关联业务表执行迁移。 [审核证据](../outputs/platform-stripe-phase2-audit/verification.md)
+- 已有环境升级回归通过。0025–0029 追加一次，原 17 表主键、外键和摘要一致，11 组错误迁移反例均回滚且提交为零。同版两次 `ALREADY_READY` 新增业务写入均为零，旧订阅连续续费三次和已有待付款订阅支付成功。排空后编译 Web 配置独立核对新控制库回执，并用已归档的原始控制库证据验证镜像回执。 [升级 TAP](../outputs/platform-stripe-phase2-audit/incremental-change-set.tap) · [逐表与反例回执](../outputs/platform-stripe-phase2-audit/audit-counterexamples.json)
+- 正式 Stripe 部署专项已通过 5 项。误删、直接切换模式及预览后实际任务漂移均被拦截，模拟业务写入为零。五类候选任务故障各自独立回读到原任务及原固定版本。开通任务在创建变更集时获得保护的反例已确认阻断执行，保护结束后原变更集可续跑。 [部署专项 TAP](../outputs/platform-stripe-phase2-audit/phase2-change-set.tap)
+- 加拿大已有环境增量升级和爱尔兰全新安装的最终联合链通过。每套各三笔开通、各三次激活及独立回读，A 同一订阅连续续费并延期三次。期间 Web PID 保持，续费新增租户、开通执行及相关资源为零。爱尔兰确认在途三类计数 0/0/0、Stripe 停用，三户独立退役后模拟整套删除通过。加拿大及共享资源写入为零。 [最终联合链](../outputs/platform-stripe-phase2-audit/joint-resumed-final.tap)
+- 本轮实际运行本机 Node.js 进程、HTTP 与 TLS。AWS、Stripe、数据库和外部网络均由替身承接。平台 2566 份源码及测试输入和关联租户后端 55 份文件的摘要前后一致，真实部署材料的 65 个文件元数据一致。真实常驻 AWS 资源和固定月费增量为零。正式发布前仍需核实旧 Web 的开通保护兼容性及实际 Fargate／公网可用性。T4.3 正式切换继续暂停。 [源码完整性](../outputs/platform-stripe-phase2-audit/source-integrity-final.json) · [材料核对](../outputs/platform-stripe-phase2-audit/actual-material-integrity.json)
+- 唯一下一步为独立复核本次四项修复、A01–A20、S01–S32 和最终双环境联合证据。真实 AWS 只读预览、Stripe 密钥录入、数据库升级、IAM 变更及 Web 发布另行授权。 [复核入口](../outputs/platform-stripe-phase2-audit/verification.md)
+
+<a id="platform-stripe-phase2-incremental"></a>
+#### 第二阶段 · Stripe 接入与已有环境无损增量升级，联合离线验收通过
+
+- **当前实现。** 旧 Web 配置、原批准计划及成功回执可自动建立历史基线。材料和审批证据按字节摘要保留，目标、候选和当前有效版本分别维护。Web、负载均衡器、域名和控制库独立回读通过后才更新有效版本引用。已有环境继续绑定两座实际栈和共享 RDS，旧数据库就绪回执不能代替现场迁移账本。 [实际命令](saas-platform-aws-deploy-and-delete.md#已有环境增量升级和部署历史)
+- **旧环境增量与历史接管。** 合成旧版 Web 恢复回执成功接管。原 14 条迁移记录保留，0025–0029 追加一次。模拟创建两份 Stripe Secret，更新现有执行策略一次，Web 变更集创建和执行各一次，Cell、网络、共享 RDS 和租户无变更。原计划在写入回包或本地历史落盘失败后可续跑。两次同版执行均为 `ALREADY_READY`，业务、迁移和历史版本写入为零。升级后完成已有订阅付款及原订阅三次续费。删除预览分别核对两份 Secret 的原批准和已确认的 Web 模板。 [增量升级原始 TAP](../outputs/platform-stripe-phase2-incremental/incremental-final-source.tap)
+- **双环境联合验收。** 加拿大旧库从 0024 追加至 0029，原客户数据、发布目录、RDS 和 Cell 保留。爱尔兰空库首次安装。两套环境用相同镜像摘要、各自同一个本机 Web 宿主完成三单开通和同一订阅三次续费，续费新增订阅、实例、开通任务和子进程均为零。爱尔兰三户退役后完成模拟整套删除，加拿大及共享资源写入为零。 [联合业务链原始 TAP](../outputs/platform-stripe-phase2-incremental/joint-complete.tap)
+- **复验与范围。** S01–S32 全部通过，165 项历史测试逐名重跑。最终 Node.js 测试 237 通过，失败、跳过和取消均为零。TypeScript 通过，ESLint 0 错误、38 项警告。110 份验收输入 SHA-256 前后一致。真实材料目录的 65 个文件相对路径、长度、创建和修改时间一致。真实运行本机 Node.js、回环 HTTP 和 TLS，AWS、Stripe 和数据库均使用替身。真实资源及费用增量为零。T4.3 正式切换继续暂停。 [逐项验收与命令](../outputs/platform-stripe-phase2-incremental/verification.md) · [汇总回执](../outputs/platform-stripe-phase2-incremental/acceptance.json) · [材料核对](../outputs/platform-stripe-phase2-incremental/actual-material-integrity.json)
+- **唯一下一步。** 独立审核 Stripe 接入及已有环境增量升级两部分。审核通过后，真实 AWS 只读预览、Stripe 密钥录入、数据库升级、IAM 变更及 Web 发布另行批准。
+
+<a id="platform-stripe-phase2"></a>
+#### 第二阶段 SaaS 平台 Stripe 部署配置接入，离线验收通过
+
+- **完成项。** 同一份 `target.json` 顶层接入 Stripe。`foundation:prepare` 复用既有预览、批准和写入回读，按用途创建或复用两个 Secret。Web ECS 执行角色使用准确 ARN 和固定版本。`foundation:control`、`foundation:init` 和 Web 模板沿用控制库登录、0025–0029 及独立就绪回执。轮换分别暂存 API 和 Webhook 候选，失败后保留原固定版本。停用前排空并核对未结付款，关闭后保留历史数据及 Secret。新增只读 `foundation:stripe-status`。整套删除识别工具托管的专属 Secret，外部共享对象保留。 [部署与运维命令](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+- **离线验收。** S01–S20 全部通过，第一阶段 165 项按原名称逐项匹配，另外 46 项定向测试通过。合计通过 211，失败、跳过和取消均为零。TypeScript 通过，ESLint 0 错误、31 项警告。加拿大和爱尔兰各发布一次模拟 Web，同一个真实本机宿主各完成三笔首购、审批、启动、领取、激活和新连接回读。每套环境对 A 连续续费三次，续费新增租户、子进程、数据库、Secret 和 ECS 服务各为零。 [验收表与命令](../outputs/platform-stripe-phase2/verification.md) · [汇总回执](../outputs/platform-stripe-phase2/acceptance.json)
+- **范围。** Node.js Web 和子进程、回环 HTTP、签名回调及本机 TLS 实际运行。AWS、Stripe、控制库、租户库和外部寻址使用替身。78 份输入前后摘要一致，实际 `aws_deploy_materials/target.json` 和 0025–0029 亦核对一致。真实云、Stripe、数据库、GitHub、部署、扣款及开通操作均为零。T4.3 继续暂停。
+- **当时的下一步。** 第一部分完成后进入已有环境增量升级和历史管理，联合离线验收后统一送审。Stripe Dashboard、真实密钥有效性、ECS／RDS 和 Webhook 投递留作另行授权的现场验收。
 
 <a id="platform-stripe-independence"></a>
 #### 第一阶段 SaaS 平台 Stripe 独立支付离线验收通过

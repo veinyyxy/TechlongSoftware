@@ -14,8 +14,8 @@ const checkoutPath = workspaceId => `/api/workspaces/${workspaceId}/purchase-ord
 
 export const independentStripeKeys = region => ({
   STRIPE_PUBLISHABLE_KEY: `pk_test_${region.replaceAll('-', '_')}_synthetic`,
-  STRIPE_SECRET_KEY: `sk_test_${region.replaceAll('-', '_')}_synthetic`,
-  STRIPE_WEBHOOK_SECRET: `whsec_${region.replaceAll('-', '_')}_synthetic`,
+  STRIPE_SECRET_KEY: `rk_test_synthetic_${region.replaceAll('-', '')}first`,
+  STRIPE_WEBHOOK_SECRET: `whsec_synthetic_${region.replaceAll('-', '')}first`,
 });
 
 export const nativeControlTemplate = (() => {

@@ -103,7 +103,35 @@ export async function createFoundationPrepareOfflineTransport({ target, director
     switch (key) {
       case 'sts:get-caller-identity': return { Account: state.foreignIdentity ? '222222222222' : scope.account,
         Arn: state.bootstrapIdentity?.Arn ?? scope.principalArn, UserId: state.bootstrapIdentity?.UserId ?? scope.principalId ?? 'AIDATESTEXAMPLE123456' }
-      case 'cloudformation:describe-stacks': return { Stacks: (state.bootstrapStacks ?? []).filter(row => !input.StackName || row.StackId === input.StackName) }
+      case 'cloudformation:describe-stacks': {
+        if (state.denyStackRead) throw denied('AccessDeniedException')
+        const Stacks = (state.bootstrapStacks ?? []).filter(row => !input.StackName || [row.StackName, row.StackId].includes(input.StackName))
+        if (input.StackName && !Stacks.length) throw Object.assign(denied('ValidationError'), {
+          providerDetail: `Stack with id ${input.StackName} does not exist`,
+        })
+        return { Stacks }
+      }
+      case 'cloudformation:get-template': return { TemplateBody: state.bootstrapTemplates?.[input.StackName] ?? { Resources: {} } }
+      case 'cloudformation:describe-stack-resource': return { StackResourceDetail: {
+        StackId: input.StackName, LogicalResourceId: input.LogicalResourceId, PhysicalResourceId: state.webBindings?.[input.LogicalResourceId],
+      } }
+      case 'ecs:describe-services': {
+        if (Object.hasOwn(state, 'webServiceReply')) return state.webServiceReply
+        if (!state.webService && !state.webClusterPresent && !state.webTaskInventory?.length) throw denied('ClusterNotFoundException')
+        return state.webService ? { services: [state.webService] } :
+          { services: [], failures: [{ arn: input.services[0], reason: 'MISSING' }] }
+      }
+      case 'ecs:describe-task-definition': return { taskDefinition: state.webDefinition }
+      case 'ecs:list-tasks': {
+        const inventory = state.webTaskInventory ?? (state.webTask ? [state.webTask] : [])
+        const taskArns = inventory.filter(task => task.clusterArn === input.cluster &&
+          (task.desiredStatus ?? 'RUNNING') === input.desiredStatus &&
+          (!input.serviceName || task.group === 'service:' + input.serviceName) &&
+          (!input.family || task.taskDefinitionArn.split('/').at(-1).split(':')[0] === input.family)).map(task => task.taskArn)
+        return { taskArns, ...state.webTaskListReply?.[input.desiredStatus] }
+      }
+      case 'ecs:describe-tasks': return { tasks: (state.webTaskInventory ?? (state.webTask ? [state.webTask] : []))
+        .filter(task => input.tasks.includes(task.taskArn)), ...state.webTaskDescriptionReply }
       case 'cloudformation:list-stack-resources': return { StackResourceSummaries: state.bootstrapResources ?? [] }
       case 'rds:describe-db-instances': return { DBInstances: state.bootstrapDb ? [state.bootstrapDb] : [] }
       case 'dynamodb:describe-table': {
@@ -306,6 +334,13 @@ export async function createFoundationPrepareOfflineTransport({ target, director
         state.certTags = input.Tags
         return { CertificateArn: acmArn }
       case 'secretsmanager:describe-secret':
+        for (const secret of Object.values(state.stripeSecrets ?? {})) {
+          if ([secret.Name, secret.ARN].includes(input.SecretId)) {
+            const metadata = { ...secret }
+            delete metadata.versions
+            return metadata
+          }
+        }
         if (!state.secret || ![state.secret.name, state.secret.arn].includes(input.SecretId)) throw denied('ResourceNotFoundException')
         return { ARN: state.secret.arn, Name: state.secret.name, KmsKeyId: state.secret.kmsKeyId,
           Description: state.secret.description, VersionIdsToStages: { [state.secret.version]: ['AWSCURRENT'] }, Tags: state.secret.tags }
@@ -343,6 +378,10 @@ export async function createFoundationPrepareOfflineTransport({ target, director
           delete state.denyOnce
           throw denied('AccessDeniedException')
         }
+        if (state.appearWebOnRead?.action === key && --state.appearWebOnRead.remaining === 0) {
+          Object.assign(state, state.appearWebOnRead.web)
+          delete state.appearWebOnRead
+        }
         if (state.throttleOnce === key) {
           delete state.throttleOnce
           throw denied('ThrottlingException')
@@ -361,7 +400,38 @@ export async function createFoundationPrepareOfflineTransport({ target, director
     return run
   }
 
-  return { request, loadRegionalCa: regionalCa, sleep: async () => {}, now,
+  async function writeStripeSecret(input, versionOnly) {
+    state.stripeSecrets ??= {}
+    const purpose = input.Tags?.find(row => row.Key === 'techlong:stripe-purpose')?.Value
+    const found = Object.values(state.stripeSecrets).find(secret => secret.ARN === input.SecretId)
+    if (state.stripeWriteFailure === (purpose ?? found?.Name)) {
+      delete state.stripeWriteFailure
+      await save()
+      throw Object.assign(Error('OFFLINE_STRIPE_WRITE_REJECTED'), { preMutation: true })
+    }
+    const { ClientRequestToken, SecretString } = input
+    assert.ok(!SecretString.includes('real'))
+    const entry = versionOnly ? found : { Name: input.Name, ARN: secretArn(input.Name), Tags: input.Tags, VersionIdsToStages: {}, versions: {} }
+    assert.ok(entry && (versionOnly || !state.stripeSecrets[input.Name]))
+    assert.ok(!entry.versions[ClientRequestToken])
+    entry.VersionIdsToStages[ClientRequestToken] = versionOnly ? input.VersionStages : ['AWSCURRENT']
+    entry.versions[ClientRequestToken] = JSON.parse(SecretString)
+    state.stripeSecrets[entry.Name] = entry
+    state.writes.push(versionOnly ? 'stripe:put-version' : 'stripe:create-secret')
+    if (state.appearWebAfterStripeWrite) {
+      Object.assign(state, state.appearWebAfterStripeWrite)
+      delete state.appearWebAfterStripeWrite
+    }
+    await save()
+    return { ARN: entry.ARN, VersionId: ClientRequestToken }
+  }
+  const stripeInput = (_, key, mode) => {
+    if (state.stripeInputFailure) throw Error('STRIPE_PRIVATE_INPUT_CANCELLED')
+    if (key === 'secretKey' && state.stripeWrongMode) mode = mode === 'live' ? 'test' : 'live'
+    const suffix = scope.region.replaceAll('-', '') + (state.stripeInputGeneration ?? 'first')
+    return key === 'secretKey' ? `rk_${mode}_synthetic_${suffix}` : `whsec_synthetic_${suffix}`
+  }
+  return { request, writeStripeSecret, stripeInput, loadRegionalCa: regionalCa, sleep: async () => {}, now,
     resolveNs: async () => state.externalDns ? ['ns.example.net.'] : nameservers }
 }
 

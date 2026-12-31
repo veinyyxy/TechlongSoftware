@@ -15,6 +15,13 @@ export function requireState(condition, code) {
   if (!condition) throw new Error(code)
 }
 
+export function isExactStackMissing(error, stack) {
+  const code = error?.providerCode ?? error?.code ?? error?.name
+  return code === 'ValidationError' && new RegExp(
+    '^Stack with id ' + stack.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' does not exist\\.?$'
+  ).test(error?.providerDetail ?? error?.message)
+}
+
 export function errorCode(error) {
   if (error?.code === 'ENOENT') return 'INPUT_OR_OUTPUT_PATH_MISSING'
   if (error?.code === 'EEXIST') return 'OUTPUT_EXISTS'
@@ -30,6 +37,10 @@ export function errorCode(error) {
 export function describePlatformError(error) {
   const code = errorCode(error)
   const messages = {
+    INSTALL_STACK_NAME_OCCUPIED: ['目标平台或 Cell 栈已存在。', '使用已有平台的实际栈绑定和 update 材料。已批准的首次部署续跑沿用原部署计划。'],
+    INSTALL_WEB_SERVICE_OCCUPIED: ['目标 Web 服务或任务已存在。', '核对其栈、集群和任务归属后，以实际绑定重新预览。'],
+    UPDATE_WEB_SERVICE_OCCUPIED: ['平台栈模板缺少 Web 资源，但目标 ECS 服务或仍占用支付配置的任务已存在。', '核对原 Web 的实际归属和固定版本权限，保留原资源。确认绑定后重新预览。'],
+    STRIPE_RUNNING_TASK_INVENTORY_INCOMPLETE: ['ECS Web 任务清册存在后续页，当前无法证明服务和任务均已退出。', '核对原 Web 任务是否已排空，取得完整状态后重新预览。'],
     CONTROL_CONFIG_NOT_FOUND: ['未找到控制数据库部署配置文件。', '请先执行 foundation:control，或核对 --config 的完整路径。'],
     INPUT_OR_OUTPUT_PATH_MISSING: ['输入文件或输出目录不存在。', '核对材料、配置、计划文件及输出目录的完整路径。'],
     OUTPUT_DIRECTORY_NOT_FOUND: ['输出目录不存在。', '创建并核对目标目录，再执行原命令。'],
@@ -349,7 +360,8 @@ function argumentsFor(argv, operation) {
   return { command, values }
 }
 
-export async function runPlatformCli({ operation, argv, createAdapter, plan, apply, validateApproved, preflightApproved, afterIdentity, recoverAcceptance, tenantCleanup = false }) {
+export async function runPlatformCli(options) {
+  const { operation, argv, lockMaterials } = options
   if (argv.length === 1 && argv[0] === '--help') {
     const entry = { deploy: 'deploy.mjs', delete: 'delete-platform.mjs', control: 'prepare-platform-control.mjs' }[operation]
     const command = 'node --experimental-strip-types ops/platform-hosting-deploy-v1/' + entry
@@ -366,7 +378,17 @@ export async function runPlatformCli({ operation, argv, createAdapter, plan, app
     ], defaultAction: 'plan', offlineTestSourceOption: '--offline-adapter <module>' }
   }
   const { command, values } = argumentsFor(argv, operation)
-  const rawConfig = await readPlatformJson(values['--config'], operation === 'control' ? 'CONTROL_CONFIG_NOT_FOUND' : 'INPUT_OR_OUTPUT_PATH_MISSING')
+  const readConfig = () => readPlatformJson(values['--config'], operation === 'control' ? 'CONTROL_CONFIG_NOT_FOUND' : 'INPUT_OR_OUTPUT_PATH_MISSING')
+  const rawConfig = await readConfig()
+  const unlock = await lockMaterials?.(rawConfig, dirname(resolve(values['--config'])))
+  try {
+    if (unlock) requireState(hash(await readConfig()) === hash(rawConfig), 'DEPLOYMENT_CONFIG_CHANGED_BEFORE_LOCK')
+    return await runConfiguredPlatformCli(options, command, values, rawConfig)
+  } finally { await unlock?.() }
+}
+
+async function runConfiguredPlatformCli({ operation, argv, createAdapter, plan, apply, validateApproved, preflightApproved,
+  afterIdentity, afterResult, recoverAcceptance, tenantCleanup = false }, command, values, rawConfig) {
   const scope = validateScope(configuredPlatformScope(rawConfig, operation, { tenantCleanup }))
   const configSha256 = hash(rawConfig)
   const config = operation === 'delete' && rawConfig.target ?
@@ -401,24 +423,33 @@ export async function runPlatformCli({ operation, argv, createAdapter, plan, app
   if (expected) requireState(hash(expected.identity) === hash(identity), 'APPROVED_EXECUTION_IDENTITY_CHANGED')
   if (recoverAcceptance) {
     requireState(expected && request, 'WEB_ACCEPTANCE_RECOVERY_APPROVED_PLAN_REQUIRED')
-    return recoverAcceptance({ config, scope, request, transport, adapter, identity, approval, expected,
+    const result = await recoverAcceptance({ config, scope, request, transport, adapter, identity, approval, expected,
       directory: dirname(resolve(values['--config'])), evidence: resolve(values['--evidence']) })
+    const deploymentHistory = result.ok && await afterResult?.({ configPath: resolve(values['--config']),
+      planPath: resolve(values['--plan']), resultPath: result.evidence })
+    return { ...result, ...(deploymentHistory && { deploymentHistory }) }
   }
-  const followup = await afterIdentity?.({ directory: dirname(resolve(values['--config'])), config, scope, identity, request })
-  const context = { scope, config, adapter, identify, identity }
+  const followup = await afterIdentity?.({ directory: dirname(resolve(values['--config'])), config, scope, identity, request, command,
+    ...(values['--evidence'] && { evidence: resolve(values['--evidence']) }) })
+  const context = { scope, config, adapter, identify, identity, followup }
   if (command === 'plan') {
     const details = await plan(context)
     const manifest = {
       schema: 'techlong/platform-operation/v1', operation, execution, scope, identity, configSha256,
       planId: randomUUID(), plannedAt: new Date().toISOString(), details: readCounts ? { ...details, readCounts } : details,
     }
-    if (values['--out']) try { await writeNew(values['--out'], manifest) }
+    let output = values['--out']
+    if (output) try { await writeNew(output, manifest) }
     catch (error) {
       if (error.code === 'ENOENT') throw Object.assign(Error('OUTPUT_DIRECTORY_NOT_FOUND'), { file: values['--out'] })
-      if (error.code === 'EEXIST') throw Object.assign(Error('OUTPUT_EXISTS'), { file: values['--out'] })
-      throw error
+      if (error.code !== 'EEXIST') throw error
+      if (operation !== 'deploy' || !config.controlPreparation) throw Object.assign(Error('OUTPUT_EXISTS'), { file: values['--out'] })
+      const prior = await readPlatformJson(output)
+      requireState(prior.schema === manifest.schema && prior.operation === 'deploy' && hash(prior.scope) === hash(scope), 'DEPLOYMENT_PLAN_OUTPUT_SCOPE')
+      output = resolve(dirname(output), 'web.plan.' + hash(manifest) + '.json')
+      await writeNew(output, manifest)
     }
-    return { sha256: hash(manifest), manifest, ...followup }
+    return { sha256: hash(manifest), manifest, ...(output && operation === 'deploy' && config.controlPreparation && { output }), ...followup }
   }
 
   const directory = resolve(values['--evidence'] ?? join(dirname(resolve(values['--plan'])), 'delete-evidence'))
@@ -461,8 +492,16 @@ export async function runPlatformCli({ operation, argv, createAdapter, plan, app
     const result = deploymentRecovery(await apply(context, expected.details, { approval, writeOnce, resuming }))
     await writeNew(resultPath, { operation, approval, scope, result })
     finished = true
+    let deploymentHistory
+    if (result.ok && afterResult) try {
+      deploymentHistory = await afterResult({ configPath: resolve(values['--config']), planPath: resolve(values['--plan']), resultPath })
+    } catch (error) {
+      hold = true
+      return { ok: false, outcome: 'RESULT_UNCONFIRMED', stage: 'DEPLOYMENT_HISTORY', webAccepted: true, writes: result.writes,
+        code: errorCode(error), approvedSha256: approval, evidence: resultPath, hold }
+    }
     hold = result.hold ?? (result.ok === true ? false : hold)
-    return { ...result, approvedSha256: approval, evidence: resultPath, ...followup }
+    return { ...result, approvedSha256: approval, evidence: resultPath, ...(deploymentHistory && { deploymentHistory }), ...followup }
   } catch (error) {
     if (!finished) await writeNew(resultPath, { operation, approval, scope, outcome: 'INCOMPLETE', code: errorCode(error) })
     throw error

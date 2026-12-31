@@ -41,24 +41,46 @@ function boundaryFor(region) {
 
 // The new CA's ARN suffix is assigned by Secrets Manager. The reviewed plan
 // binds only the exact approved CA creation; no wildcard Secret grant is used.
-export function foundationWebPolicy(target, secrets, ca) {
+export function foundationWebPolicy(target, secrets, ca, stripe = {}, heldStripePins = []) {
   const { scope: { account, region }, repository } = target
   const prospective = ca?.disposition === 'create'
   const caArn = 'arn:aws:secretsmanager:' + region + ':' + account + ':secret:foundation-ca-placeholder-000000'
   const caVersion = '00000000-0000-4000-8000-000000000000'
   const caPin = prospective ? { arn: caArn, versionId: caVersion, ...(ca.kmsKeyArn && { kmsKeyArn: ca.kmsKeyArn }) } :
     ca?.id ? { arn: ca.id, versionId: ca.versionId, ...(ca.kmsKeyArn && { kmsKeyArn: ca.kmsKeyArn }) } : null
-  const pins = [...secrets, ...(caPin ? [caPin] : [])]
-  const policy = renderFoundationWebExecutionPolicy({ account, region, repository, secrets: pins })
-  const template = prospective ? JSON.parse(JSON.stringify(policy).replaceAll(caArn, '@CA_ARN@').replaceAll(caVersion, '@CA_VERSION@')) : policy
-  return { template, pins: prospective ? secrets : pins, prospective }
+  const placeholders = Object.entries(stripe).filter(([, row]) => row.disposition !== 'reuse').map(([key, row], index) => ({
+    key, arn: row.arn ?? `arn:aws:secretsmanager:${region}:${account}:secret:foundation-stripe-placeholder-${index}-000000`,
+    versionId: `ffffffff-ffff-ffff-ffff-00000000000${index}`, created: !row.arn,
+    ...(row.kmsKeyArn && { kmsKeyArn: row.kmsKeyArn }),
+  }))
+  const pins = [...secrets, ...heldStripePins, ...placeholders, ...(caPin ? [caPin] : [])]
+  const policy = renderFoundationWebExecutionPolicy({ account, region, repository, secrets: pins,
+    versionOverlap: [...Object.values(stripe).map(row => row.arn), ...Object.values(target.stripe?.previous ?? {}).map(pin => pin.arn),
+      ...heldStripePins.map(pin => pin.arn)].filter(Boolean) })
+  let encoded = JSON.stringify(policy)
+  if (prospective) encoded = encoded.replaceAll(caArn, '@CA_ARN@').replaceAll(caVersion, '@CA_VERSION@')
+  for (const row of placeholders) {
+    if (row.created) encoded = encoded.replaceAll(row.arn, `@STRIPE_ARN_${row.key}@`)
+    encoded = encoded.replaceAll(row.versionId, `@STRIPE_VERSION_${row.key}@`)
+  }
+  return { template: JSON.parse(encoded), pins: [...secrets, ...heldStripePins, ...(!prospective && caPin ? [caPin] : [])], prospective, placeholders }
 }
 
-function webPolicyWithCa(template, ca) {
-  const encoded = JSON.stringify(template)
-  if (!encoded.includes('@CA_ARN@')) return template
-  requireState(ca?.id && ca.versionId, 'FOUNDATION_WEB_CA_BINDING_REQUIRED')
-  return JSON.parse(encoded.replaceAll('@CA_ARN@', ca.id).replaceAll('@CA_VERSION@', ca.versionId))
+function boundWebPolicy(template, ca, stripe = {}) {
+  let encoded = JSON.stringify(template)
+  if (encoded.includes('@CA_ARN@')) {
+    requireState(ca?.id && ca.versionId, 'FOUNDATION_WEB_CA_BINDING_REQUIRED')
+    encoded = encoded.replaceAll('@CA_ARN@', ca.id).replaceAll('@CA_VERSION@', ca.versionId)
+  }
+  for (const [key, pin] of Object.entries(stripe)) {
+    encoded = encoded.replaceAll(`@STRIPE_ARN_${key}@`, pin.arn).replaceAll(`@STRIPE_VERSION_${key}@`, pin.versionId)
+  }
+  const policy = JSON.parse(encoded)
+  for (const statement of policy.Statement) {
+    const versions = statement.Condition?.StringEquals?.['secretsmanager:VersionId']
+    if (Array.isArray(versions)) versions.sort()
+  }
+  return policy
 }
 
 export function createFoundationBase({ target, request, write, approval, journal, webPolicy, requireOwnedWebRole = false }) {
@@ -263,7 +285,7 @@ export function createFoundationBase({ target, request, write, approval, journal
     const row = resources.webExecutionRole
     if (!row || row.disposition === 'blocked') return []
     if (row.ownership === 'exclusive') {
-      const fullPolicy = webPolicyWithCa(row.policyTemplate, ca?.id ? ca : webPolicy.prospective ?
+      const fullPolicy = boundWebPolicy(row.policyTemplate, ca?.id ? ca : webPolicy.prospective ?
         { id: 'arn:aws:secretsmanager:' + region + ':' + account + ':secret:' + (ca?.name ?? 'foundation-ca') + '-000000', versionId: '0'.repeat(64) } : null)
       if (JSON.stringify(fullPolicy).length > 10240) return [issue('roles.webExecution', 'FOUNDATION_IAM_POLICY_SIZE',
         'Web 执行角色的运行策略超过内联容量。', '核对实际任务引用的固定 Secret。')]
@@ -271,6 +293,8 @@ export function createFoundationBase({ target, request, write, approval, journal
     }
     // A shared role is not modified by preparation. Verify only the actual
     // ECS runtime requests; the operator's admin rights are irrelevant here.
+    if (webPolicy.placeholders.length) return [issue('roles.webExecution', 'WEB_SECRET_VERSION_PERMISSION',
+      '共享 Web 执行角色缺少待创建的固定版本授权。', '请使用具有已核验权限的独立执行身份。')]
     try {
       await checkTargetWebRole(read, target, runtimePins(ca), null)
       return []
@@ -347,14 +371,16 @@ export function createFoundationBase({ target, request, write, approval, journal
         reviewed(key, approved[key], row)
       }
       if (key === 'webExecutionRole') {
-        const expected = webPolicyWithCa(row.policyTemplate, pins.ca)
+        const expected = boundWebPolicy(row.policyTemplate, pins.ca, pins.stripe)
+        requireState(!JSON.stringify(expected).includes('@STRIPE_'), 'FOUNDATION_WEB_STRIPE_BINDING_REQUIRED')
         if (row.ownership === 'exclusive' && row.policySha256 !== hash(expected)) {
           check(approved[key].disposition === 'create' || row.policySha256 === approved[key].policySha256,
             key, 'FOUNDATION_IAM_POLICY_DRIFT', '角色策略与预览不一致。')
           await mutation('base-role-policy-' + key, 'iam', 'put-role-policy', { RoleName: row.name, PolicyName: policyName, PolicyDocument: JSON.stringify(expected) })
           row = await wait(key, value => value.policySha256 === hash(expected))
         }
-        if (row.ownership === 'shared') await checkTargetWebRole(read, target, runtimePins(pins.ca), null)
+        if (row.ownership === 'shared' || Object.keys(pins.stripe ?? {}).length) await checkTargetWebRole(read, target,
+          [...runtimePins(pins.ca), ...Object.values(pins.stripe ?? {})], null)
         row = { ...row, policyTemplate: expected }
       }
       result[key] = row

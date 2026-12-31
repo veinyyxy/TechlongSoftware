@@ -3,6 +3,7 @@ import { SANDBOX_PURCHASE_WEBHOOK_ROLE, SANDBOX_PURCHASE_WEBHOOK_URL, SANDBOX_PU
 
 export const platformStripeFlag = "TECHLONG_PLATFORM_STRIPE_ENABLED";
 export const platformStripeMode = "TECHLONG_PLATFORM_STRIPE_MODE";
+export const platformStripeCheckoutFlag = "TECHLONG_PLATFORM_STRIPE_ACCEPT_NEW_CHECKOUTS";
 export const stripeCredentialNames = ["STRIPE_PUBLISHABLE_KEY", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"] as const;
 
 type Bindings = Readonly<Record<string, unknown>>;

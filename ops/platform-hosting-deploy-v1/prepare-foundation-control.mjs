@@ -10,10 +10,12 @@ import { createFoundationBase, foundationWebPolicy } from './foundation-bootstra
 import { checkFoundationPreparationReceipt, foundationOwner } from './foundation-prepare-receipt.mjs'
 import { checkTargetWebRole } from './permanent-target-cloud.mjs'
 import { bindControlReceipt } from './permanent-acceptance.mjs'
-import { platformStripePins, readPermanentTarget, targetReleaseInputs, targetSecretPin } from './permanent-target.mjs'
+import { platformStripeAccessPins, readPermanentTarget, targetReleaseInputs, targetSecretPin } from './permanent-target.mjs'
 import { boundIdentity, createAwsRequest, describePlatformError, guardedAwsRequest, isEntryPoint, readAwsIdentity,
   readPlatformJson, rejectedAwsWrite, requireState } from './permanent-cli.mjs'
 import { lock, replaceJson } from './prepare-foundation.mjs'
+import { archiveDeploymentMaterial, assertIncrementalTarget, preserveDeployment } from './deployment-history.mjs'
+import { readPlatformStripeRelease, readRunningStripe, requireStripeTransition } from './platform-stripe-preparation.mjs'
 import { controlLoginRoles, controlPreparationSchema, controlUrl, currentSecretVersion,
   createPrivateControlSecret, readControlCa, readControlLogin, readMasterBinding } from './control-preparation-runtime.mjs'
 
@@ -64,8 +66,20 @@ export async function readSource(directory, approved) {
     foundation.configSha256 === hash(originalConfig) && same(foundation.scope, target.scope) && same(originalConfig.scope, target.scope) &&
     originalConfig.coordinationTableId === target.coordinationTableId && !foundation.details?.blocked && foundation.details?.foundation?.action === 'create',
   'CONTROL_FOUNDATION_PLAN_MISMATCH')
-  const retained = ({ mode, stackIds, control, ...rest }) => rest
-  requireState(same(retained(raw), retained(original)) && ['install', 'update'].includes(raw.mode), 'CONTROL_TARGET_SOURCE_MISMATCH')
+  const stripeUpdate = raw.stripe !== undefined
+  const retained = ({ mode, stackIds, control, release, ...rest }, actualKey) => {
+    if (actualKey && rest.rds?.kmsMode === 'aws-managed-default' &&
+      (!rest.rds.kmsKeyArn || rest.rds.kmsKeyArn === actualKey)) rest.rds = { ...rest.rds, kmsKeyArn: actualKey }
+    if (!stripeUpdate) return rest
+    delete rest.stripe
+    if (rest.firstOpen) {
+      rest.firstOpen = { ...rest.firstOpen }
+      delete rest.firstOpen.stripe
+      delete rest.firstOpen.stripeDraining
+    }
+    return rest
+  }
+  requireState(['install', 'update'].includes(raw.mode), 'CONTROL_TARGET_SOURCE_MISMATCH')
   targetReleaseInputs(raw, readPermanentTarget(raw))
   const { approval: prepareApproval, ...prepareBody } = preparePlan
   requireState(hash(prepareBody) === prepareApproval && preparation.approval === prepareApproval &&
@@ -95,15 +109,17 @@ export async function readSource(directory, approved) {
   requireState(candidates.length && candidates.every(row => same(row.environment, candidates[0].environment)), 'CONTROL_DEPLOYMENT_RECEIPT_MISSING_OR_CONFLICTING')
   const selected = approved ? candidates.find(row => row.sha256 === approved.source.receiptSha256) : candidates[0]
   requireState(selected, 'CONTROL_DEPLOYMENT_RECEIPT_CHANGED')
+  const actualKey = selected.environment.rdsEncryptionKeyArn
+  requireState(same(retained(raw, actualKey), retained(original, actualKey)), 'CONTROL_TARGET_SOURCE_MISMATCH')
   const stackIds = { platform: selected.environment.stackId, cell: selected.environment.cellStackId }
-  const update = { ...original, mode: 'update', stackIds, ...(raw.control && { control: raw.control }) }
+  const update = { ...raw, mode: 'update', stackIds }
   readPermanentTarget(update)
   requireState(raw.mode !== 'update' || same(raw.stackIds, stackIds), 'CONTROL_STACK_ID_MISMATCH')
   requireState(!raw.control?.host || raw.control.host === selected.environment.rds.host, 'CONTROL_RDS_BINDING_CHANGED')
   const existingControl = await optionalJson(join(directory, 'deploy-control.json'))
   for (const config of [currentConfig, existingControl].filter(Boolean)) {
     requireState(same(config.scope, target.scope) && config.coordinationTableId === target.coordinationTableId && config.target &&
-      same(retained(config.target), retained(original)) && (config.target.mode === 'install' ||
+      same(retained(config.target, actualKey), retained(original, actualKey)) && (config.target.mode === 'install' ||
         config.target.mode === 'update' && same(config.target.stackIds, stackIds)) &&
       (!config.target.control?.host || config.target.control.host === selected.environment.rds.host), 'CONTROL_OUTPUT_CONFIG_SCOPE_MISMATCH')
     targetReleaseInputs(config.target, readPermanentTarget(config.target))
@@ -114,18 +130,32 @@ export async function readSource(directory, approved) {
   return { raw, currentConfig, currentPreparation, originalConfig, preparation, foundation, target, update, source, environment: selected.environment, evidence }
 }
 
-async function liveFoundation(request, materials, transport) {
-  const { target, foundation, source, environment } = materials
+async function liveFoundation(request, materials, transport, history) {
+  const { foundation, source, environment } = materials
+  const target = history ? readPermanentTarget(materials.update) : materials.target
   const cloud = createPermanentCloud({ scope: target.scope, target, inputs: { network: target.network, databases: target.rds, roles: target.roles },
     request, sleep: transport?.sleep })
-  const readback = await cloud.preflight({ foundation: foundation.details.foundation, token: source.approval })
+  const readback = await cloud.preflight(history ? {} : { foundation: foundation.details.foundation, token: source.approval })
   if (readback.blockers.length) throw Object.assign(Error('CONTROL_FOUNDATION_PRECHECK_BLOCKED'), { issues: readback.blockers.map(row =>
     issue(row.id, row.code, '已部署资源的实际前置状态无法确认。', '核对本次基础设施回执和实际资源。')) })
   const observed = await cloud.inspect()
-  requireState(!observed.release && same(observed.environment, environment) && cloud.completedStages().length === 2,
+  const runningStripe = await readRunningStripe(request, observed.release, history)
+  requireStripeTransition(runningStripe, target, { receipt: materials.stripeDrain, now: transport?.now })
+  if (history) {
+    const current = observed.environment
+    const prior = history.manifest
+    const planned = await cloud.prepareEnvironment()
+    requireState(current?.ready && current.stackId === prior.stackIds.platform && current.cellStackId === prior.stackIds.cell &&
+      current.rds.resourceId === prior.rdsResourceId && same(current.rds, environment.rds) &&
+      current.rdsEncryptionKeyArn === environment.rdsEncryptionKeyArn &&
+      observed.release?.taskDefinitionArn === prior.taskDefinitionArn && observed.release?.serviceArn === prior.serviceArn &&
+      observed.release?.imageDigest === prior.imageDigest && planned.stacks.every(stage => stage.action === 'noop') &&
+      Object.entries(environment.bindings).every(([key, resource]) => same(current.bindings[key], resource)),
+    'CONTROL_FOUNDATION_READBACK_CHANGED')
+  } else requireState(!observed.release && same(observed.environment, environment) && cloud.completedStages().length === 2,
     'CONTROL_FOUNDATION_READBACK_CHANGED')
   const master = await readMasterBinding(request, target, observed.environment)
-  return { environment: observed.environment, master }
+  return { environment: observed.environment, master, runningStripe }
 }
 
 function secretTags(target, resourceId, key, approval) {
@@ -181,13 +211,13 @@ async function discoverLogin(request, target, raw, resourceId, key, role, prior)
 
 const pinOf = ({ arn, role, jsonKey, versionId, kmsKeyArn }) => ({ arn, role, jsonKey, versionId, ...(kmsKeyArn && { kmsKeyArn }) })
 
-function webPolicy(target, entries) {
+function webPolicy(target, entries, heldStripePins) {
   const { account, region } = target.scope
   const prospective = Object.values(entries).map(row => pinOf({ ...row,
     arn: row.arn ?? `arn:aws:secretsmanager:${region}:${account}:secret:${row.name}-000000` }))
-  const existing = [...prospective, ...platformStripePins(target)]
+  const existing = [...prospective, ...platformStripeAccessPins(target)]
   return foundationWebPolicy(target, existing, { id: target.rds.ca.pin.arn, versionId: target.rds.ca.pin.versionId,
-    kmsKeyArn: target.rds.ca.pin.kmsKeyArn })
+    kmsKeyArn: target.rds.ca.pin.kmsKeyArn }, {}, heldStripePins)
 }
 
 function roleFacts(role) {
@@ -195,8 +225,8 @@ function roleFacts(role) {
   return { identity, policySha256, currentPolicy }
 }
 
-async function roleRead(request, target, entries) {
-  const policy = webPolicy(target, entries)
+async function roleRead(request, target, entries, heldStripePins) {
+  const policy = webPolicy(target, entries, heldStripePins)
   const role = await createFoundationBase({ target, request, webPolicy: policy }).inspectWebExecutionRole()
   requireState(role.disposition === 'reuse', 'CONTROL_WEB_ROLE_REQUIRED')
   return { ...roleFacts(role), desired: policy.template, pins: policy.pins, observed: role }
@@ -227,8 +257,15 @@ export async function prepareFoundationControlMain(args) {
     const existing = apply && validatePlan(previous)
     if (existing) requireState(!approve || approve === existing.approval, 'FOUNDATION_CONTROL_APPROVAL_MISMATCH')
     const materials = await readSource(directory, existing)
+    const previousReadiness = await optionalJson(join(directory, 'control-readiness.json'))
+    materials.stripeDrain = previousReadiness?.stripeDrain
     const { target, update, source, evidence, preparation } = materials
     const normalized = readPermanentTarget(update)
+    const history = await preserveDeployment(directory, normalized)
+    assertIncrementalTarget(history, update)
+    const heldStripePins = normalized.stripe?.enabled === false
+      ? (materials.currentPreparation.stripeExecutionPins ?? Object.values(normalized.firstOpen?.stripe ?? {}))
+        .map(pin => targetSecretPin(normalized.scope, pin)) : []
     const engine = offline && resolve(offline)
     const adapterSha256 = engine && createHash('sha256').update(await readFile(engine)).digest('hex')
     const execution = engine ? { offline: adapterSha256 } : { profile }
@@ -244,6 +281,7 @@ export async function prepareFoundationControlMain(args) {
     requireState(same(identity, materials.foundation.identity), 'CONTROL_FOUNDATION_EXECUTION_IDENTITY_MISMATCH')
     if (existing) requireState(same(existing.execution, execution) && same(existing.source, source) && same(existing.identity, identity), 'FOUNDATION_CONTROL_PLAN_CHANGED')
     const priorReceipt = await optionalJson(join(directory, receiptFile))
+    if (existing && history) requireState(existing.historyVersion === history.manifest.version, 'DEPLOYMENT_HISTORY_APPROVAL_CHANGED')
     if (priorReceipt) requireState(priorReceipt.schema === controlPreparationSchema && same(priorReceipt.scope, target.scope) &&
       same(priorReceipt.stackIds, source.stackIds) && priorReceipt.source?.approval === source.approval &&
       priorReceipt.rds?.resourceId === materials.environment.rds.resourceId && digest.test(priorReceipt.acceptanceNonce) &&
@@ -255,10 +293,9 @@ export async function prepareFoundationControlMain(args) {
       if (pending && Object.keys(pending).length) return { outcome: 'FOUNDATION_CONTROL_RESUME_REQUIRED', approval: previous.approval, plan: previous, progress: pending,
         next: command(directory, profile, true) }
     }
-    const live = await liveFoundation(request, materials, transport)
-    const previousReadiness = await optionalJson(join(directory, 'control-readiness.json'))
+    const live = await liveFoundation(request, materials, transport, history)
     const databaseInitialized = Boolean(previousReadiness && await bindControlReceipt({ receipt: previousReadiness, scope: target.scope,
-      environment: live.environment, control: materials.raw.control, target: normalized }))
+      environment: live.environment, control: materials.raw.control, target: normalized, requirePaymentReadiness: false }))
     const databaseStatus = { databaseConnectivity: 'NOT_CHECKED', databaseInitialized,
       databaseInitializationStatus: databaseInitialized ? 'PREVIOUS_RECEIPT_VERIFIED' : 'PENDING' }
     const roles = { ...controlLoginRoles, ...(target.firstOpen && { reader: 'techlong_saas_first_open_reader', writer: 'techlong_saas_first_open_writer' }) }
@@ -267,8 +304,10 @@ export async function prepareFoundationControlMain(args) {
       await discoverLogin(request, normalized, materials.raw, live.environment.rds.resourceId, key, role, existing?.resources[key])]))
     const issues = reads.flatMap((row, index) => row.status === 'rejected' ? [{ field: `control.logins.${Object.keys(roles)[index]}`, ...describePlatformError(row.reason) }] : [])
     const resources = Object.fromEntries(reads.filter(row => row.status === 'fulfilled').map(row => row.value))
-    const inspected = !issues.length && await roleRead(request, normalized, resources)
+    const inspected = !issues.length && await roleRead(request, normalized, resources, heldStripePins)
     if (issues.length) throw Object.assign(Error('FOUNDATION_CONTROL_DISCOVERY_BLOCKED'), { issues })
+    if (history || previousReadiness) requireState(Object.values(resources).every(row => row.disposition === 'reuse'),
+      'DEPLOYMENT_INCREMENTAL_CONTROL_REQUIRES_EXISTING_LOGINS')
     const originalRole = preparation.foundationResources?.webExecutionRole
     requireState(originalRole?.roleId === inspected.identity.roleId && originalRole.id === inspected.identity.id &&
       originalRole.trustSha256 === inspected.identity.trustSha256 && (!originalRole.boundary ||
@@ -283,27 +322,32 @@ export async function prepareFoundationControlMain(args) {
       await checkTargetWebRole(request, normalized, inspected.pins, null)
     }
     if (!apply) {
-      const body = { schema, source, identity, execution, scope: target.scope, rds: { ...live.environment.rds, database: 'techlong_control',
+      const body = { schema, source, identity, execution, scope: target.scope, ...(history && { historyVersion: history.manifest.version }),
+        ...(live.runningStripe && { runningStripe: live.runningStripe }),
+        rds: { ...live.environment.rds, database: 'techlong_control',
         kmsKeyArn: live.environment.rdsEncryptionKeyArn }, master: live.master, resources, role: { identity: inspected.identity, policySha256: inspected.policySha256,
         action: exclusive && requiresPolicy ? 'update' : 'reuse', candidate: inspected.desired },
         acceptanceNonce: priorReceipt?.acceptanceNonce ?? randomBytes(32).toString('hex'),
         estimatedNewMonthlyBase: Number((Object.values(resources).filter(row => row.disposition === 'create').length * 0.4).toFixed(2)) }
       const plan = { ...body, approval: hash(body) }
+      if (history && !same(previous, plan)) await archiveDeploymentMaterial(directory, join(directory, planFile))
       await replaceJson(join(directory, planFile), plan)
       return { outcome: 'FOUNDATION_CONTROL_PLAN', ...plan, ...databaseStatus,
         message: '基础设施已独立回读。新增 Secret 按 USD 0.40/月计，API 请求另计。', next: command(directory, profile, true) }
     }
     requireState(same(existing.rds, { ...live.environment.rds, database: 'techlong_control', kmsKeyArn: live.environment.rdsEncryptionKeyArn }) &&
-      same(existing.master, live.master) && same(existing.role.identity, inspected.identity), 'FOUNDATION_CONTROL_PLAN_CHANGED')
+      same(existing.master, live.master) && same(existing.role.identity, inspected.identity) &&
+      same(existing.runningStripe ?? null, live.runningStripe), 'FOUNDATION_CONTROL_PLAN_CHANGED')
     const approvedEntries = existing.resources
-    requireState(same(Object.keys(approvedEntries).sort(), Object.keys(resources).sort()) && same(existing.role.candidate, webPolicy(normalized, approvedEntries).template), 'FOUNDATION_CONTROL_PLAN_CHANGED')
+    requireState(same(Object.keys(approvedEntries).sort(), Object.keys(resources).sort()) &&
+      same(existing.role.candidate, webPolicy(normalized, approvedEntries, heldStripePins).template), 'FOUNDATION_CONTROL_PLAN_CHANGED')
     for (const [key, row] of Object.entries(resources)) {
       const planned = approvedEntries[key]
       requireState(planned.role === row.role && planned.jsonKey === row.jsonKey && planned.versionId === row.versionId &&
         (planned.disposition === 'reuse' ? same(planned, row) : row.disposition === 'create' && planned.name === row.name ||
           row.disposition === 'reuse' && row.name === planned.name && row.creationApproval === existing.approval && Boolean(journal[key])), 'CONTROL_SECRET_PLAN_CHANGED')
     }
-    const currentExpected = webPolicy(normalized, resources).template
+    const currentExpected = webPolicy(normalized, resources, heldStripePins).template
     requireState(inspected.policySha256 === existing.role.policySha256 || Boolean(journal.webRole) && same(inspected.currentPolicy, currentExpected), 'CONTROL_WEB_ROLE_POLICY_CHANGED')
     // Validate the exact fixed CA before any approved mutation.
     await readControlCa(request, normalized)
@@ -315,7 +359,12 @@ export async function prepareFoundationControlMain(args) {
     for (const name of ['target.json', 'deploy.json', 'deploy-control.json', 'foundation-prepare.receipt.json', 'foundation.plan.json', 'foundation-prepare.plan.json'])
       await backup(directory, evidence, name)
     const save = async (key, value) => { journal[key] = value; await replaceJson(journalPath, journal) }
-    const recheckIdentity = async () => requireState(same(identity, boundIdentity(target.scope, await readAwsIdentity(request))), 'CONTROL_FOUNDATION_EXECUTION_IDENTITY_MISMATCH')
+    const recheckIdentity = async () => {
+      requireState(same(identity, boundIdentity(target.scope, await readAwsIdentity(request))), 'CONTROL_FOUNDATION_EXECUTION_IDENTITY_MISMATCH')
+      const prior = await readRunningStripe(request, await readPlatformStripeRelease(request, normalized), history)
+      requireState(same(live.runningStripe, prior), 'STRIPE_RUNNING_APPROVAL_CHANGED')
+      requireStripeTransition(prior, normalized, { receipt: materials.stripeDrain, now: transport?.now })
+    }
     let created = 0
     const logins = {}
     for (const [key, planned] of Object.entries(approvedEntries)) {
@@ -347,8 +396,8 @@ export async function prepareFoundationControlMain(args) {
     }
     phase = '补齐并验证 Web 执行角色的固定版本权限'
     const pins = Object.fromEntries(Object.entries(logins).map(([k, v]) => [k, { ...v, disposition: 'reuse' }]))
-    const policy = webPolicy(normalized, pins)
-    let role = await roleRead(request, normalized, pins)
+    const policy = webPolicy(normalized, pins, heldStripePins)
+    let role = await roleRead(request, normalized, pins, heldStripePins)
     requireState(same(role.identity, existing.role.identity) && (role.policySha256 === existing.role.policySha256 ||
       journal.webRole && same(role.currentPolicy, policy.template)), 'CONTROL_WEB_ROLE_POLICY_CHANGED')
     let policyWrites = 0
@@ -360,7 +409,7 @@ export async function prepareFoundationControlMain(args) {
       policyWrites++
       try { await request('iam', 'put-role-policy', { RoleName: role.identity.name, PolicyName: policyName, PolicyDocument: JSON.stringify(policy.template) }) }
       catch (error) { if (rejectedAwsWrite(error)) { await save('webRole', { ...journal.webRole, status: 'rejected' }); throw error } }
-      role = await roleRead(request, normalized, pins)
+      role = await roleRead(request, normalized, pins, heldStripePins)
       requireState(same(role.identity, existing.role.identity) && same(role.currentPolicy, policy.template), 'CONTROL_WEB_POLICY_WRITE_UNCONFIRMED')
     }
     await checkTargetWebRole(request, normalized, policy.pins, null)
@@ -369,7 +418,7 @@ export async function prepareFoundationControlMain(args) {
     const updated = { ...update, control: { host: live.environment.rds.host, database: 'techlong_control', logins } }
     const readyTarget = readPermanentTarget(updated)
     targetReleaseInputs(updated, readyTarget)
-    const updatedPreparation = structuredClone(preparation)
+    const updatedPreparation = structuredClone(materials.currentPreparation)
     updatedPreparation.targetSha256 = createHash('sha256').update(JSON.stringify(updated, null, 2) + '\n').digest('hex')
     if (exclusive) updatedPreparation.foundationResources.webExecutionRole = { ...originalRole, ...role.observed, origin: originalRole.origin }
     const binding = { schema: controlPreparationSchema, scope: target.scope, approval: existing.approval, source, stackIds: source.stackIds,
@@ -382,15 +431,22 @@ export async function prepareFoundationControlMain(args) {
     requireState(!expectedConfig || same(expectedConfig, originalControl) || same(expectedConfig, config) ||
       priorReceipt?.configSha256 === hash(expectedConfig), 'CONTROL_OUTPUT_CONFIG_CHANGED')
     const generated = { 'target.json': updated, 'deploy.json': config, 'deploy-control.json': config, 'foundation-prepare.receipt.json': updatedPreparation }
+    generated[receiptFile] = receipt
+    const localWrites = []
     for (const [name, next] of Object.entries(generated)) {
       const before = await optionalJson(join(directory, name))
       const old = await optionalJson(join(evidence, archiveName(name)))
-      requireState(!before || same(before, old) || same(before, next) || (name === 'target.json' && priorReceipt?.targetSha256 === hash(before)) ||
+      requireState(!before || same(before, old) || same(before, next) || (name === 'target.json' && (priorReceipt?.targetSha256 === hash(before) || same(before, materials.raw))) ||
         (['deploy.json','deploy-control.json'].includes(name) && priorReceipt?.configSha256 === hash(before)) ||
-        (name === 'foundation-prepare.receipt.json' && same(before, materials.currentPreparation)), 'CONTROL_LOCAL_MATERIAL_CHANGED')
+        (name === 'deploy.json' && same(before, materials.currentConfig)) ||
+        (name === 'foundation-prepare.receipt.json' && same(before, materials.currentPreparation)) ||
+        (name === receiptFile && same(before, priorReceipt)), 'CONTROL_LOCAL_MATERIAL_CHANGED')
+      if (!same(before, next)) localWrites.push([name, next])
     }
-    for (const [name, next] of Object.entries(generated)) await replaceJson(join(directory, name), next)
-    await replaceJson(join(directory, receiptFile), receipt)
+    for (const [name, next] of localWrites) {
+      if (history) await archiveDeploymentMaterial(directory, join(directory, name))
+      await replaceJson(join(directory, name), next)
+    }
     return { ok: true, outcome: created || policyWrites ? 'FOUNDATION_CONTROL_READY' : 'FOUNDATION_CONTROL_ALREADY_READY', approval: existing.approval,
       stageCompleted: true, deploymentCompleted: false, awsConfigurationReady: true, ...databaseStatus,
       createdSecrets: created, policyWrites, estimatedNewMonthlyBase: Number((created * 0.4).toFixed(2)), receipt: join(directory, receiptFile),

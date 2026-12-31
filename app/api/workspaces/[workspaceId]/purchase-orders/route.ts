@@ -76,6 +76,9 @@ export async function POST(request: Request, context: RouteContext) {
     );
   }
   const stripe = platformStripeConfiguration();
+  if (stripePaymentDiagnostic() === "STRIPE_CHECKOUT_DRAINING") {
+    return Response.json(apiError("STRIPE_CHECKOUT_DRAINING", "平台正在停用在线支付，暂时无法创建付款会话。"), { status: 503 });
+  }
   const sandbox = stripe.status === "legacy" && sandboxFirstPurchaseSelected();
   const portable = portableFirstPurchaseSelected();
   if (sandbox && (sandboxFirstPurchaseConfig()?.workspaceId !== workspaceId ||

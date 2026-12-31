@@ -44,6 +44,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
   const paymentStores = new Map();
   const missingCatalog = new Set();
   const isolationScenarios = new Map();
+  const approvalRaces = new Map();
   const endpoints = createSurvivingTenantEndpoints();
   const errors = [];
   t.after(() => { for (const web of webHosts) if (web.exitCode === null && !web.signalCode) web.kill(); });
@@ -69,6 +70,13 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       return payments.store.register(...args);
     }
     if (operation === 'approvalDb') {
+      const race = id === 'batch' && approvalRaces.get(host[0].args[1]);
+      if (race) {
+        assert.ok(race.expected.has(web.pid));
+        race.arrivals.add(web.pid);
+        if (race.arrivals.size === race.expected.size) race.release();
+        await race.entered;
+      }
       const dispatch = (name, ...args) => operate(web, name, args);
       return operatePortableApprovalDatabase({ instances, executions, environment, dispatch, payments: payments?.store,
         tenantPaymentMode: payments ? 'tenant-authorized' : 'test' }, id, host);
@@ -418,6 +426,25 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
         await ready;
         return renewOverHttp(http, webScope.region, externalOrigin, ...args);
       }
+      if (action === 'pay-historical-subscription' && deployed?.historicalSubscription) {
+        await ready;
+        const { id: subscriptionId, workspace_id: workspaceId } = deployed.historicalSubscription;
+        const headers = { origin: externalOrigin, 'content-type': 'application/json', 'x-fixture-owner': `lifecycle:${workspaceId}` };
+        const response = await http(`/api/workspaces/${workspaceId}/checkout`, { method: 'POST', headers, body: JSON.stringify({ subscriptionId }) });
+        assert.equal(response.status, 200, await response.clone().text());
+        const { data: { checkoutUrl, checkoutId } } = await response.json();
+        const session = /\/c\/pay\/(cs_test_[A-Za-z0-9]+)#/.exec(checkoutUrl)?.[1];
+        assert.ok(session);
+        const event = JSON.stringify({ id: 'evt_HistoricalCanada', type: 'checkout.session.completed', livemode: false,
+          data: { object: { id: session, client_reference_id: checkoutId, livemode: false, mode: 'payment',
+            status: 'complete', payment_status: 'paid', metadata: { payment_checkout_id: checkoutId, workspace_id: workspaceId,
+              subscription_id: subscriptionId }, payment_intent: 'pi_HistoricalCanada', amount_total: 1500, currency: 'cad' } } });
+        assert.equal((await deliverIndependentPayment(http, webScope.region, event)).handled, true);
+        assert.equal((await deliverIndependentPayment(http, webScope.region, event)).duplicate, true);
+        const billing = await http(`/api/workspaces/${workspaceId}/billing`, { method: 'GET', headers });
+        assert.equal(billing.status, 200, await billing.clone().text());
+        return (await billing.json()).data;
+      }
       if (action === 'replay-stripe' && deployed?.independentStripe) {
         await ready;
         return deliverIndependentPayment(http, webScope.region, ...args);
@@ -670,19 +697,22 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
     if (deployed?.independentStripe) {
       const initial = await host.request('stripe-state');
       assert.equal(initial.pid, firstPid);
-      assert.deepEqual([initial.orders.length, initial.payments.length, initial.subscriptions.length, initial.jobs.length], [0, 0, 0, 0]);
+      assert.deepEqual([initial.orders.length, initial.payments.length, initial.subscriptions.length, initial.jobs.length],
+        [0, 0, deployed.historicalSubscription ? 1 : 0, 0]);
       assert.equal(await host.request('checkout-missing-release'), true);
     }
     const settledPurchases = [];
     const isolation = deployed?.isolation;
     const testPaymentPin = deployed?.section8 && !host.payments
       ? readFirstOpenInstallation(deployed.variables, readFirstOpenEnvironment(deployed.variables)).tenantPayment.pin : undefined;
-    const secondReplica = deployed?.section8 ? startWeb({ ...deployed,
+    const secondReplica = deployed?.section8 || deployed?.independentStripe ? startWeb({ ...deployed,
       taskArn: deployed.taskArn.replace(/[a-f0-9]{32}$/, 'e'.repeat(32)) }) : null;
     if (secondReplica) {
       assert.notEqual((await secondReplica.request('health')).pid, firstPid);
-      assert.equal(await host.request('checkout-missing-release'), true);
-      t.diagnostic(`${region} R09 missing-catalog 409 checkout-sessions=0 orders=0`);
+      if (deployed.section8) {
+        assert.equal(await host.request('checkout-missing-release'), true);
+        t.diagnostic(`${region} R09 missing-catalog 409 checkout-sessions=0 orders=0`);
+      }
     }
     for (const [index, waitedMs] of [0, 11 * 3_600_000, 55 * 60_000].entries()) {
       const priorSpawns = [...executions.values()].reduce((count, row) => count + row.spawnCalls, 0);
@@ -833,7 +863,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       const before = await measure();
       assert.deepEqual([before.counts.webPublishes, before.counts.launches, before.counts.claims, before.counts.subjectLaunches,
         before.counts.subjectInstances, before.counts.subscriptions, before.counts.paid, before.counts.firstOrders,
-        before.counts.renewals, before.counts.extensions], [1, 3, 3, 1, 1, 1, 1, 1, 0, 0]);
+        before.counts.renewals, before.counts.extensions], [deployed.expectedWebPublications ?? 1, 3, 3, 1, 1, 1, 1, 1, 0, 0]);
       const renewals = [];
       for (let cycle = 1; cycle <= 3; cycle++) renewals.push(await host.request('renew', first, cycle));
       const after = await measure();
@@ -871,34 +901,108 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       t.diagnostic(`INDEPENDENT_STRIPE_CHAIN ${JSON.stringify({ region, before: brief(before.counts), after: brief(after.counts), deltas,
         signedOriginals: { before: before.eventProofs, after: after.eventProofs },
         periods: renewals.map(row => row.period), replays })}`);
+      if (deployed.historicalSubscription) {
+        const beforePayment = await host.request('stripe-state');
+        const beforeLaunches = [...executions.values()].reduce((count, row) => count + row.spawnCalls, 0);
+        const billing = await host.request('pay-historical-subscription');
+        assert.deepEqual(billing.subscriptions.map(row => [row.id, row.status]), [[deployed.historicalSubscription.id, 'active']]);
+        assert.equal(billing.payments.filter(row => row.status === 'paid').length, 1);
+        const afterPayment = await host.request('stripe-state');
+        assert.deepEqual([afterPayment.pid, afterPayment.subscriptions.length, afterPayment.payments.length - beforePayment.payments.length],
+          [firstPid, beforePayment.subscriptions.length, 1]);
+        for (const key of ['orders', 'jobs', 'instances']) assert.deepEqual(afterPayment[key], beforePayment[key]);
+        assert.equal([...executions.values()].reduce((count, row) => count + row.spawnCalls, 0), beforeLaunches);
+        renewedSessions++;
+        t.diagnostic(`${region} HISTORICAL_SUBSCRIPTION payment=1 duplicate=1 same-subscription=1 child-starts=0`);
+      }
     }
-    if (region === 'ca-central-1' || deployed?.section8) {
-      let ninth;
-      for (let ordinal = 4; ordinal <= 9; ordinal++) ninth = await host.request('pay', region, ordinal, 60 * 60_000);
-      assert.equal(ninth.payments, 9 + renewedSessions);
-      assert.equal(ninth.sessions, 9 + renewedSessions);
-      const pinned = host.payments ? await authorizePayment(host, ninth) : testPaymentPin;
+    let competingTenant;
+    if (region === 'ca-central-1' || deployed?.section8 || deployed?.independentStripe) {
+      const ordinals = region === 'ca-central-1' || deployed?.section8 ? [4, 5, 6, 7, 8, 9] : [20];
+      let paid;
+      for (const ordinal of ordinals) paid = await host.request('pay', region, ordinal, 60 * 60_000);
+      assert.equal(paid.payments, 3 + ordinals.length + renewedSessions);
+      assert.equal(paid.sessions, 3 + ordinals.length + renewedSessions);
+      const pinned = host.payments ? await authorizePayment(host, paid) : testPaymentPin;
       // Keep A/B/C on the observed Web PID. Race two real replicas for the
       // ninth order separately, on the same deployment and shared state.
       const beforeRace = executions.size;
-      const competitors = secondReplica ? [host, host, secondReplica] : [host];
-      const [row, ...duplicates] = await Promise.all(competitors.map(replica => approve(replica, ninth.instanceId)));
+      const competitors = secondReplica ? [host, secondReplica] : [host];
+      const pids = competitors.map(replica => replica.host.pid);
+      const bindings = competitors.map(replica => webDeployments.get(replica.host));
+      let race;
+      if (secondReplica) {
+        assert.notEqual(pids[0], pids[1]);
+        assert.notEqual(bindings[0].taskArn, bindings[1].taskArn);
+        assert.equal(bindings[0].taskDefinitionArn, bindings[1].taskDefinitionArn);
+        assert.deepEqual(bindings[0].variables, bindings[1].variables);
+        assert.deepEqual(bindings[0].secretBindings, bindings[1].secretBindings);
+        if (peer) assert.equal((await peer.request('approve', paid.instanceId)).status, 409);
+        const wait = Promise.withResolvers();
+        race = { expected: new Set(pids), arrivals: new Set(), entered: wait.promise, release: wait.resolve };
+        approvalRaces.set(paid.instanceId, race);
+      }
+      const [row, ...duplicates] = await Promise.all(competitors.map(replica => approve(replica, paid.instanceId)));
+      approvalRaces.delete(paid.instanceId);
       assert.ok(duplicates.every(duplicate => duplicate.id === row.id));
       assert.equal(executions.size, beforeRace + 1);
       await waitFor(() => row.exit);
       assert.equal(row.exit.code, 0);
       assert.equal(row.spawnCalls, 1);
       assert.equal(row.portableReceipt.claims, 1);
-      if (secondReplica) assert.equal(row.claims, 1);
-      assert.equal(row.portableReceipt.instanceId, ninth.instanceId);
+      if (deployed?.section8) assert.equal(row.claims, 1);
+      assert.equal(row.portableReceipt.instanceId, paid.instanceId);
       if (pinned) verifyPaymentConsumption(row, pinned, Boolean(testPaymentPin));
       assert.equal((await host.request('health')).pid, firstPid);
-      t.diagnostic(`${region} ninth distinct paid order activated after 60 minutes, original Web PID ${firstPid} still serving`);
-      if (secondReplica) t.diagnostic(`${region} R11 two-Web-replicas executions=1 launches=1 claims=1`);
+      if (ordinals.includes(9)) t.diagnostic(`${region} ninth distinct paid order activated after 60 minutes, original Web PID ${firstPid} still serving`);
+      if (secondReplica) {
+        assert.deepEqual([...race.arrivals].sort(), [...pids].sort());
+        assert.ok(pids.includes(row.startedBy));
+        assert.equal(row.host.taskArn, bindings[pids.indexOf(row.startedBy)].taskArn);
+        assert.equal((await secondReplica.request('health')).pid, pids[1]);
+        assert.equal((await approve(secondReplica, paid.instanceId)).id, row.id);
+        if (deployed.independentStripe) assert.equal((await host.request('replay-stripe', paid.event)).duplicate, true);
+        assert.equal(executions.size, beforeRace + 1);
+        const receipt = row.portableReceipt;
+        const { databases, runtimeSecrets, tenantWorkloads, activations, activationReadbacks } = receipt.effects;
+        const intents = row.events.filter(event => event.step === 'task_start' && event.status === 'started').length;
+        assert.deepEqual([intents, databases, runtimeSecrets, tenantWorkloads, activations, activationReadbacks], [1, 1, 1, 1, 1, 1]);
+        assert.match(receipt.certificateFingerprintSha256, /^[a-f0-9]{64}$/);
+        assert.equal((await view(secondReplica, paid.instanceId)).execution.status, 'succeeded');
+        competingTenant = receipt;
+        t.diagnostic(`${region} R11 two-Web-replicas executions=${executions.size - beforeRace} launches=${row.spawnCalls} claims=${receipt.claims} ` +
+          JSON.stringify({ pids, tasks: bindings.map(binding => binding.taskArn), executionId: row.id, intents,
+            databases, runtimeSecrets, tenantWorkloads, activations, activationReadbacks }));
+      }
     }
     if (host.payments) t.diagnostic(`${region} authorized-tenant-payment=3 exact-version-read=3 runtime-secret-write=3`);
     if (testPaymentPin) t.diagnostic(`${region} sandbox-test-payment=3 exact-version-read=3 runtime-secret-write=3`);
-    if (isolation) await verifyDynamicIsolation(host, region, completed, acceptedDeployments[region]);
+    if (deployed?.wholePlatformRetirement) {
+      const { runDynamicTenantRetirement } = await import('./fixtures/dynamic-tenant-retirement.mjs');
+      const { target } = JSON.parse(await readFile(deployed.isolation.config, 'utf8'));
+      const environment = readFirstOpenEnvironment(deployed.variables);
+      const remaining = completed.map(row => row.portableReceipt);
+      const retiredStacks = [];
+      if (competingTenant) {
+        const raceRetirement = await runDynamicTenantRetirement(t, { target, environment, tenant: competingTenant,
+          survivors: remaining, wholePlatform: true });
+        assert.equal(raceRetirement.outcome, 'TENANT_RETIRED');
+        assert.equal(raceRetirement.otherTenantWrites + raceRetirement.sharedResourceWrites, 0);
+      }
+      while (remaining.length) {
+        const tenant = remaining.shift();
+        const result = await runDynamicTenantRetirement(t, { target, environment, tenant, survivors: remaining, wholePlatform: true });
+        assert.equal(result.outcome, 'TENANT_RETIRED');
+        assert.equal(result.otherTenantWrites + result.sharedResourceWrites, 0);
+        retiredStacks.push(...result.retiredStacks);
+        const execution = completed.find(row => row.instance === tenant.instanceId);
+        assert.ok(execution);
+        await endpoints.close(execution.id);
+        await endpoints.assertClosed(execution.id);
+      }
+      assert.equal(retiredStacks.length, 9);
+      t.diagnostic(`PLATFORM_DELETE_HANDOFF ${JSON.stringify({ region, retiredStacks })}`);
+    } else if (isolation) await verifyDynamicIsolation(host, region, completed, acceptedDeployments[region]);
     if (deployed?.section8) await verifySection8Failures(host, region);
     if (secondReplica) {
       await secondReplica.request('close');

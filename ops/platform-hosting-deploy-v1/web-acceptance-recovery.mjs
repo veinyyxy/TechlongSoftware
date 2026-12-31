@@ -99,7 +99,7 @@ export async function recoverWebAcceptance(context, { observe, verify }) {
     /^\d+$/.test(receipt.migrationBinding?.databaseOid ?? ''), 'WEB_ACCEPTANCE_RECOVERY_APPROVED_WEB_REQUIRED')
   const file = join(directory, `web-acceptance.${approval}.journal.json`)
   const proofFile = join(evidence, `${approval}-web-acceptance-recovered.json`)
-  const unlock = await lock(directory)
+  const unlock = context.directoryLocked ? null : await lock(directory)
   const now = transport?.now ?? Date.now
   const pause = transport?.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
   let interrupted = false
@@ -207,6 +207,6 @@ export async function recoverWebAcceptance(context, { observe, verify }) {
   } finally {
     process.removeListener('SIGINT', interrupt)
     process.removeListener('SIGTERM', interrupt)
-    await unlock()
+    await unlock?.()
   }
 }

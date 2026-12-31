@@ -49,17 +49,26 @@ export async function createOfflineTransport({ config, scope }) {
     if (service === 'route53' && action === 'get-hosted-zone') return absent('NoSuchHostedZone')
     if (service === 'acm' && action === 'describe-certificate') return absent('ResourceNotFoundException')
     if (service === 'secretsmanager') {
+      const stripe = state.stripeSecrets?.[input.SecretId]
       if (action === 'describe-secret') {
+        if (stripe) return stripe
         if (!state.ca && !state.caPending) return absent('ResourceNotFoundException')
         const ca = receipt.resources.rdsCa
         return { ARN: ca.id, VersionIdsToStages: { [ca.versionId]: ['AWSCURRENT'] }, Tags: tags(ca.creationApproval),
           ...(state.caPending && { DeletedDate: '2027-01-01T00:00:00Z' }) }
       }
-      if (action === 'get-resource-policy') return {}
+      if (action === 'get-resource-policy') return stripe?.resourcePolicy ? { ResourcePolicy: stripe.resourcePolicy } : {}
       if (action === 'delete-secret') {
         if (input.RecoveryWindowInDays !== 7 || input.ForceDeleteWithoutRecovery) throw new Error('UNSAFE_SECRET_DELETE')
-        state.ca = false
-        state.caPending = true
+        if (stripe) {
+          if (stripe.resourcePolicy) throw new Error('SHARED_STRIPE_SECRET_DELETE')
+          stripe.DeletedDate = '2027-01-01T00:00:00Z'
+          state.stripeDeletes ??= []
+          state.stripeDeletes.push(input.SecretId)
+        } else {
+          state.ca = false
+          state.caPending = true
+        }
         state.writes.push(`${service}:${action}`)
         await save()
         return {}

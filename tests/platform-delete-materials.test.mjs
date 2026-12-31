@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { test, before, after } from 'node:test'
 import { hash } from '../ops/temporary-idle/environment-cfn.mjs'
 import { discoverMaterialDeletion, loadDeleteMaterials, materialTenantGuard } from '../ops/platform-hosting-deploy-v1/platform-delete-materials.mjs'
-import { readPermanentTarget } from '../ops/platform-hosting-deploy-v1/permanent-target.mjs'
+import { readPermanentTarget, stripeSecretName } from '../ops/platform-hosting-deploy-v1/permanent-target.mjs'
 import { renderPermanentSharedWeb } from '../ops/aws-sandbox/first-open-shared-install-candidate.mjs'
 import { createSyntheticMaterials } from './fixtures/platform-delete-materials-source.mjs'
 
@@ -155,6 +155,51 @@ test('a proven CA secret is retired with recovery time and the pending state is 
   assert.equal(result.status, 2, JSON.stringify(result.result))
   assert.ok(result.result.summary.等待释放.some(row => row.includes(receipt.resources.rdsCa.id)))
   assert.equal((await io.readState()).writes.at(-1), 'secretsmanager:delete-secret')
+})
+
+test('S19 formal delete entry retires only an owned Stripe Secret and preserves the externally shared Secret', async t => {
+  const io = await setup(t, { role: true, inline: true, boundary: true })
+  const receiptPath = join(io.directory, 'foundation-prepare.receipt.json')
+  const deployPath = join(io.directory, 'deploy.json')
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'))
+  const deploy = JSON.parse(await readFile(deployPath, 'utf8'))
+  const target = readPermanentTarget(deploy.target)
+  const base = JSON.parse(await readFile(join(io.directory, 'foundation-prepare.plan.json'), 'utf8'))
+  delete base.approval
+  const apiName = stripeSecretName(target, 'secretKey', 'test')
+  const webhookName = stripeSecretName(target, 'webhookSecret', 'test')
+  const plan = { ...base, stripe: { mode: 'test', entries: {
+    secretKey: { disposition: 'create', name: apiName }, webhookSecret: { disposition: 'reuse', name: webhookName },
+  } } }
+  const approval = hash(plan)
+  await writeFile(join(io.directory, 'foundation-prepare.stripe-created.plan.json'), JSON.stringify({ ...plan, approval }))
+  io.state.stripeSecrets = {}
+  for (const [resource, purpose, name, jsonKey, shared, tag] of [
+    ['stripeApiTest', 'secretKey', apiName, 'secret_key', false, 'aaa001'],
+    ['stripeWebhookTest', 'webhookSecret', webhookName, 'webhook_secret', true, 'aaa002'],
+  ]) {
+    const arn = `arn:aws:secretsmanager:${target.scope.region}:${target.scope.account}:secret:${name}-${tag}`
+    const versionId = hash(name)
+    receipt.resources[resource] = { id: arn, name, arn, jsonKey, versionId, ownership: shared ? 'shared' : 'exclusive',
+      origin: shared ? 'reused' : 'created', ...(!shared && { creationApproval: approval }) }
+    io.state.stripeSecrets[arn] = { ARN: arn, Name: name, VersionIdsToStages: { [versionId]: ['AWSCURRENT'] }, Tags: [
+      { Key: 'techlong:foundation-owner', Value: receipt.owner }, { Key: 'techlong:stripe-purpose', Value: purpose },
+      { Key: 'techlong:stripe-mode', Value: 'test' }, ...(!shared ? [{ Key: 'techlong:foundation-prepare-approval', Value: approval }] : []),
+    ], ...(shared && { resourcePolicy: 'external-consumer-fixture' }) }
+  }
+  await io.save()
+  await writeFile(receiptPath, JSON.stringify(receipt))
+  await writeFile(deployPath, JSON.stringify({ ...deploy, foundationPreparation: receipt }))
+  const preview = await io.run()
+  assert.equal(preview.status, 0, JSON.stringify(preview.result))
+  assert.ok(preview.result.summary.资源.includes(`secret ${receipt.resources.stripeApiTest.arn}`))
+  assert.ok(preview.result.summary.保留.some(row => row.资源 === receipt.resources.stripeWebhookTest.arn))
+  const result = await io.run('--apply', '--approve', preview.result.sha256)
+  assert.equal(result.status, 2, JSON.stringify(result.result))
+  assert.ok(result.result.summary.等待释放.some(row => row.includes(receipt.resources.stripeApiTest.arn)))
+  const state = await io.readState()
+  assert.deepEqual(state.stripeDeletes, [receipt.resources.stripeApiTest.arn])
+  assert.equal(state.stripeSecrets[receipt.resources.stripeWebhookTest.arn].DeletedDate, undefined)
 })
 
 test('tenant and unproven workload resources are retained and block the entire plan', () => {

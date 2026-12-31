@@ -13,7 +13,12 @@ import { createFoundationBase, foundationBaseKeys, foundationWebPolicy } from '.
 import { checkFoundationPreparationReceipt, foundationOwner, foundationPreparationReceipt,
   foundationPreparationSchema } from './foundation-prepare-receipt.mjs'
 import { boundIdentity, createAwsRequest, errorCode, guardedAwsRequest, isEntryPoint, readAwsIdentity, rejectedAwsWrite, requireState, writeNew } from './permanent-cli.mjs'
-import { platformStripePins, readPermanentTarget, targetOwnsStack, targetReleaseInputs, validateFoundationPrepareTarget, validatePreparedNetwork } from './permanent-target.mjs'
+import { platformStripeAccessPins, platformStripeSettings, readPermanentTarget, targetOwnsStack, targetReleaseInputs, targetSecretPin, validateFoundationPrepareTarget, validatePreparedNetwork } from './permanent-target.mjs'
+import { applyStripePreparation, compareStripePreparation, prepareStripeWrites, readPlatformStripeRelease, readRunningStripe,
+  readStripePreparation, requireStripeTransition, restoreRunningStripePins, verifyRunningStripePin } from './platform-stripe-preparation.mjs'
+import { createPrivateControlSecret } from './control-preparation-runtime.mjs'
+import { stripeBillingDigest } from './permanent-purchase.mjs'
+import { archiveDeploymentMaterial, assertIncrementalTarget, preserveDeployment } from './deployment-history.mjs'
 
 const planSchema = 'techlong/platform-foundation-prepare-plan/v9'
 const historicalPlanSchemas = [1, 2, 3, 4, 5, 6, 7, 8].map(version => `techlong/platform-foundation-prepare-plan/v${version}`)
@@ -95,15 +100,20 @@ function flags(args) {
   const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, tokens: true,
     options: { apply: { type: 'boolean' }, profile: { type: 'string' }, approve: { type: 'string' },
       region: { type: 'string' }, domain: { type: 'string' }, 'tenant-domain': { type: 'string' },
-      'offline-adapter': { type: 'string' } } })
+      'offline-adapter': { type: 'string' }, 'rotate-stripe-api': { type: 'boolean' }, 'rotate-stripe-webhook': { type: 'boolean' },
+      'drain-stripe': { type: 'boolean' } } })
   const offline = values['offline-adapter']
   requireState(positionals.length === 1 && tokens.filter(token => token.kind === 'option').length === Object.keys(values).length &&
     Boolean(values.profile) !== Boolean(offline) && (!values.approve || (values.apply && /^[a-f0-9]{64}$/.test(values.approve))),
   'FOUNDATION_PREPARE_ARGUMENTS')
   const bootstrap = { region: values.region, domain: values.domain, tenantDomain: values['tenant-domain'] }
+  requireState(!(values['rotate-stripe-api'] && values['rotate-stripe-webhook']), 'STRIPE_ROTATE_ONE_KEY_AT_A_TIME')
+  requireState(!values['drain-stripe'] || !values['rotate-stripe-api'] && !values['rotate-stripe-webhook'], 'STRIPE_DRAIN_SEPARATE_PLAN_REQUIRED')
   requireState(Object.values(bootstrap).every(value => value === undefined) || Object.values(bootstrap).every(Boolean), 'FOUNDATION_BOOTSTRAP_ARGUMENTS')
   return { directory: resolve(positionals[0]), profile: values.profile, offline, apply: values.apply, approve: values.approve,
-    bootstrap: bootstrap.region ? bootstrap : undefined }
+    bootstrap: bootstrap.region ? bootstrap : undefined,
+    drainStripe: Boolean(values['drain-stripe']),
+    rotate: values['rotate-stripe-api'] ? 'secretKey' : values['rotate-stripe-webhook'] ? 'webhookSecret' : undefined }
 }
 
 function verifiedPlan(plan, allowLegacy = false) {
@@ -196,9 +206,11 @@ function chineseSummary(result, args) {
       .map(([key, row]) => ({ 角色: key, 状态: states[row.disposition], 信任方式: row.trustMode, 权限边界: row.boundary?.arn,
         运行策略: row.policyTemplate })),
     新增固定月费USD: result.costs?.estimatedNewMonthlyBase, 既有资源固定月费基准USD: result.costs?.existingFixedMonthlyBase,
+    ...(result.stripe && { 平台Stripe: result.stripe }),
     人工事项: result.manual ?? [], 阻塞: result.issues ?? [],
     计划摘要: result.approval, ...(result.outcome === 'FOUNDATION_PREPARE_PLAN' && !result.issues?.length && { 执行命令: [
-      'npm.cmd', 'run', 'foundation:prepare', '--', args[0], ...(args.includes('--profile') ? ['--profile', args[args.indexOf('--profile') + 1]] : []), '--apply',
+      'npm.cmd', 'run', 'foundation:prepare', '--', args[0], ...(args.includes('--profile') ? ['--profile', args[args.indexOf('--profile') + 1]] : []),
+      ...args.filter(value => ['--rotate-stripe-api', '--rotate-stripe-webhook', '--drain-stripe'].includes(value)), '--apply', '--approve', result.approval,
     ].map(value => /\s/.test(value) ? JSON.stringify(value) : value).join(' ') }) }
 }
 
@@ -207,8 +219,9 @@ export async function prepareFoundationMain(args) {
     'npm.cmd run foundation:prepare -- <materials-directory> --profile <profile> --region <region> --domain <platform-domain> --tenant-domain <tenant-domain>',
     'npm.cmd run foundation:prepare -- <materials-directory> --profile <profile>',
     'npm.cmd run foundation:prepare -- <materials-directory> --profile <profile> --apply [--approve <sha256>]',
+    'Add one of --rotate-stripe-api, --rotate-stripe-webhook or --drain-stripe to both preview and apply.',
   ], defaultAction: 'preview', offlineSource: '--offline-adapter <module>' }
-  const { directory, profile, offline, apply, approve, bootstrap } = flags(args)
+  const { directory, profile, offline, apply, approve, bootstrap, rotate, drainStripe } = flags(args)
   await mkdir(directory, { recursive: true })
   const unlock = await lock(directory)
   let phase = '读取目标配置与执行身份', progress = {}
@@ -221,8 +234,8 @@ export async function prepareFoundationMain(args) {
     const existing = apply && verifiedPlan(previous)
     const engine = offline ? resolve(offline) : undefined
     const execution = engine ? { adapter: sha(await readFile(engine)) } : { profile }
-    const module = engine && await import(pathToFileURL(engine).href)
-    const factory = module && module.createFoundationPrepareOfflineTransport
+    const fixture = engine && await import(pathToFileURL(engine).href)
+    const factory = fixture && fixture.createFoundationPrepareOfflineTransport
     requireState(!engine || typeof factory === 'function', 'FOUNDATION_PREPARE_OFFLINE_ADAPTER_REQUIRED')
     const originalRaw = bytes && json(bytes, 'target.json')
     const historicalPath = hasLegacySharedRole(originalRaw) ? 'target.json' : !originalRaw?.environment || isProvisionalBootstrap(originalRaw) ?
@@ -235,7 +248,7 @@ export async function prepareFoundationMain(args) {
     let runtimeRoleSelection = previous?.schema === planSchema && previous.targetSha256 === targetSha256 ?
       previous.runtimeRoleSelection : undefined
     const bootstrapRequest = async inputs => {
-      const rawRequest = engine ? await module.createFoundationBootstrapIdentityRequest?.({ directory, inputs }) :
+      const rawRequest = engine ? await fixture.createFoundationBootstrapIdentityRequest?.({ directory, inputs }) :
         createAwsRequest({ profile, region: inputs.region })
       requireState(typeof rawRequest === 'function', 'FOUNDATION_BOOTSTRAP_OFFLINE_IDENTITY_REQUIRED')
       requireState(!engine || typeof rawRequest.resolveNs === 'function', 'FOUNDATION_BOOTSTRAP_OFFLINE_DNS_REQUIRED')
@@ -289,6 +302,7 @@ export async function prepareFoundationMain(args) {
         const initial = createBootstrapTarget(inputs, principal, zone.name)
         if (zone.id) initial.edge.hostedZoneId = zone.id
         const recovered = discovered && mergeBootstrapDefaults(discovered, initial)
+        requireState(!(raw?.mode === 'install' && recovered?.mode === 'update'), 'INSTALL_STACK_NAME_OCCUPIED')
         if (provisional && recovered && recovered.environment !== raw.environment) {
           requireState(raw.account === principal.account && raw.principalArn === principal.principalArn, 'FOUNDATION_BOOTSTRAP_IDENTITY_MISMATCH')
           const derived = validateFoundationPrepareTarget(initial)
@@ -307,7 +321,7 @@ export async function prepareFoundationMain(args) {
             rds: { ...rdsOverrides, ca: { ...caOverrides, pin: pinOverrides } }, edge: edgeOverrides }
         }
         if (history && historicalPath === 'target.json') {
-          raw = Object.fromEntries(['release', 'control', 'deletion', 'publication', 'firstOpen'].filter(key => raw[key] !== undefined).map(key => [key, raw[key]]))
+          raw = Object.fromEntries(['release', 'control', 'deletion', 'publication', 'firstOpen', 'stripe'].filter(key => raw[key] !== undefined).map(key => [key, raw[key]]))
         }
         raw = mergeBootstrapDefaults(raw, recovered ?? initial)
       }
@@ -325,6 +339,8 @@ export async function prepareFoundationMain(args) {
       if (bootstrapTarget) bootstrapTarget = raw
     }
     let target = validateFoundationPrepareTarget(raw)
+    const deploymentHistory = await preserveDeployment(directory, target)
+    assertIncrementalTarget(deploymentHistory, raw)
     const transport = factory ? await factory({ target, directory }) : { request: createAwsRequest({ profile, region: target.scope.region }) }
     requireState(typeof transport.request === 'function' && (!engine || ['loadRegionalCa', 'resolveNs']
       .every(key => typeof transport[key] === 'function')),
@@ -343,7 +359,11 @@ export async function prepareFoundationMain(args) {
     const inProgress = Object.values(journal).some(step => ['attempted', 'acknowledged'].includes(step.status))
     const resume = !apply && previous?.schema === planSchema && !settledPlan && inProgress
     const reviewed = existing || (resume ? previous : undefined)
-    let active
+    if (reviewed && deploymentHistory) requireState(reviewed.historyVersion === deploymentHistory.manifest.version,
+      'DEPLOYMENT_HISTORY_APPROVAL_CHANGED')
+    if (reviewed) requireState((reviewed.stripeRotation ?? null) === (rotate ?? null) &&
+      Boolean(reviewed.drainStripe) === drainStripe, 'STRIPE_ROTATION_PLAN_REQUIRED')
+    let active, wrote = false
     if (reviewed) {
       requireState((!approve || approve === reviewed.approval) && same(reviewed.execution, execution) &&
         same(reviewed.identity, identity) && reviewed.owner === foundationOwner(target.scope),
@@ -357,6 +377,18 @@ export async function prepareFoundationMain(args) {
     if (existing?.issues?.length) return { outcome: 'FOUNDATION_PREPARE_BLOCKED', approval: existing.approval,
       network: existing.network, networkDiagnostics: existing.networkDiagnostics, issues: existing.issues }
     if (reviewed) requireState(reviewed.network, 'FOUNDATION_PREPARE_PLAN_REQUIRED')
+    phase = '核对当前 Web 支付配置'
+    const drainReceipt = target.stripe?.enabled === false && (await readJson(join(directory, 'control-readiness.json')))?.stripeDrain
+    const readStripeGuard = async () => {
+      const release = await readPlatformStripeRelease(transport.request, target)
+      const prior = await readRunningStripe(transport.request, release, deploymentHistory)
+      requireStripeTransition(prior, target, { receipt: drainReceipt, allowGeneratedPins: true, now: transport.now })
+      return prior
+    }
+    const runningStripe = await readStripeGuard()
+    if (reviewed) requireState(same(reviewed.runningStripe ?? null, runningStripe), 'STRIPE_RUNNING_APPROVAL_CHANGED')
+    target = await restoreRunningStripePins(transport.request, target, runningStripe)
+    if (target.stripe?.enabled) raw = { ...raw, stripe: target.stripe }
     const inspectNetwork = async () => {
       const result = await planInitialNetwork({ target, request: transport.request, approvedNetwork: reviewed?.network,
         approval: reviewed?.approval })
@@ -368,6 +400,8 @@ export async function prepareFoundationMain(args) {
     const requireWrite = async (step, input) => {
       phase = step
       requireState(existing && !active, 'FOUNDATION_PREPARE_UNAPPROVED_WRITE')
+      if (deploymentHistory) requireState(step === 'base-role-policy-webExecutionRole' || step.startsWith('stripe-'),
+        'DEPLOYMENT_INCREMENTAL_FOUNDATION_WRITE_BLOCKED')
       requireState(!journal[step] || journal[step].status === 'rejected',
         'FOUNDATION_PREPARE_PRIOR_WRITE_UNCONFIRMED_' + step.replaceAll('-', '_').toUpperCase())
       const inputSha256 = hash(input)
@@ -389,6 +423,9 @@ export async function prepareFoundationMain(args) {
         }
         requireState(stillNeeded[step], 'FOUNDATION_PREPARE_NETWORK_PLAN_CHANGED')
       }
+      if (!wrote || step.startsWith('stripe-') || step === 'base-role-policy-webExecutionRole') {
+        requireState(same(await readStripeGuard(), runningStripe), 'STRIPE_RUNNING_APPROVAL_CHANGED')
+      }
       active = step
       journal[step] = { status: 'attempted', inputSha256 }
       await replaceJson(journalPath, journal)
@@ -398,6 +435,7 @@ export async function prepareFoundationMain(args) {
       requireState(active, 'FOUNDATION_PREPARE_UNAPPROVED_WRITE')
       const step = active
       active = undefined
+      wrote = true
       try {
         const response = await transport.request(service, action, input, region)
         journal[step].status = 'acknowledged'
@@ -431,12 +469,47 @@ export async function prepareFoundationMain(args) {
         beforeWrite: requireWrite, networkApproval: reviewed?.approval, networkJournal: reviewed ? journal : undefined })
       facts = await cloud.discover()
     }
-    const webPins = [...Object.values(raw.control?.logins ?? {}), ...platformStripePins(target)]
+    let stripeFacts
+    let stripePlan
+    const priorStripeResources = Object.entries(priorReceipt?.resources ?? {}).filter(([key]) => /^stripe(Api|Webhook)(Test|Live)$/.test(key))
+    if (target.stripe !== undefined || rotate || drainStripe) {
+      try {
+        requireState(!drainStripe || platformStripeSettings(target)?.enabled, 'STRIPE_DRAIN_REQUIRES_ENABLED_CONFIGURATION')
+        const priorPins = { ...target.stripe }
+        if (target.stripe?.enabled) for (const [key, name] of [['secretKey', 'stripeApi'], ['webhookSecret', 'stripeWebhook']]) {
+          const prior = priorReceipt?.resources?.[name + (target.stripe.mode === 'test' ? 'Test' : 'Live')]
+          if (!priorPins[key] && prior) {
+            const { arn, jsonKey, versionId, kmsKeyArn } = prior
+            priorPins[key] = { arn, jsonKey, versionId, ...(kmsKeyArn && { kmsKeyArn }) }
+          }
+        }
+        stripeFacts = await readStripePreparation(request, target.stripe?.enabled ? { ...target, stripe: priorPins } : target,
+          completed && apply ? undefined : rotate)
+        stripePlan = reviewed?.stripe && !completed ? reviewed.stripe : stripeFacts
+        if (reviewed && !completed) {
+          requireState(reviewed.stripe, 'STRIPE_PREPARATION_PLAN_REQUIRED')
+          compareStripePreparation(stripePlan, stripeFacts, journal, reviewed.approval)
+        }
+      } catch (error) {
+        facts.issues.push({ field: 'stripe', code: errorCode(error), reason: '无法核实 Stripe 模式、用途或固定版本。',
+          solution: '核对两个独立 Secret 的归属及已审批计划。' })
+      }
+    }
+    const stripeEntries = stripePlan?.entries ?? {}
+    const configuredPins = platformStripeAccessPins(target)
+    const heldOnDisable = target.stripe?.enabled === false && target.mode === 'update'
+      ? (priorReceipt?.stripeExecutionPins ?? Object.values(target.firstOpen?.stripe ?? {})).map(pin => targetSecretPin(target.scope, pin)) : []
+    if (target.stripe?.enabled === false) for (const original of Object.values(runningStripe?.pins ?? {})) {
+      const pin = await verifyRunningStripePin(transport.request, target.scope, original)
+      if (!heldOnDisable.some(previous => same(previous, pin))) heldOnDisable.push(pin)
+    }
+    const webPins = [...Object.values(raw.control?.logins ?? {}), ...configuredPins,
+      ...Object.values(stripeEntries).filter(pin => pin.arn && !configuredPins.some(prior => prior.arn === pin.arn && prior.versionId === pin.versionId))]
     const caPlan = !completed && reviewed?.resources?.rdsCa?.disposition === 'create' ? reviewed.resources.rdsCa : facts.resources.rdsCa
     const createBase = () => createFoundationBase({ target, request, write: async (step, service, action, input) => {
         await requireWrite(step, input)
         return request(service, action, input)
-      }, approval: reviewed?.approval, journal, webPolicy: foundationWebPolicy(target, webPins, caPlan),
+      }, approval: reviewed?.approval, journal, webPolicy: foundationWebPolicy(target, webPins, caPlan, stripeEntries, heldOnDisable),
       requireOwnedWebRole: runtimeRoleSelection?.to === target.roles.webExecution })
     let base = createBase()
     let baseFacts = await base.discover()
@@ -464,6 +537,14 @@ export async function prepareFoundationMain(args) {
         try {
           const { Stacks } = await request('cloudformation', 'describe-stacks', { StackName: target.stackIds[side] })
           requireState(Stacks?.length === 1 && targetOwnsStack(target, side, Stacks[0]), 'FOUNDATION_STACK_BINDING_CHANGED')
+          if (deploymentHistory) requireState(['CREATE_COMPLETE','UPDATE_COMPLETE','UPDATE_ROLLBACK_COMPLETE'].includes(Stacks[0].StackStatus),
+            'DEPLOYMENT_INCREMENTAL_STACK_NOT_SETTLED')
+          if (side === 'platform' && raw.control?.logins && target.stripe !== undefined && !deploymentHistory) {
+            const { TemplateBody } = await request('cloudformation', 'get-template', { StackName: target.stackIds.platform, TemplateStage: 'Original' })
+            const template = typeof TemplateBody === 'string' ? JSON.parse(TemplateBody) : TemplateBody
+            requireState(template?.Resources && !template.Resources.TaskDefinition && !template.Resources.Service,
+              'DEPLOYMENT_HISTORY_BASELINE_REQUIRED')
+          }
         } catch (error) {
           facts.issues.push({ field: `stackIds.${side}`, code: errorCode(error), reason: '已有栈物理身份或服务角色绑定无法核实。',
             solution: '核对目标栈与实际服务角色，保持已绑定身份。', ...(error.awsDiagnostic && { aws: error.awsDiagnostic }) })
@@ -471,6 +552,23 @@ export async function prepareFoundationMain(args) {
       }
     }
     const baseResources = baseFacts?.resources
+    if (deploymentHistory) {
+      const { vpc, internetGateway, certificate } = facts.resources
+      const wouldMutate = Object.entries({ ...facts.resources, ...baseResources })
+        .filter(([key, row]) => !['reuse', 'default'].includes(row.disposition) ||
+          (key === 'vpc' && (!vpc.dnsSupport || !vpc.dnsHostnames)) ||
+          (key === 'internetGateway' && !internetGateway.attached) ||
+          (key === 'certificate' && certificate.status !== 'ISSUED'))
+      for (const [field] of wouldMutate) facts.issues.push({ field, code: 'DEPLOYMENT_INCREMENTAL_FOUNDATION_CHANGE',
+        reason: '已有平台的此项资源需要额外操作才能达到目标。', solution: '保留原资源，另行审查需要的修复。' })
+      const approvedPolicy = priorReceipt?.foundationResources?.webExecutionRole?.policySha256
+      const liveRole = baseResources?.webExecutionRole
+      const policyWrite = journal['base-role-policy-webExecutionRole']
+      if (approvedPolicy && liveRole?.policySha256 !== approvedPolicy &&
+        !(reviewed && ['attempted','acknowledged'].includes(policyWrite?.status))) facts.issues.push({
+        field: 'roles.webExecution', code: 'DEPLOYMENT_INCREMENTAL_WEB_EXECUTION_POLICY_CHANGED',
+        reason: '现有执行策略与上次回执不一致。', solution: '核查策略变更来源后重新预览。' })
+    }
     for (const [key, prior] of Object.entries(priorReceipt?.foundationResources ?? {})) {
       const current = baseResources?.[key]
       if (current?.disposition === 'reuse' && current.id === prior.id &&
@@ -497,6 +595,10 @@ export async function prepareFoundationMain(args) {
     const network = planned?.network ?? reviewed?.network ?? null
     const networkDiagnostics = planned?.diagnostics ?? blockedDiagnostics
     if (!apply) {
+      const controlReadiness = stripeFacts?.enabled && await readJson(join(directory, 'control-readiness.json'))
+      const stripeControlState = controlReadiness?.scope?.account === target.scope.account && controlReadiness.scope.region === target.scope.region &&
+        controlReadiness.scope.environment === target.scope.environment && controlReadiness.stackId === target.stackIds?.platform &&
+        controlReadiness.evidence?.stripeBillingSha256 === await stripeBillingDigest() ? 'RECEIPT_0029_PRESENT' : 'CHECK_WITH_FOUNDATION_INIT'
       if (previous) {
         if (historicalPlanSchemas.includes(previous.schema)) {
           requireState(settledPlan || !inProgress,
@@ -507,17 +609,37 @@ export async function prepareFoundationMain(args) {
           else await writeNew(archive, previous)
         } else if (resume) {
           return { outcome: facts.issues.length ? 'FOUNDATION_PREPARE_BLOCKED' : 'FOUNDATION_PREPARE_RESUME_EXISTING_PLAN', planPath: path, approval: previous.approval,
-            network, networkDiagnostics, resources: facts.resources, ...(baseResources && { baseResources }), issues: facts.issues, manual: facts.manual, costs: previous.costs }
+            network, networkDiagnostics, resources: facts.resources, ...(baseResources && { baseResources }), issues: facts.issues, manual: facts.manual, costs: previous.costs,
+            ...(stripeFacts && { stripe: stripeFacts }) }
+        } else if (settledPlan && Object.values(previous.stripe?.entries ?? {}).some(row => row.disposition === 'create')) {
+          const archive = join(directory, `foundation-prepare.${previous.approval}.completed-plan.json`)
+          const saved = await readJson(archive)
+          if (saved) requireState(same(saved, previous), 'FOUNDATION_PREPARE_HISTORICAL_PLAN_MISMATCH')
+          else await writeNew(archive, previous)
         }
       }
       const body = { schema: planSchema, owner: foundationOwner(target.scope), execution, identity, targetSha256,
+        ...(runningStripe && { runningStripe }),
+        ...(deploymentHistory && { historyVersion: deploymentHistory.manifest.version }),
         ...(historicalBinding && { historicalBinding }),
         ...(runtimeRoleSelection && { runtimeRoleSelection }),
         account: target.scope.account, region: target.scope.region, domain: target.edge.domain, tenantDomain: target.edge.tenantDomain,
         resourceNames: target.names, network, networkDiagnostics, resources: facts.resources,
         ...(bootstrapTarget && { bootstrapTarget }), ...(baseResources && { baseResources }),
+        ...(stripeFacts && { stripe: { ...stripeFacts,
+          executionRole: stripeFacts.enabled ? (baseResources?.webExecutionRole?.disposition === 'create' ||
+            baseResources?.webExecutionRole?.ownership === 'exclusive' &&
+            baseResources.webExecutionRole.policySha256 !== hash(baseResources.webExecutionRole.policyTemplate) ? 'UPDATE_REQUIRED' : 'VERIFY_EXISTING') :
+            'NO_STRIPE_PERMISSION_CHANGE',
+          controlDatabase: stripeControlState,
+          ...(stripeFacts.enabled && priorStripeResources.length &&
+            priorStripeResources.every(([key]) => !key.endsWith(stripeFacts.mode === 'test' ? 'Test' : 'Live')) &&
+            { modeChange: 'CLOSE_DEPLOYED_MODE_BEFORE_PUBLISHING_NEW_MODE' }) } }),
+        ...(rotate && { stripeRotation: rotate }),
+        ...(drainStripe && { drainStripe }),
         issues: facts.issues, manual: facts.manual, costs: priced(facts.resources, baseResources) }
       const plan = { ...body, approval: hash(body) }
+      if (deploymentHistory && !same(previous, plan)) await archiveDeploymentMaterial(directory, path)
       await replaceJson(path, plan)
       return { outcome: facts.issues.length ? 'FOUNDATION_PREPARE_BLOCKED' : 'FOUNDATION_PREPARE_PLAN', planPath: path, ...plan }
     }
@@ -529,7 +651,11 @@ export async function prepareFoundationMain(args) {
     checkReviews(approved, facts.resources, journal, existing.approval)
     const approvedBase = completed ? priorReceipt?.foundationResources : existing.baseResources
     if (base) for (const key of foundationBaseKeys(target)) base.reviewed(key, approvedBase?.[key], baseResources[key])
+    if (deploymentHistory && !completed) await archiveDeploymentMaterial(directory, receiptPath)
 
+    phase = 'Stripe 私密输入'
+    const stripeWork = stripePlan?.enabled && !stripePlan.legacy ? await prepareStripeWrites({ target, approved: stripePlan, observed: stripeFacts,
+      approval: existing.approval, input: engine ? (transport.stripeInput ?? (() => { throw Error('OFFLINE_STRIPE_INPUT_REQUIRED') })) : undefined }) : []
     phase = '网络及域名资源准备'
     const vpc = await cloud.ensureVpc(approved.vpc)
     const internetGateway = await cloud.ensureInternetGateway(approved.internetGateway, vpc)
@@ -537,8 +663,29 @@ export async function prepareFoundationMain(args) {
     const certificate = await cloud.ensureCertificate(approved.certificate, hostedZone)
     const rdsCa = await cloud.ensureRdsCa(approved.rdsCa)
     const resources = { vpc, internetGateway, hostedZone, certificate, rdsCa }
+    phase = 'Stripe 固定版本准备'
+    const stripePrepared = stripePlan?.enabled && !stripePlan.legacy ? await applyStripePreparation({ target, approved: stripePlan, work: stripeWork, approval: existing.approval,
+      request, write: async (step, input, versionOnly) => {
+        const { SecretString, ...reviewedInput } = input
+        await requireWrite(step, reviewedInput)
+        active = undefined
+        try {
+          if (engine) {
+            requireState(typeof transport.writeStripeSecret === 'function', 'OFFLINE_STRIPE_WRITER_REQUIRED')
+            await transport.writeStripeSecret({ ...reviewedInput, SecretString }, versionOnly)
+          } else await createPrivateControlSecret({ profile, scope: target.scope, identity, input, versionOnly })
+          journal[step].status = 'acknowledged'
+          await replaceJson(journalPath, journal)
+        } catch (error) {
+          if (error.preMutation || rejectedAwsWrite(error)) {
+            journal[step].status = 'rejected'
+            await replaceJson(journalPath, journal)
+          }
+          throw Error('STRIPE_SECRET_WRITE_UNCONFIRMED')
+        }
+      } }) : undefined
     phase = '协调表、ECR、KMS 与 IAM 准备'
-    const preparedBase = base && await base.ensure(approvedBase, { ca: rdsCa })
+    const preparedBase = base && await base.ensure(approvedBase, { ca: rdsCa, stripe: stripePrepared?.entries })
     if (certificate.status !== 'ISSUED' || !hostedZone.delegated) {
       return { outcome: 'FOUNDATION_PREPARE_WAITING_FOR_DNS_OR_ACM', approval: existing.approval,
         network, networkDiagnostics, resources, ...(preparedBase && { baseResources: preparedBase }), manual: [...facts.manual, ...(hostedZone.manual ?? []), ...(certificate.manual ?? [])] }
@@ -550,6 +697,11 @@ export async function prepareFoundationMain(args) {
       finalNetwork.internetGateway.id === internetGateway.id && finalNetwork.internetGateway.vpcId === vpc.id &&
       finalNetwork.internetGateway.attached, 'FOUNDATION_PREPARE_NETWORK_READBACK_CHANGED')
     const updated = finalPins(raw, network, resources)
+    if (stripePrepared) updated.stripe = stripePrepared.stripe
+    if (drainStripe) {
+      if (updated.stripe) updated.stripe.draining = true
+      else updated.firstOpen.stripeDraining = true
+    }
     if (preparedBase) {
       updated.coordinationTableId = preparedBase.coordination.id
       updated.rds.kmsKeyArn = preparedBase.kms.id
@@ -562,8 +714,19 @@ export async function prepareFoundationMain(args) {
     const encoded = unchanged ? bytes : Buffer.from(JSON.stringify(updated, null, 2) + '\n')
     const historicalResources = priorReceipt?.resources?.trustStore
       ? { trustStore: priorReceipt.resources.trustStore } : {}
+    const stripeResourceKeys = { secretKey: 'stripeApi', webhookSecret: 'stripeWebhook' }
+    const historicalStripe = Object.fromEntries(Object.entries(priorReceipt?.resources ?? {}).filter(([key]) =>
+      /^stripe(Api|Webhook)(Test|Live)?$/.test(key)))
+    const stripeExecutionPins = completeTarget.stripe?.enabled === false ? heldOnDisable : platformStripeAccessPins(completeTarget)
+    const stripeResources = Object.fromEntries(Object.entries(stripePrepared?.entries ?? {}).map(([key, row]) => {
+      const resource = stripeResourceKeys[key] + (updated.stripe.mode === 'test' ? 'Test' : 'Live')
+      const prior = historicalStripe[resource]
+      return [resource, { ...row, origin: row.creationApproval === existing.approval ||
+        prior?.id === row.id && prior?.origin === 'created' ? 'created' : 'reused' }]
+    }))
     const receipt = checkFoundationPreparationReceipt({ schema: foundationPreparationSchema, owner: existing.owner,
       account: target.scope.account, region: target.scope.region, approval: existing.approval, targetSha256: sha(encoded),
+      ...(completeTarget.stripe && stripeExecutionPins.length > 0 && { stripeExecutionPins }),
       ...(preparedBase && { foundationResources: Object.fromEntries(foundationBaseKeys(target).map(key => [key, { ...preparedBase[key],
         origin: preparedBase[key].disposition === 'default' ? 'native-default' :
           ['attempted', 'acknowledged'].includes(journal['base-create-' + key]?.status) ||
@@ -571,7 +734,7 @@ export async function prepareFoundationMain(args) {
       historicalDeploymentRoles: { ...priorReceipt?.historicalDeploymentRoles,
         ...Object.fromEntries(['platformRole', 'cellRole'].filter(key => priorReceipt?.foundationResources?.[key] && !preparedBase[key])
           .map(key => [key, priorReceipt.foundationResources[key]])) },
-      resources: { ...evidence(resources, journal, priorReceipt), ...historicalResources } }, completeTarget)
+      resources: { ...evidence(resources, journal, priorReceipt), ...historicalResources, ...historicalStripe, ...stripeResources } }, completeTarget)
     const currentBytes = await readOptional(targetPath)
     requireState((currentBytes ? sha(currentBytes) : null) === targetSha256, 'FOUNDATION_PREPARE_TARGET_CHANGED')
     let backup
@@ -586,7 +749,7 @@ export async function prepareFoundationMain(args) {
     }
     await replaceJson(receiptPath, receipt)
     if (!unchanged) await replace(targetPath, encoded)
-    return { outcome: unchanged ? 'FOUNDATION_PREPARE_ALREADY_READY' : 'FOUNDATION_PREPARE_READY',
+    return { outcome: unchanged && !wrote ? 'FOUNDATION_PREPARE_ALREADY_READY' : 'FOUNDATION_PREPARE_READY',
       approval: existing.approval, network: updated.network, receiptPath, backup, resources: receipt.resources,
       foundationResources: receipt.foundationResources, manual: facts.manual }
   } catch (error) {

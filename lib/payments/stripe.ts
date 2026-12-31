@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { stripeCheckoutSessionIdFromUrl } from "../purchases/sandbox-first-purchase-config.ts";
-import { readPlatformStripe } from "./platform-stripe-config.ts";
+import { platformStripeCheckoutFlag, readPlatformStripe } from "./platform-stripe-config.ts";
 
 const STRIPE_API_BASE = "https://api.stripe.com/v1";
 const DEFAULT_SIGNATURE_TOLERANCE_SECONDS = 300;
@@ -99,6 +99,7 @@ export function platformStripeConfiguration() {
 
 export function stripePaymentDiagnostic(): string {
   const config = platformStripeConfiguration();
+  if ((config.status === "ready" || config.status === "legacy") && binding(platformStripeCheckoutFlag) === "false") return "STRIPE_CHECKOUT_DRAINING";
   return config.status === "invalid" ? config.reason :
     config.status === "disabled" ? "STRIPE_DISABLED" : "STRIPE_NOT_CONFIGURED";
 }
@@ -114,7 +115,8 @@ export function hasStripeSecretKey(): boolean {
 }
 
 export function hasStripePaymentConfiguration(): boolean {
-  return hasStripeSecretKey() && Boolean(getStripeWebhookSecret());
+  return binding(platformStripeCheckoutFlag) !== "false" &&
+    hasStripeSecretKey() && Boolean(getStripeWebhookSecret());
 }
 
 export function stripeCheckoutOrigin(request: Request): string | null {
@@ -159,6 +161,9 @@ export async function createStripeCheckoutSession(
   input: StripeCheckoutSessionInput,
   scope?: { testKey: string } | { key: string; mode: "test" | "live"; verifyOrder?: boolean },
 ): Promise<StripeCheckoutSession> {
+  if (binding(platformStripeCheckoutFlag) === "false") {
+    throw new StripeGatewayError("STRIPE_NOT_CONFIGURED", "平台正在停用在线支付，暂时无法创建付款会话。", 503);
+  }
   const configured = gatewayCredentials();
   const mode = scope ? ("testKey" in scope ? "test" : scope.mode) : configured.mode;
   const strictOrder = scope ? "verifyOrder" in scope && scope.verifyOrder === true : mode !== undefined;

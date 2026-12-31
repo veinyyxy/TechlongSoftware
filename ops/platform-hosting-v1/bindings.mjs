@@ -1,17 +1,20 @@
 // Build-only alias for cloudflare:workers in the isolated Node candidate.
 // The original Workers code and cloud execution closure are not modified.
 import {CLOSED_BINDINGS,readPortablePurchaseMode,portablePurchaseFlag,portableStripeMode} from './contract.mjs';
-import {createSaasControlDatabaseBinding,createSandboxPurchaseWebhookDatabaseBinding} from './control-database.mjs';
+import {createHostedWebReadiness,createSaasControlDatabaseBinding,createSandboxPurchaseWebhookDatabaseBinding} from './control-database.mjs';
 import {createFirstOpenWebChildBinding,createFirstOpenWebReviewBinding} from './first-open-web-child.ts';
 import {createTenantPaymentAuthorizationBinding} from './tenant-payment-authorization.ts';
 import {createTenantTlsWebProbe} from './tenant-management-tls-probe-web.ts';
 import {PUBLIC_CONTROL_BINDINGS,PRIVATE_CONTROL_BINDINGS,hostedControlBinding} from './control-runtime.mjs';
 import {SANDBOX_PURCHASE_BINDINGS} from '../../lib/purchases/sandbox-first-purchase-config.ts';
-import {platformStripeFlag, stripeCredentialNames, readPlatformStripe} from '../../lib/payments/platform-stripe-config.ts';
+import {platformStripeCheckoutFlag, platformStripeFlag, stripeCredentialNames, readPlatformStripe} from '../../lib/payments/platform-stripe-config.ts';
 if(typeof window!=='undefined')throw Error('PLATFORM_HOSTING_SERVER_BINDINGS_ONLY');
 const bindings={...CLOSED_BINDINGS};
-Object.defineProperty(bindings,'TECHLONG_SAAS_CONTROL_NATIVE_DB',{get:createSaasControlDatabaseBinding(process.env)});
-Object.defineProperty(bindings,'TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB',{get:createSandboxPurchaseWebhookDatabaseBinding(process.env)});
+const controlDb=createSaasControlDatabaseBinding(process.env);
+const webhookDb=createSandboxPurchaseWebhookDatabaseBinding(process.env);
+Object.defineProperty(bindings,'TECHLONG_SAAS_CONTROL_NATIVE_DB',{get:controlDb});
+Object.defineProperty(bindings,'TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB',{get:webhookDb});
+Object.defineProperty(bindings,'TECHLONG_PLATFORM_WEB_READY',{value:createHostedWebReadiness(process.env,controlDb,webhookDb)});
 Object.defineProperty(bindings,'TECHLONG_FIRST_OPEN_WEB_CHILD',{get:createFirstOpenWebChildBinding(process.env)});
 Object.defineProperty(bindings,'TECHLONG_FIRST_OPEN_WEB_REVIEW_CHECK',{get:createFirstOpenWebReviewBinding(process.env)});
 Object.defineProperty(bindings,'TECHLONG_TENANT_PAYMENT_AUTHORIZATION',{get:createTenantPaymentAuthorizationBinding(process.env)});
@@ -27,6 +30,7 @@ for(const name of [...PUBLIC_CONTROL_BINDINGS,...PRIVATE_CONTROL_BINDINGS])Objec
   get:()=>hostedControlBinding(name)});
 Object.defineProperty(bindings,portablePurchaseFlag,{get:()=>process.env[portablePurchaseFlag]});
 Object.defineProperty(bindings,platformStripeFlag,{get:()=>process.env[platformStripeFlag]});
+Object.defineProperty(bindings,platformStripeCheckoutFlag,{get:()=>process.env[platformStripeCheckoutFlag]});
 Object.defineProperty(bindings,'TECHLONG_PLATFORM_STRIPE_CONFIGURATION',{get:()=>readPlatformStripe(process.env)});
 for (const name of stripeCredentialNames) Object.defineProperty(bindings,name,{
   get:()=>readPlatformStripe(process.env).status==='ready'?process.env[name]:undefined,

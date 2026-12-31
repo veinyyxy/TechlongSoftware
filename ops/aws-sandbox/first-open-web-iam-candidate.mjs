@@ -56,14 +56,15 @@ function secretReads(pins, prefix, context = { account, region, regional, portab
       throw Error("WEB_INSTALL_SECRET_VERSION_SCOPE");
     }
     const existing = byArn.get(pin.arn);
-    if (existing && (existing.versionId !== pin.versionId || existing.kmsKeyArn !== pin.kmsKeyArn)) {
+    if (existing && (existing.kmsKeyArn !== pin.kmsKeyArn ||
+      existing.versionId !== pin.versionId && !context.versionOverlap?.includes(pin.arn))) {
       throw Error("WEB_INSTALL_SECRET_VERSION_COLLISION");
     }
-    byArn.set(pin.arn, pin);
+    byArn.set(pin.arn, { ...pin, versions: [...new Set([...(existing?.versions ?? []), pin.versionId])].sort() });
   }
   return [...byArn.values()].flatMap((pin, index) => [
     statement(`${prefix}Secret${index + 1}`, "secretsmanager:GetSecretValue", pin.arn,
-      { StringEquals: { ...regional, "secretsmanager:VersionId": pin.versionId } }),
+      { StringEquals: { ...regional, "secretsmanager:VersionId": pin.versions.length === 1 ? pin.versionId : pin.versions } }),
     ...(pin.kmsKeyArn ? [statement(`${prefix}Key${index + 1}`, "kms:Decrypt", pin.kmsKeyArn,
       { StringEquals: { ...regional, "kms:ViaService": `secretsmanager.${region}.amazonaws.com`,
         "kms:EncryptionContext:SecretARN": pin.arn } })] : []),
@@ -79,9 +80,9 @@ function imagePull(repository, secrets, context = { account, region, regional, p
   ]);
 }
 
-export function renderFoundationWebExecutionPolicy({ account, region, repository, secrets = [] }) {
+export function renderFoundationWebExecutionPolicy({ account, region, repository, secrets = [], versionOverlap }) {
   return imagePull(`arn:aws:ecr:${region}:${account}:repository/${repository}`, secrets,
-    { account, region, regional: { 'aws:RequestedRegion': region }, portable: true });
+    { account, region, regional: { 'aws:RequestedRegion': region }, portable: true, versionOverlap });
 }
 
 /** Candidate policy for the persistent environment. Per-order resources are
@@ -113,8 +114,10 @@ export function renderPermanentFirstOpenIamCandidate({ environment, installation
   const boundaryArn = installation?.mediaRoleBoundaryArn;
   const rolePattern = new RegExp(`^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_/-]+$`);
   const cleanupPrincipal = new RegExp(`^arn:aws:iam::${account}:(?:role|user)/[A-Za-z0-9+=,.@_/-]+$`);
+  const platformCluster = new RegExp(`^arn:aws:ecs:${region}:${account}:cluster/[A-Za-z0-9_-]{1,255}$`);
   if (!isFirstOpenMediaBoundaryArn(boundaryArn, account) || !rolePattern.test(roles?.webExecution) || !cleanupPrincipal.test(cleanupCallerArn) ||
     roles.webExecution === tenantExecutionRoleArn || roles.webExecution === webRoleArn ||
+    (environment.webClusterArn !== undefined && !platformCluster.test(environment.webClusterArn)) ||
     !/^[A-Za-z][A-Za-z0-9-]{0,103}-$/.test(tenantStackPrefix) || !/^[A-Za-z0-9+=,.@_-]{1,31}-$/.test(tenantMediaRolePrefix)) {
     throw Error("WEB_INSTALL_PERMANENT_IAM_SCOPE");
   }
@@ -165,6 +168,10 @@ export function renderPermanentFirstOpenIamCandidate({ environment, installation
   });
   const web = [
     statement("AssumeOnlyScopedOrderSession", ["sts:AssumeRole", "sts:TagSession"], webRoleArn, exclusion),
+    ...(environment.webClusterArn ? [statement("ProtectPlatformWebTasks", ["ecs:GetTaskProtection", "ecs:UpdateTaskProtection"],
+      environment.webClusterArn.replace(":cluster/", ":task/") + "/*",
+      { StringEquals: regional, ArnEquals: { "ecs:cluster": environment.webClusterArn },
+        Null: { "aws:PrincipalTag/FirstOpenAppInstanceId": "true" } })] : []),
     statement("CreateOnlyOrderStackPaths", "cloudformation:CreateStack", [tenantStack, mediaStack],
       scoped({ ...requestTags, "cloudformation:RoleArn": cloudFormationRoleArn })),
     statement("PassExactTenantCloudFormationRole", "iam:PassRole", cloudFormationRoleArn, { StringEquals: { "iam:PassedToService": "cloudformation.amazonaws.com" } }),

@@ -18,9 +18,11 @@ export const partialIndex = /CREATE UNIQUE INDEX subscription_purchase_orders_su
 export function fixture(region, label, mode = 'test', options = {}) {
   const { legacyUnique = !partialIndex.test(settlementDdl), deployment } = options;
   const productPlan = options.productPlan ?? plan;
-  const host = deployment?.scope.platformHost ?? `console.${label}.example.org`;
+  const pid = productPlan.product_id;
+  const runtimeEnvironment = options.runtimeEnvironment;
+  const host = deployment?.scope.platformHost ?? (runtimeEnvironment ? new URL(runtimeEnvironment.TECHLONG_PLATFORM_PUBLIC_ORIGIN).hostname : `console.${label}.example.org`);
   const origin = `https://${host}`;
-  const dbHost = `${label}-pg.fixture9.${region}.rds.amazonaws.com`;
+  const dbHost = runtimeEnvironment?.TECHLONG_SAAS_CONTROL_RDS_HOST ?? `${label}-pg.fixture9.${region}.rds.amazonaws.com`;
   const databaseUrl = (role, secret) => `postgresql://${role}:${secret}@${dbHost}/techlong_control?sslmode=verify-full`;
   const scope = deployment?.scope ?? firstOpenTestEnvironment(region === 'ca-central-1' ? '402010193138' : '618079513246', region, label, `${label}.example.org`);
   if (!deployment) {
@@ -29,7 +31,7 @@ export function fixture(region, label, mode = 'test', options = {}) {
   }
   const digest = value => createHash('sha256').update(value).digest('hex');
   const idFor = workspace => `ord_${digest(`ord:platform-first-purchase:v1:${scope.environmentId}:${workspace}`).slice(0, 24)}`;
-  const environment = deployment?.environment ?? {
+  const environment = deployment?.environment ?? runtimeEnvironment ?? {
     TECHLONG_PLATFORM_STRIPE_ENABLED: 'true', TECHLONG_PLATFORM_STRIPE_MODE: mode,
     STRIPE_PUBLISHABLE_KEY: `pk_${mode}_fixture_${label}`, STRIPE_SECRET_KEY: `rk_${mode}_fixture_${label}`,
     STRIPE_WEBHOOK_SECRET: `whsec_fixture_${label}_distinct`, AWS_REGION: region,
@@ -82,10 +84,41 @@ export function fixture(region, label, mode = 'test', options = {}) {
     if (original) fields.push('stripe-original/v1', original.event_type, original.payload_hash);
     return digest(`[${fields.map(value => JSON.stringify(value)).join(', ')}]`);
   }
-  const actorFor = workspace => deployment ? `usr_${digest(`usr:${workspace}`).slice(0, 24)}` : account.user.id;
+  if (options.controlHistory) {
+    const history = structuredClone(options.controlHistory);
+    state = { ...state, subscriptions: history.subscriptions.map(row => ({ ...row,
+      current_period_start: Number(row.current_period_start), current_period_end: Number(row.current_period_end) })),
+      orders: history.subscription_purchase_orders, payments: history.payment_records, checkouts: history.payment_checkout_sessions,
+      events: history.payment_webhook_events, jobs: history.deployment_jobs, instances: history.app_instances };
+  }
+  const actorFor = workspace => options.controlHistory?.workspaces.find(row => row.id === workspace)?.owner_id ??
+    (deployment ? `usr_${digest(`usr:${workspace}`).slice(0, 24)}` : account.user.id);
   function execute(target, sql, args = [], releaseId = `release_${'a'.repeat(32)}`) {
     sql = sql.replace(/\s+/g, ' ').trim();
     const result = (rows = [], rowCount = rows.length, command = 'SELECT') => ({ rows, rowCount, command, fields: [] });
+    if (sql.startsWith('WITH verified_acceptance AS (')) {
+      const [orderId, workspaceId, paymentId, user, email, amount, currency] = args;
+      const history = options.controlHistory;
+      const order = target.orders.find(row => row.id === orderId && row.workspace_id === workspaceId && row.payment_record_id === paymentId);
+      const payment = target.payments.find(row => row.id === paymentId && row.workspace_id === workspaceId);
+      const owner = history.users.find(row => row.id === user && row.email === email);
+      const verified = owner?.status === 'active' && owner.is_platform_admin === 0 &&
+        history.workspaces.some(row => row.id === workspaceId && row.owner_id === user) &&
+        history.workspace_members.some(row => row.user_id === user && row.workspace_id === workspaceId && row.role === 'owner') &&
+        order?.status === 'draft' && order.created_by_user_id === user && order.order_type === 'new_subscription' &&
+        order.amount === amount && order.currency === currency && ['manual','stripe'].includes(order.provider) &&
+        !order.provider_session_id && !order.provider_payment_id && !order.subscription_id && !order.renewal_subscription_id &&
+        !order.checkout_url && !order.completed_at && payment?.provider === 'manual' && payment.status === 'pending' &&
+        payment.payment_method === 'manual' && payment.recorded_by_user_id === user && payment.amount === amount &&
+        payment.currency === currency && !payment.provider_payment_id && !payment.provider_event_id &&
+        !payment.subscription_id && !payment.paid_at && !payment.reference?.startsWith('cs_') &&
+        !target.checkouts.some(row => row.payment_record_id === paymentId) && !target.events.some(row => row.purchase_order_id === orderId);
+      return result([{ acceptanceVerified: verified,
+        purchaseOrders: target.orders.filter(row => (!verified || row.id !== orderId) && row.provider === 'stripe' &&
+          ['draft','checkout_pending'].includes(row.status)).length,
+        checkouts: target.checkouts.filter(row => row.provider === 'stripe' && ['creating','open'].includes(row.status)).length,
+        webhooks: target.events.filter(row => row.provider === 'stripe' && ['pending','failed'].includes(row.processing_status)).length }]);
+    }
     if (sql.startsWith('WITH changed AS (')) {
       const rest = sql.slice('WITH changed AS ('.length);
       const boundary = rest.indexOf(' RETURNING ');
@@ -148,7 +181,8 @@ export function fixture(region, label, mode = 'test', options = {}) {
     if (sql.startsWith('SELECT platform_first_purchase.reserve_checkout')) {
       const [actor, workspace, planId, requestHash, image, templateVersionId, configuration, amount, currency] = args;
       assert.equal(actor, actorFor(workspace));
-      assert.deepEqual([planId, image, templateVersionId, amount, currency], [productPlan.id, scope.tenantImage, productPlan.template_version_id, 1500, 'CAD']);
+      assert.deepEqual([planId, image, templateVersionId, amount, currency],
+        [productPlan.id, scope.tenantImage, productPlan.template_version_id, productPlan.price_amount, productPlan.currency]);
       const id = idFor(workspace);
       const present = target.orders.find(order => order.id === id);
       if (present) return result([{ value: { orderId: id, created: false, checkoutUrl: present.checkout_url } }]);
@@ -480,13 +514,13 @@ export function fixture(region, label, mode = 'test', options = {}) {
     assert.equal(options.redirect, 'error');
     assert.equal(options.headers.authorization, `Bearer ${environment.STRIPE_SECRET_KEY}`);
     const input = new URLSearchParams(options.body);
-    assert.equal(input.get('line_items[0][price_data][unit_amount]'), '1500');
+    assert.equal(input.get('line_items[0][price_data][unit_amount]'), String(productPlan.price_amount));
     const order = input.get('client_reference_id');
     if (!sessions.has(order)) {
       const id = `cs_${mode}_${label}${++counters.stripeCreates}`;
       const metadata = Object.fromEntries([...input].filter(([key]) => key.startsWith('metadata[')).map(([key, value]) => [key.slice(9, -1), value]));
       sessions.set(order, { id, client_reference_id: order, metadata, url: `https://checkout.stripe.com/c/pay/${id}#fixture`,
-        amount_total: 1500, currency: 'cad', mode: 'payment', livemode: mode === 'live',
+        amount_total: productPlan.price_amount, currency: productPlan.currency.toLowerCase(), mode: 'payment', livemode: mode === 'live',
         status: 'open', payment_status: 'unpaid', expires_at: Math.floor(Date.now() / 1000) + 3600 });
     }
     return Response.json(sessions.get(order));

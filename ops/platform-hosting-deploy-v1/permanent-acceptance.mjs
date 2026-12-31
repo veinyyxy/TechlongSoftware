@@ -4,8 +4,8 @@ import { hasSharedWebDatabaseLogins } from '../aws-sandbox/first-open-shared-ins
 import { bindPermanentFirstOpenEnvironment } from './permanent-first-open-environment.mjs';
 import { assertPlatformHealth, assertPlatformLogin } from '../platform-hosting-v1/smoke.mjs';
 import { platformPublicOrigin, PUBLIC_ORIGIN } from '../platform-hosting-v1/ingress.mjs';
-import { targetSecretPin, targetStackId } from './permanent-target.mjs';
-import { permanentPurchaseDigest } from './permanent-purchase.mjs';
+import { platformPurchaseMode, targetSecretPin, targetStackId } from './permanent-target.mjs';
+import { permanentPurchaseDigest, stripeBillingDigest } from './permanent-purchase.mjs';
 import { planFirstOpenRds0014 } from '../../scripts/apply-reviewed-first-open-rds-0014.ts';
 import {
   FIRST_OPEN_SHARED_RDS_CONTROL_DATABASE, FIRST_OPEN_SHARED_RDS_ENGINE_VERSION, FIRST_OPEN_SHARED_RDS_INSTANCE_ID,
@@ -65,7 +65,7 @@ export function validateControlReceiptTarget(receipt, target, control) {
 
 // The existing migration tool makes the transaction and its independent RDS readback.
 // Deploy only re-verifies the local plan and the operator-approved receipt binding.
-export async function bindControlReceipt({ receipt, scope, environment, control, target }) {
+export async function bindControlReceipt({ receipt, scope, environment, control, target, requirePaymentReadiness = true }) {
   if (receipt === undefined || receipt === null) return null;
   const { account, region, stackName } = scope;
   const binding = controlReceiptScope(scope);
@@ -106,9 +106,9 @@ export async function bindControlReceipt({ receipt, scope, environment, control,
     requireEvidence(published?.key === scope.environment && published.status === 'active' &&
       hash(published.firstOpenEnvironment ?? null) === hash(firstOpenEnvironment) &&
       evidence.firstOpenEnvironmentSha256 === hash(firstOpenEnvironment), 'CONTROL_FIRST_OPEN_ENVIRONMENT');
-    if (target.firstOpen.stripe) {
-      requireEvidence(evidence.portablePurchaseSha256 === permanentPurchaseDigest(target, firstOpenEnvironment), 'CONTROL_PURCHASE_BINDING');
-      purchaseReady = true;
+    if (platformPurchaseMode(target)) {
+      purchaseReady = evidence.portablePurchaseSha256 === permanentPurchaseDigest(target, firstOpenEnvironment);
+      requireEvidence(!requirePaymentReadiness || purchaseReady, 'CONTROL_PURCHASE_BINDING');
     }
     if (target.firstOpen.enabled === true) {
       const tenantRelease = receipt.tenantRelease;
@@ -119,9 +119,14 @@ export async function bindControlReceipt({ receipt, scope, environment, control,
       lifecycleReady = true;
     }
   }
+  const stripeReady = target?.stripe?.enabled === true && evidence.stripeBillingSha256 === await stripeBillingDigest();
+  requireEvidence(!requirePaymentReadiness || target?.stripe?.enabled !== true || stripeReady, 'CONTROL_STRIPE_BILLING_READINESS');
   return { receiptSha256: hash(receipt), record: approvedRecord(receipt.record),
     ...(firstOpenEnvironment && { firstOpenEnvironment }),
     ...(purchaseReady && { purchaseReady }),
+    ...(stripeReady && { stripeReady }),
+    ...(receipt.stripeDrain && { stripeDrain: receipt.stripeDrain }),
+    ...(receipt.legacyOpeningFence && { legacyOpeningFence: receipt.legacyOpeningFence }),
     ...(lifecycleReady && { lifecycleReady }),
     evidence: { databaseSwitchSha256, migration0014ReadbackSha256, secretBindingsSha256 } };
 }
@@ -147,7 +152,27 @@ export function assertControlAcceptanceCookie(cookie = process.env.TECHLONG_PLAT
   return cookie;
 }
 
-export async function verifyPlatformWebsite({ domain, record }, {
+export async function verifyStripeDrainingPayments({ domain, record, mode, taskArn, taskDefinitionArn }, {
+  fetch = globalThis.fetch, sessionCookie = process.env.TECHLONG_PLATFORM_ACCEPTANCE_COOKIE, configuredOrigin = PUBLIC_ORIGIN,
+} = {}) {
+  const binding = approvedRecord(record);
+  const { origin, host } = platformPublicOrigin(configuredOrigin);
+  requireEvidence(domain === host && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'WEBSITE_ORIGIN');
+  const cookie = assertControlAcceptanceCookie(sessionCookie);
+  const path = `/api/workspaces/${binding.workspaceId}/purchase-orders/${binding.orderId}`;
+  let response, facts;
+  try {
+    response = await fetch(new URL(path, origin), { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(10_000),
+      headers: { cookie, 'cache-control': 'no-cache', 'x-techlong-stripe-drain': 'readback-v1' } });
+    facts = await response.json();
+  } catch { requireEvidence(false, 'STRIPE_DRAIN_LIVE_READBACK'); }
+  requireEvidence(response.status !== 409, 'STRIPE_CLOSE_PAYMENTS_OUTSTANDING');
+  requireEvidence(response.status === 200 && response.headers.get('cache-control') === 'no-store' &&
+    facts?.ready === true && facts.mode === mode && typeof taskArn === 'string' && typeof taskDefinitionArn === 'string' &&
+    facts.taskArn === taskArn && facts.taskDefinitionArn === taskDefinitionArn, 'STRIPE_DRAIN_LIVE_READBACK');
+}
+
+export async function verifyPlatformWebsite({ domain, record, readiness }, {
   fetch = globalThis.fetch, sessionCookie = process.env.TECHLONG_PLATFORM_ACCEPTANCE_COOKIE, configuredOrigin = PUBLIC_ORIGIN,
 } = {}) {
   const binding = approvedRecord(record);
@@ -159,7 +184,9 @@ export async function verifyPlatformWebsite({ domain, record }, {
     method: 'GET', redirect: 'manual', headers: { 'cache-control': 'no-cache', ...headers }, signal: AbortSignal.timeout(10_000),
   });
   try {
-    await assertPlatformHealth(await get('/api/health'));
+    const health = await get('/api/health');
+    if (readiness) requireEvidence(health.headers.get('x-techlong-web-readiness') === 'v1', 'WEBSITE_READINESS');
+    await assertPlatformHealth(health);
     await assertPlatformLogin(await get('/login'));
   } catch {
     requireEvidence(false, 'WEBSITE_SMOKE');

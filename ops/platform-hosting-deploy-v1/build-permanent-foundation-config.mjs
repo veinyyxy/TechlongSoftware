@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -7,7 +7,7 @@ import { renderFirstOpenDedicatedNetwork } from "../aws-sandbox/first-open-share
 import { hash } from "../temporary-idle/environment-cfn.mjs";
 import { readPermanentTarget, targetReleaseInputs } from "./permanent-target.mjs";
 import { checkFoundationPreparationReceipt, foundationPreparationReceipt } from "./foundation-prepare-receipt.mjs";
-import { checkFoundationInitPlan, checkWebReleaseReceipt, webReleaseFile } from "./platform-web-release.mjs";
+import { checkFoundationInitPlan, checkWebReleaseReceipt, initializationReadback, webReleaseFile } from "./platform-web-release.mjs";
 
 const account = "402010193138";
 const region = "ca-central-1";
@@ -255,13 +255,29 @@ async function resolveWebRelease(directory, target, reviewed, readiness) {
   const { bindControlReceipt } = await import("./permanent-acceptance.mjs");
   await bindControlReceipt({ receipt: readiness, scope: reviewed.scope, environment: plan.live.handoff.foundation.environment,
     control: target.control, target: reviewed });
-  const release = checkWebReleaseReceipt(proof, plan, reviewed, readiness);
+  // A new control readback, such as a Stripe drain, must not invalidate the original image proof.
+  let releaseReadiness = readiness;
+  if (hash(initializationReadback(readiness)) !== proof.readinessSha256) {
+    const evidence = resolve(directory, "evidence");
+    const backups = await readdir(evidence).catch(error => { if (error.code === "ENOENT") return []; throw error; });
+    for (const name of backups.filter(name => /^control-readiness-previous-[a-f0-9]{64}\.json$/.test(name))) {
+      const prior = await optionalJson(resolve(evidence, name));
+      if (!prior || name !== `control-readiness-previous-${hash(prior)}.json` ||
+          hash(initializationReadback(prior)) !== proof.readinessSha256 ||
+          prior.initialization && (prior.initialization.approval !== plan.approval || prior.initialization.webDeploymentAllowed !== true)) continue;
+      await bindControlReceipt({ receipt: prior, scope: reviewed.scope, environment: plan.live.handoff.foundation.environment,
+        control: target.control, target: reviewed });
+      releaseReadiness = prior;
+      break;
+    }
+  }
+  const release = checkWebReleaseReceipt(proof, plan, reviewed, releaseReadiness);
   if (target.release && hash(target.release) !== hash(release)) throw webIssue("PERMANENT_FOUNDATION_WEB_RELEASE_SELECTION_CHANGED",
     fields, "显式指定的版本与已核验的 ECR 发布回执不一致。", remedy);
   return release;
 }
 
-async function writeWebConfig(path, config, directory) {
+async function writeWebConfig(path, config, directory, directoryLocked = false) {
   try { await writeFile(path, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 }); return; }
   catch (error) { if (error.code !== "EEXIST") throw error; }
   const contents = await readFile(path, "utf8");
@@ -275,10 +291,39 @@ async function writeWebConfig(path, config, directory) {
   await writeFile(resolve(evidence, "web-config-before-release-" + sha256(contents) + ".json"), contents, { flag: "wx", mode: 0o600 })
     .catch(error => { if (error.code !== "EEXIST") throw error; });
   const { replaceJson, lock } = await import("./prepare-foundation.mjs");
-  const unlock = await lock(directory);
+  const unlock = directoryLocked ? null : await lock(directory);
   try {
     requireFact(await readFile(path, "utf8") === contents, "WEB_OUTPUT_CHANGED");
     await replaceJson(path, config);
+  } finally { await unlock?.(); }
+}
+
+async function writeManagedConfig(path, config, materials, reviewed) {
+  const { lock } = await import("./prepare-foundation.mjs");
+  const { assertIncrementalTarget, preserveDeployment } = await import("./deployment-history.mjs");
+  const unlock = await lock(materials);
+  try {
+    const baseline = await preserveDeployment(materials, reviewed);
+    assertIncrementalTarget(baseline, config.target);
+    const prior = await readJson(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+    const digest = hash(config);
+    if (prior && hash(prior) === digest) return path;
+    if (prior && !baseline && config.target.release && !prior.target?.release) {
+      await writeWebConfig(path, config, materials, true);
+      return path;
+    }
+    if (prior) {
+      const previous = readPermanentTarget(prior.target);
+      requireFact(previous.mode === "update" && hash(previous.scope) === hash(reviewed.scope) &&
+        hash(previous.stackIds) === hash(reviewed.stackIds) && previous.coordinationTableId === reviewed.coordinationTableId &&
+        hash(prior.scope) === hash(reviewed.scope) && prior.controlPreparation, "OUTPUT_EXISTS");
+      path = path.replace(/\.json$/i, "") + "." + digest + ".json";
+    }
+    try { await writeFile(path, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 }); }
+    catch (error) {
+      if (error.code !== "EEXIST" || hash(await readJson(path)) !== digest) throw error;
+    }
+    return path;
   } finally { await unlock(); }
 }
 
@@ -312,7 +357,8 @@ async function main(args) {
   if (isPortableTarget(target)) {
     const web = values.web === true || Boolean(values.out && /^deploy-web(?:-[a-z0-9_-]+)?\.json$/i.test(basename(values.out)));
     const materials = directory ?? dirname(resolve(paths.target));
-    requireFact(!web || !scopeOnly && values.out, "ARGUMENTS");
+    requireFact(!web || !scopeOnly && (directory !== undefined || values.out), "ARGUMENTS");
+    if (web && directory !== undefined && !values.out) paths.out = resolve(directory, "deploy-web.json");
     requireFact(!scopeOnly || values.out === undefined, "ARGUMENTS");
     const reviewed = readPermanentTarget(target);
     if (scopeOnly) return { account: reviewed.scope.account, region: reviewed.scope.region, names: reviewed.names,
@@ -333,9 +379,11 @@ async function main(args) {
     const config = buildPermanentFoundationConfig({ target: release ? { ...target, release } : target, controlReceipt, foundationPreparation,
       ...(preparation && { controlPreparation: controlPreparationBinding(preparation) }) });
     if (preparation) checkManagedControlPreparation(config, reviewed);
-    if (web) await writeWebConfig(paths.out, config, materials);
+    let output = paths.out;
+    if (preparation && reviewed.mode === "update") output = await writeManagedConfig(paths.out, config, materials, reviewed);
+    else if (web) await writeWebConfig(paths.out, config, materials);
     else await writeFile(paths.out, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output: paths.out, awsRequests: 0, ...(release && { release }) };
+    return { outcome: "FOUNDATION_CONFIG_READY", configSha256: hash(config), output, awsRequests: 0, ...(release && { release }) };
   }
   requireFact(directory === undefined || !values.out, "ARGUMENTS");
   if (scopeOnly) {
