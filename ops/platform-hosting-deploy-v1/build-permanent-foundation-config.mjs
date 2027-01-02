@@ -254,7 +254,7 @@ async function resolveWebRelease(directory, target, reviewed, readiness) {
   const plan = checkFoundationInitPlan(rawPlan);
   const { bindControlReceipt } = await import("./permanent-acceptance.mjs");
   await bindControlReceipt({ receipt: readiness, scope: reviewed.scope, environment: plan.live.handoff.foundation.environment,
-    control: target.control, target: reviewed });
+    control: target.control, target: reviewed, requireAdminReadiness: true });
   // A new control readback, such as a Stripe drain, must not invalidate the original image proof.
   let releaseReadiness = readiness;
   if (hash(initializationReadback(readiness)) !== proof.readinessSha256) {

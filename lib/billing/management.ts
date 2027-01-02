@@ -1,4 +1,5 @@
 import { getDatabase } from "@/db";
+import { postgresErrorCode } from "@/db/postgres-error";
 import { getPlan, ManagementError } from "@/lib/admin/management";
 import { randomId } from "@/lib/domain/ids";
 import type { DeploymentProfileKey } from "@/lib/deployments/profiles";
@@ -562,7 +563,7 @@ export async function createSubscription(
       syncWorkspaceSubscriptionSummaryStatement(input.workspaceId, now),
     ]);
   } catch (error) {
-    if (error instanceof ManagementError) throw error;
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "SUBSCRIPTION_CREATE_FAILED",
       "订阅创建失败，该客户的这个产品可能已经有当前订阅。",
@@ -688,7 +689,7 @@ export async function updateSubscription(
     }
     await getDatabase().batch(statements);
   } catch (error) {
-    if (error instanceof ManagementError) throw error;
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "CURRENT_SUBSCRIPTION_EXISTS",
       "该客户的这个产品已经有当前订阅，不能恢复或重复启用历史订阅。",
@@ -759,7 +760,7 @@ export async function updateSubscriptionStatus(
     }
     await getDatabase().batch(statements);
   } catch (error) {
-    if (error instanceof ManagementError) throw error;
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "CURRENT_SUBSCRIPTION_EXISTS",
       "该客户的这个产品已经有当前订阅，不能恢复这条历史订阅。",

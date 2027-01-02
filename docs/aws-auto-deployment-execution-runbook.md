@@ -2,9 +2,23 @@
 
 2026-10-27，America/Winnipeg。本手册将用户已确认的讨论固化为后续工作的执行准则；不是新的生产读取、数据库写入、权限安装、调度、部署或删除许可。未来明确的用户指示可调整主线，但必须先记录调整，不静默扩展范围。
 
-## 当前工作：SaaS 平台 Stripe 独立支付第二阶段
+## 当前工作：已有 SaaS 平台控制库兼容升级前准备
 
-**当前检查点｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。原 249 项全部匹配，新增 2 项独立测试含 31 个参数化场景，共 251 项通过。三条审核反例均阻断写入，原固定版本权限保留。真实部署另行授权，T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
+**验收结案｜SaaS 平台后台管理数据库权限修正及数据库替身字段存在性保护已完成，全部离线验收及独立审核通过。** 主线程 401 项，侧线程独立专项 81 项和额外反例分别登记。14 项历次发现均已核销。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-4)
+
+**唯一继续点｜已有 AWS SaaS 控制库无损增量升级至 0031，等待真实环境操作批准。** 当前只备妥现场命令和分批授权，实际数据库版本及锁状态待获准回读。T4.2 维持收尾，T4.3 正式切换继续暂停。 [0031 操作步骤](saas-platform-aws-deploy-and-delete.md#existing-control-upgrade-0031)
+
+**历史验收｜后台管理数据库权限第三轮修正。** 369 项离线验收通过，用户确认第三轮既有修复通过独立复核并核销。 [第三轮记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-3)
+
+**历史验收｜后台管理数据库权限第二轮修正。** 同一最终版本通过原 295 项及新增 54 项。 [历史记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-2)
+
+**历史验收｜后台管理数据库权限第一轮修正。** 原 288 项逐名通过，合计 295 项，失败、跳过和取消均为零。 [历史记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix)
+
+**历史验收｜SaaS 平台后台管理数据库权限初版。** 0030 管理权限迁移的原 288 项离线结果和双环境回执保留。独立审核发现四项遗漏，本次重新验收。 [原第 6.1 节记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl)
+
+**历史验收｜`foundation:init` 0029 权限验收回滚已修复，离线验收通过。** 121 项通过。旧 Web 整表 `SELECT` 在同一迁移事务内改为 17 列读取，签名摘要权限仍由 Webhook 角色持有。已核实清理的回滚批次支持归档后重新预览。当时的继续点为另行授权后生成新的 `foundation:init` 预览。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-0029-web-acl)
+
+**历史验收｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。原 249 项全部匹配，新增 2 项独立测试含 31 个参数化场景，共 251 项通过。三条审核反例均阻断写入，原固定版本权限保留。真实部署另行授权，T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
 
 **上一轮侧线程四项审核修正记录。** 原 246 项按名称及出现次数全部匹配，新增 3 项，共 249 项通过。A01–A20、S01–S32 和三组双环境业务联测通过。 [第 6.1 节历史记录](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-side-review)
 

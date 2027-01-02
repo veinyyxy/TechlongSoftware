@@ -920,6 +920,7 @@ export async function runPortableFirstOpenFixture(input: {
   dispatchAck?: { approvedBy: string; startedAt: number; ackAt: number; outcome: string; pid: number;
     tokenSha256: string; taskArn: string; taskDefinitionArn: string };
   onExecutionEvent?(event: Omit<FirstOpenLogEvent, "reason">): Promise<void>;
+  onControlActivationCommit?(binding: { executionId: string; instanceId: string; workspaceId: string; subscriptionId: string }): Promise<void>;
   onInterruptible?(signal: AbortSignal): Promise<never>;
   claimLease?(scope: { jobId: string; environmentId: string; reviewSha256: string;
     environmentBindingSha256: string }): Promise<boolean>;
@@ -1205,6 +1206,8 @@ export async function runPortableFirstOpenFixture(input: {
       activationWrites++;
       assert.equal(activationWrites, 1);
       committed = String(args[0]);
+      await input.onControlActivationCommit?.({ executionId: approval.executionId, instanceId: approval.instanceId,
+        workspaceId: approval.workspaceId, subscriptionId: row.subscriptionId });
       events.push("activation:commit");
       if (input.failedAfterAdmission === "commit-response") throw Error("fixture activation commit response missing");
       return { instanceId: approval.instanceId, committed: 1 };

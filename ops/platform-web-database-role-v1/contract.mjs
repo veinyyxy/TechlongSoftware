@@ -9,12 +9,20 @@ export const same=(a,b)=>canonical(a)===canonical(b);
 export const hash=v=>createHash('sha256').update(v).digest('hex');
 const quote=s=>'"'+s.replaceAll('"','""')+'"';
 const qrole=quote(ROLE),table=n=>'public.'+quote(n);
+export const TABLE_SELECT=Object.freeze(PROFILE.selectTables.filter(name=>name!=='payment_records'));
+// Stable billing, order and acceptance projections. New Stripe evidence columns
+// remain Webhook-only unless explicitly reviewed for the Web role.
+export const PAYMENT_SELECT_COLUMNS=Object.freeze(['id','workspace_id','subscription_id','amount','currency','status',
+  'paid_at','payment_method','provider','provider_payment_id','provider_event_id','reference','note','failure_reason',
+  'recorded_by_user_id','created_at','updated_at']);
+export const PAYMENT_SELECT_SQL=`GRANT SELECT (${PAYMENT_SELECT_COLUMNS.map(quote).join(', ')}) ON TABLE public.payment_records TO ${qrole}`;
 export const TABLES=Object.freeze([...PROFILE.selectTables,'user_credentials','auth_sessions'].sort());
 export const STATEMENTS=Object.freeze([
   `CREATE ROLE ${qrole} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT ${CONNECTION_LIMIT}`,
   `ALTER ROLE ${qrole} SET search_path TO pg_catalog, public, pg_temp`,
   `GRANT USAGE ON SCHEMA public TO ${qrole}`,
-  `GRANT SELECT ON TABLE ${PROFILE.selectTables.map(table).join(', ')} TO ${qrole}`,
+  `GRANT SELECT ON TABLE ${TABLE_SELECT.map(table).join(', ')} TO ${qrole}`,
+  PAYMENT_SELECT_SQL,
   `GRANT SELECT (${PROFILE.credentialsSelectColumns.map(quote).join(', ')}) ON TABLE public.user_credentials TO ${qrole}`,
   `GRANT UPDATE (${PROFILE.credentialsUpdateColumns.map(quote).join(', ')}) ON TABLE public.user_credentials TO ${qrole}`,
   `GRANT SELECT, INSERT, DELETE ON TABLE public.auth_sessions TO ${qrole}`,
@@ -24,7 +32,7 @@ export const LOCK_SQL=`LOCK TABLE ${TABLES.map(table).join(', ')} IN ACCESS SHAR
 export const SETTINGS=Object.freeze(["SET LOCAL search_path=pg_catalog","SET LOCAL statement_timeout='15s'",
   "SET LOCAL lock_timeout='3s'","SET LOCAL createrole_self_grant=''"]);
 export const SCOPE=Object.freeze({installerConnections:1,independentReadConnections:1,maxConnections:2,writeTransactions:1,
-  readOnlyTransactions:1,persistentStatements:7,createRoles:1,alterRoleSearchPaths:1,grantStatements:5,metadataSelectsMax:23,
+  readOnlyTransactions:1,persistentStatements:8,createRoles:1,alterRoleSearchPaths:1,grantStatements:6,metadataSelectsMax:23,
   accessShareLockStatements:1,sessionLocalSettingsMax:7,businessRowReads:0,businessDataWrites:0,passwordChanges:0,
   loginActivations:0,awsCalls:0,secretValueReads:0,deployments:0,deletions:0,applicationWriteRetries:0});
 export const normalized=c=>({...c,identity:{...c.identity,read_only:'on'}});
@@ -37,6 +45,8 @@ export function assertBaseline(c){
     a.publicRelationGrants.length===0&&a.authUserTriggers.length===0,'BASELINE');
   for(const name of TABLES){const r=c.relations.find(t=>t.schema==='public'&&t.name===name);
     must(r?.kind==='r'&&r.owner===actor.oid&&!r.rls&&!r.forceRls,'BASELINE_TABLE');}
+  const payment=c.relations.find(t=>t.schema==='public'&&t.name==='payment_records');
+  must(PAYMENT_SELECT_COLUMNS.every(name=>payment.columns.some(col=>col.name===name)),'BASELINE_PAYMENT_COLUMNS');
   must(same(c.identity.database_metadata.acl.filter(a=>a.grantee==='0').map(a=>a.privilege).sort(),['CONNECT','TEMPORARY'])&&
     c.schemas.every(s=>!publicHas(s.acl,'CREATE')&&(s.name==='public'||!publicHas(s.acl,'USAGE'))),'PUBLIC_LAYOUT');
   return {tables:TABLES.length,actorOid:actor.oid,temporaryFromPublic:true};
@@ -63,12 +73,13 @@ export function assertInstalled(c,baseline,roleOid){
     r.connectionLimit===CONNECTION_LIMIT&&r.hasRoleSettings===true,'ROLE_ATTRIBUTES');
   b.identity.candidate_role=null;
   for(const t of b.relations){
-    const expected=t.schema==='public'?(PROFILE.selectTables.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[]):[];
+    const expected=t.schema==='public'?(TABLE_SELECT.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[]):[];
     t.acl=grants(t.acl,expected,roleOid,[t.owner,actor.oid]);
     for(const col of t.columns){const allowed=[];
       if(t.schema==='public'&&t.name==='user_credentials'){
         if(PROFILE.credentialsSelectColumns.includes(col.name))allowed.push('SELECT');
         if(PROFILE.credentialsUpdateColumns.includes(col.name))allowed.push('UPDATE');}
+      if(t.schema==='public'&&t.name==='payment_records'&&PAYMENT_SELECT_COLUMNS.includes(col.name))allowed.push('SELECT');
       col.acl=grants(col.acl,allowed,roleOid,[t.owner,actor.oid]);}
   }
   for(const s of b.schemas)s.acl=grants(s.acl,s.name==='public'?['USAGE']:[],roleOid,[s.owner,actor.oid]);
@@ -77,7 +88,7 @@ export function assertInstalled(c,baseline,roleOid){
     links[0].admin===true&&links[0].inherit===false&&links[0].set===false,'CREATOR_MEMBERSHIP');
   b.memberships=b.memberships.filter(m=>m.roleOid!==roleOid&&m.memberOid!==roleOid);
   must(same(normalized(b),normalized(baseline)),'UNREVIEWED_DELTA');
-  return {roleOid,login:false,tableSelectGrants:PROFILE.selectTables.length,credentialSelectColumns:PROFILE.credentialsSelectColumns.length,
+  return {roleOid,login:false,tableSelectGrants:TABLE_SELECT.length,paymentSelectColumns:PAYMENT_SELECT_COLUMNS.length,credentialSelectColumns:PROFILE.credentialsSelectColumns.length,
     credentialUpdateColumns:PROFILE.credentialsUpdateColumns.length,sessionPrivileges:[...PROFILE.sessionPrivileges],
     creatorAdmin:true,creatorInherit:false,creatorSet:false,temporaryFromPublic:true,unreviewedDelta:false};
 }

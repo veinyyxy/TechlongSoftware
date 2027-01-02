@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createHmac } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
@@ -12,6 +12,8 @@ import { platformStripeCheckoutFlag, readPlatformStripe } from '../lib/payments/
 import { ingressHandler, ingressPolicy } from '../ops/platform-hosting-v1/ingress.mjs';
 import { fixture, plan, partialIndex, settlementDdl } from './fixtures/platform-stripe-database.mjs';
 import { resolvePortableWebTaskSecrets } from './fixtures/platform-portable-web-secrets.mjs';
+import { PAYMENT_SELECT_SQL, INSTALL_SQL } from '../ops/platform-web-database-role-v1/contract.mjs';
+import { applyWebGrants, effectivePrivilege, readWebGuard, webLogin } from './fixtures/control-web-acl.mjs';
 
 const requestScope = new AsyncLocalStorage();
 const root = new URL('../', import.meta.url);
@@ -22,10 +24,18 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier === '@neondatabase/serverless' && context.parentURL?.endsWith('/db/postgres-neon.ts')) {
     return { url: shim('export const neon=()=>scope.getStore().neon;'), shortCircuit: true };
   }
-  if (specifier === '@/lib/auth/account') return { url: shim('export const getApiAccount=async()=>scope.getStore().account; export const getDashboardAccount=getApiAccount;'), shortCircuit: true };
-  if (specifier === 'next/navigation' && context.parentURL?.startsWith(root.href) && !context.parentURL.includes('/node_modules/')) {
-    return { url: shim('export const useRouter=()=>({refresh(){}}); export const notFound=()=>{throw Error("not found");};'), shortCircuit: true };
+  if (specifier === '@/lib/auth/account' && context.parentURL?.endsWith('/app/api/workspaces/%5BworkspaceId%5D/route.ts')) {
+    return { url: new URL('lib/auth/account.ts', root).href, shortCircuit: true };
   }
+  if (specifier === '@/lib/auth/account' || specifier === './account' && context.parentURL?.endsWith('/lib/auth/admin-api.ts')) {
+    return { url: shim(`export const getApiAccount=async()=>scope.getStore().headers ?
+      (await import(${JSON.stringify(new URL('lib/auth/account.ts', root).href)})).getApiAccount() : scope.getStore().account;
+      export const getDashboardAccount=getApiAccount;`), shortCircuit: true };
+  }
+  if (specifier === 'next/navigation' && context.parentURL?.startsWith(root.href) && !context.parentURL.includes('/node_modules/')) {
+    return { url: shim('export const useRouter=()=>({refresh(){}}); export const notFound=()=>{throw Error("not found");}; export const redirect=()=>{throw Error("redirect");};'), shortCircuit: true };
+  }
+  if (specifier === 'next/headers') return { url: shim('export const headers=async()=>scope.getStore()?.headers ?? new Headers();'), shortCircuit: true };
   if (specifier === 'next/link') return next(`${specifier}.js`, context);
   if (specifier.startsWith('@/') || (specifier.startsWith('.') && context.parentURL?.startsWith(root.href))) {
     const base = specifier.startsWith('@/') ? new URL(specifier.slice(2), root) : new URL(specifier, context.parentURL);
@@ -50,6 +60,478 @@ const webhook = await import('../app/api/stripe/webhook/route.ts');
 const { default: billingPage } = await import('../app/dashboard/billing/page.tsx');
 const { default: plansPage } = await import('../app/dashboard/plans/page.tsx');
 const { default: purchasePage } = await import('../app/dashboard/plans/[planId]/purchase/page.tsx');
+const planAdmin = await import('../app/api/admin/plans/[planId]/route.ts');
+const planCreate = await import('../app/api/admin/plans/route.ts');
+const paymentAdmin = await import('../app/api/admin/payments/route.ts');
+const customerAdmin = await import('../app/api/admin/customers/route.ts');
+const customerDetail = await import('../app/api/admin/customers/[customerId]/route.ts');
+const templateAdmin = await import('../app/api/admin/templates/route.ts');
+const templateDetail = await import('../app/api/admin/templates/[templateId]/route.ts');
+const templateVersionAdmin = await import('../app/api/admin/templates/[templateId]/versions/route.ts');
+const templateVersionDetail = await import('../app/api/admin/templates/[templateId]/versions/[versionId]/route.ts');
+const subscriptionAdmin = await import('../app/api/admin/subscriptions/route.ts');
+const subscriptionDetail = await import('../app/api/admin/subscriptions/[subscriptionId]/route.ts');
+const instanceAdmin = await import('../app/api/admin/instances/route.ts');
+const instanceDetail = await import('../app/api/admin/instances/[instanceId]/route.ts');
+const { acceptInvitation, createUserInvitation, deleteSession, loginWithPassword, registerAccount } = await import('../lib/auth/credentials.ts');
+const { POST: loginHttp } = await import('../app/api/auth/login/route.ts');
+const { POST: logoutHttp } = await import('../app/api/auth/logout/route.ts');
+const { GET: workspaceHttp } = await import('../app/api/workspaces/[workspaceId]/route.ts');
+const { hashPassword } = await import('../lib/auth/security.ts');
+const { upsertWorkspaceProductEntitlementStatement } = await import('../lib/entitlements/management.ts');
+
+const sqlMigration = filename => readFileSync(new URL(`../db/postgres-migrations/${filename}`, import.meta.url), 'utf8');
+const administrationSql = sqlMigration('0030_platform_web_administration.sql');
+const reviewSql = sqlMigration('0031_platform_web_administration_review.sql');
+const reviewedGuard = readWebGuard(administrationSql + '\n' + reviewSql);
+function adminGrants(upgraded) {
+  const acl = [];
+  for (const sql of [INSTALL_SQL, sqlMigration('0025_platform_stripe_billing.sql'), settlementDdl, ...(upgraded ? [administrationSql] : [])]) {
+    applyWebGrants(acl, sql);
+  }
+  return acl;
+}
+const adminRequest = (model, handler, method, path, body, params = {}) => auditRoutes(model).run(() => handler(new Request(model.origin + path, {
+  method, body: JSON.stringify(body), headers: { 'content-type': 'application/json', origin: model.origin },
+}), { params: Promise.resolve(params) }));
+
+const loginPassword = 'Synthetic audit credential only';
+async function credentialScene(guard, isAdmin = 1, status = 'active', users = []) {
+  const email = 'audit-login@example.org';
+  const id = 'usr_audit_login';
+  const password = await hashPassword(loginPassword);
+  const credential = { user_id: id, password_hash: password.hash, password_salt: password.salt,
+    password_iterations: password.iterations, password_changed_at: 1, created_at: 1, updated_at: 1, failed_attempts: 0, locked_until: null };
+  const model = fixture('ca-central-1', 'auditlogin', 'test', { adminAcl: adminGrants(true), webGuard: guard,
+    administration: { users: [{ id, email, name: 'Audit user', is_platform_admin: isAdmin, status }, ...users], user_credentials: [credential],
+      workspaces: [{ id: 'wsp_auditlogin', owner_id: id, name: 'Audit workspace', status: 'active' }],
+      workspace_members: [{ id: 'member_audit', workspace_id: 'wsp_auditlogin', user_id: id, role: 'owner', joined_at: 1 }] } });
+  return { model, credential, id, login: password => adminRequest(model, loginHttp, 'POST', '/api/auth/login', { email, password }),
+    current: () => model.snapshot().administration.user_credentials[0] };
+}
+
+test('audit baseline: original 0030 rejects both correct and incorrect administrator password operations', async t => {
+  const legacy = await credentialScene(readWebGuard(administrationSql));
+  for (const password of [loginPassword, 'invalid synthetic password']) {
+    const response = await legacy.login(password);
+    assert.equal(response.status, 500);
+    assert.equal((await response.json()).error.code, 'LOGIN_FAILED');
+    assert.deepEqual(legacy.current(), legacy.credential);
+  }
+  assert.equal(legacy.model.snapshot().administration.auth_sessions.length, 0);
+  const withoutGuard = await credentialScene(undefined);
+  assert.equal((await withoutGuard.login(loginPassword)).status, 200);
+  assert.equal((await withoutGuard.login('invalid synthetic password')).status, 401);
+  t.diagnostic('0030: admin login 500/500, counter=0, sessions=0; model without UPDATE guard: 200/401');
+});
+
+test('audit baseline: original 0030 allows a pending entitlement to link a different workspace subscription', async t => {
+  const { model } = await credentialScene(readWebGuard(administrationSql));
+  const subscriptions = model.snapshot().subscriptions;
+  const [local, foreign] = subscriptions;
+  assert.notEqual(local.workspace_id, foreign.workspace_id);
+  await auditRoutes(model).run(() => upsertWorkspaceProductEntitlementStatement({ workspaceId: local.workspace_id,
+    productId: local.product_id, currentSubscriptionId: foreign.id, appInstanceId: null, status: 'pending', now: Date.now() }).run());
+  assert.equal(model.snapshot().entitlements[0].current_subscription_id, foreign.id);
+  t.diagnostic('0030: foreign subscription link writes=1');
+});
+
+test('review A17: application and database independently deny administrator invitations', async t => {
+  const acl = adminGrants(true);
+  const buildUser = (id, admin = 0, status = 'active') => ({ id, email: `${id}@example.org`, name: id, is_platform_admin: admin, status });
+  const model = fixture('ca-central-1', 'inviteaudit', 'test', { adminAcl: acl, webGuard: reviewedGuard,
+    administration: { users: [buildUser('with_pwd', 1), buildUser('no_pwd', 1), buildUser('ordinary'), buildUser('disabled', 0, 'disabled')],
+      user_credentials: [{ user_id: 'with_pwd' }], workspaces: [
+        { id: 'wsp_ordinary', owner_id: 'ordinary', name: 'Fixture company', status: 'active' },
+      ] } });
+  const routes = auditRoutes(model);
+  const before = model.snapshot();
+  const invite = id => routes.run(() => createUserInvitation(id, 'with_pwd'));
+  await assert.rejects(invite('with_pwd'), { code: 'ACCOUNT_ALREADY_ACTIVATED' });
+  await assert.rejects(invite('no_pwd'), { code: '42501' });
+  await assert.rejects(invite('disabled'), { code: '42501' });
+  const web = model.pool(webLogin);
+  await assert.rejects(web.query(`INSERT INTO auth_invitations (id,user_id,token_hash,expires_at,accepted_at,created_by_user_id,created_at)
+    VALUES ($1,$2,$3,$4,NULL,$5,$6)`, ['inv_admin', 'no_pwd', 'fixture_hash', 5, 'with_pwd', 1]), { code: '42501' });
+  await assert.rejects(web.query(`INSERT INTO user_credentials (user_id,password_hash,password_salt,password_iterations,password_changed_at,created_at,updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`, ['no_pwd', 'fixture_hash', 'fixture_salt', 1, 1, 1, 1]), { code: '42501' });
+  assert.deepEqual(model.snapshot(), before);
+  const issued = await invite('ordinary');
+  const [row] = model.snapshot().administration.auth_invitations;
+  const transfer = 'UPDATE auth_invitations SET user_id = $1 WHERE id = $2';
+  await assert.rejects(web.query(transfer, ['no_pwd', row.id]), { code: '42501' });
+  acl.push({ table: 'auth_invitations', column: 'user_id', operation: 'UPDATE', grantee: webLogin, grantor: 'techlongadmin' });
+  try { await assert.rejects(web.query(transfer, ['no_pwd', row.id]), { code: '42501' }); }
+  finally { acl.pop(); }
+  const input = { token: issued.token, email: 'ordinary@example.org', name: 'Fixture invitee', password: loginPassword };
+  assert.equal((await routes.run(() => acceptInvitation(input))).userId, 'ordinary');
+  assert.equal((await adminRequest(model, loginHttp, 'POST', '/api/auth/login', { email: input.email, password: loginPassword })).status, 200);
+  await assert.rejects(routes.run(() => acceptInvitation(input)), { code: 'INVITATION_INVALID' });
+  const final = model.snapshot().administration;
+  assert.deepEqual(final.auth_invitations.map(item => item.user_id), ['ordinary']);
+  assert.equal(final.user_credentials.some(item => item.user_id === 'no_pwd'), false);
+  assert.equal(final.auth_invitations.filter(item => item.accepted_at != null).length, 1);
+  assert.equal(final.user_credentials.filter(item => item.user_id === 'ordinary').length, 1);
+  t.diagnostic(JSON.stringify({ table: 'auth_invitations', legalInserts: 1, legalUpdates: 1, rejectedDirectInserts: 1,
+    rejectedDirectUpdates: 2, deniedWrites: 0 }));
+  t.diagnostic(JSON.stringify({ table: 'user_credentials', legalInserts: 1, rejectedDirectInserts: 1, deniedWrites: 0 }));
+  t.diagnostic('Application refused already activated admin, DB refused passwordless admin and disabled user, direct INSERT and UPDATE 42501, ordinary acceptance and login succeeded');
+});
+
+test('review A18: a real ordinary session cannot elevate itself, another user or manage a foreign workspace', async t => {
+  const normal = await credentialScene(reviewedGuard, 0, 'active', [{ id: 'usr_other', email: 'other@example.org', status: 'active', is_platform_admin: 0 }]);
+  const admin = await credentialScene(reviewedGuard);
+  const authenticate = async scene => {
+    const response = await scene.login(loginPassword);
+    assert.equal(response.status, 200);
+    return new Headers({ cookie: response.headers.get('set-cookie').split(';')[0], origin: scene.model.origin, 'content-type': 'application/json' });
+  };
+  const headers = await authenticate(normal);
+  const prior = normal.model.snapshot();
+  for (const id of [normal.id, 'usr_other']) await assert.rejects(
+    normal.model.pool(webLogin).query('UPDATE users SET is_platform_admin = 1 WHERE id = $1', [id]), { code: '42501' });
+  const api = (scene, session, forged) => requestScope.run({ ...scene.model, headers: session }, () => planAdmin.PATCH(
+    new Request(scene.model.origin + '/api/admin/plans/' + plan.id, { method: 'PATCH', headers: session,
+      body: JSON.stringify({ status: 'inactive', ...forged && { is_platform_admin: 1, isPlatformAdmin: true } }) }), { params: Promise.resolve({ planId: plan.id }) }));
+  assert.equal((await api(normal, headers, true)).status, 403);
+  const forbidden = await requestScope.run({ ...normal.model, headers }, () => workspaceHttp(
+    new Request(normal.model.origin + '/api/workspaces/wsp_foreign', { headers }), { params: Promise.resolve({ workspaceId: 'wsp_foreign' }) }));
+  assert.equal(forbidden.status, 403);
+  assert.equal((await forbidden.json()).error.code, 'WORKSPACE_FORBIDDEN');
+  assert.deepEqual(normal.model.snapshot(), prior);
+  assert.equal((await api(admin, await authenticate(admin))).status, 200);
+  t.diagnostic('Ordinary session 403 for admin and foreign workspace; forged fields ineffective; two shared Web role attempts 42501; writes=0; administrator operation=200');
+});
+
+test('A01–A13, A15–A20: correct password, lockout, real session authorization and credential boundaries', async t => {
+  const admin = await credentialScene(reviewedGuard);
+  const { model } = admin;
+  const invoke = (scene, cookie, method = 'PATCH') => {
+    const headers = new Headers({ cookie, origin: scene.model.origin, 'content-type': 'application/json' });
+    const request = new Request(scene.model.origin + '/api/admin/plans/' + plan.id, {
+      method: method === 'PATCH' ? 'PATCH' : 'POST', headers,
+      ...(method === 'PATCH' && { body: JSON.stringify({ status: 'active' }) }),
+    });
+    return requestScope.run({ ...scene.model, headers }, () => method === 'PATCH'
+      ? planAdmin.PATCH(request, { params: Promise.resolve({ planId: plan.id }) }) : logoutHttp(request));
+  };
+  const cookieFrom = response => response.headers.get('set-cookie').split(';')[0];
+  const sessions = scene => scene.model.snapshot().administration.auth_sessions.length;
+  const currentTime = Date.now();
+  let now = currentTime;
+  t.mock.method(Date, 'now', () => now);
+  const accepted = await admin.login(loginPassword);
+  assert.equal(accepted.status, 200, 'A01');
+  assert.equal(sessions(admin), 1);
+  const initialCookie = cookieFrom(accepted);
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const denied = await admin.login('invalid synthetic password');
+    assert.equal(denied.status, 401, 'A02');
+    assert.equal((await denied.json()).error.code, 'INVALID_CREDENTIALS');
+    assert.equal(admin.current().failed_attempts, attempt, 'A03');
+    assert.equal(admin.current().locked_until, attempt === 5 ? now + 15 * 60_000 : null, 'A04');
+  }
+  assert.equal((await admin.login(loginPassword)).status, 429, 'A05');
+  assert.equal(sessions(admin), 1);
+  now += 15 * 60_000;
+  const unlocked = await admin.login(loginPassword);
+  assert.equal(unlocked.status, 200, 'A06');
+  const cookie = cookieFrom(unlocked);
+  assert.deepEqual([admin.current().failed_attempts, admin.current().locked_until], [0, null], 'A07');
+  const allowed = await invoke(admin, cookie);
+  assert.equal(allowed.status, 200, `A08 ${await allowed.clone().text()}`);
+  assert.equal((await invoke(admin, cookie, 'logout')).status, 303, 'A09');
+  assert.equal((await invoke(admin, cookie)).status, 401);
+  now += 8 * 24 * 60 * 60_000;
+  assert.equal((await invoke(admin, initialCookie)).status, 401, 'A10');
+  assert.equal((await admin.login(loginPassword)).status, 200);
+  assert.equal(sessions(admin), 1);
+  const normal = await credentialScene(reviewedGuard, 0);
+  const normalLogin = await normal.login(loginPassword);
+  assert.equal(normalLogin.status, 200, 'A11');
+  for (let attempt = 1; attempt <= 5; attempt++) assert.equal((await normal.login('invalid synthetic password')).status, 401, 'A12');
+  assert.equal((await normal.login(loginPassword)).status, 429);
+  assert.equal((await invoke(normal, cookieFrom(normalLogin))).status, 403, 'A19');
+  const disabled = await credentialScene(reviewedGuard, 1, 'disabled');
+  assert.equal((await disabled.login(loginPassword)).status, 403, 'A13');
+  assert.equal(sessions(disabled), 0);
+  const raw = (sql, ...args) => model.bindings.TECHLONG_SAAS_CONTROL_NATIVE_DB.prepare(sql).bind(...args).run();
+  await assert.rejects(raw('UPDATE user_credentials SET password_hash = ? WHERE user_id = ?', 'wrong-hash', admin.id), { code: '42501' }, 'A15');
+  await assert.rejects(raw('UPDATE user_credentials SET user_id = ? WHERE user_id = ?', 'other-account', admin.id), { code: '42501' }, 'A16');
+  await assert.rejects(auditRoutes(model).run(() => createUserInvitation(admin.id, admin.id)), /该账号已设置密码|(?:已|已经)设置|password/i, 'A17');
+  await assert.rejects(raw('INSERT INTO user_credentials (user_id, password_hash, password_salt, password_iterations, password_changed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    admin.id, 'wrong-hash', 'wrong-salt', 1, 2, 2, 2), { code: '42501' }, 'A17');
+  await assert.rejects(raw('UPDATE users SET is_platform_admin = ? WHERE id = ?', 1, normal.id), { code: '42501' }, 'A18');
+  assert.ok(admin.current().updated_at > admin.credential.updated_at);
+  assert.deepEqual({ ...admin.current(), updated_at: admin.credential.updated_at }, admin.credential, 'A20');
+  t.diagnostic(JSON.stringify({ table: 'user_credentials', failedAttemptUpdates: 5, successfulLoginUpdates: 3,
+    restrictedUpdates: 2, deniedWrites: 0 }));
+  t.diagnostic('A01–A13, A15–A20: administrator 200/401×5/429/200, management 200, logout/expired 401, disabled/ordinary management 403; protected writes=0');
+});
+
+test('B01–B12, B16–B18: entitlement scope through native writes and both upsert phases', async t => {
+  const acl = adminGrants(true);
+  const model = fixture('ca-central-1', 'entitlements', 'test', { adminAcl: acl, webGuard: reviewedGuard, instances: [
+    { id: 'app_scoped', workspace_id: 'wsp_entitlements', product_id: plan.product_id, status: 'active', subscription_id: 'sub_history' },
+    { id: 'app_pending', workspace_id: 'wsp_entitlements', product_id: plan.product_id, status: 'pending' },
+    { id: 'app_foreign_ws', workspace_id: 'wsp_elsewhere', product_id: plan.product_id, status: 'active' },
+    { id: 'app_foreign_product', workspace_id: 'wsp_entitlements', product_id: 'prd_elsewhere', status: 'active' },
+  ] });
+  const [current, foreign] = model.snapshot().subscriptions;
+  model.addSubscription({ ...current, id: 'sub_history', status: 'canceled' });
+  model.addSubscription({ ...current, id: 'sub_other_product', product_id: 'prd_elsewhere' });
+  const ctx = auditRoutes(model);
+  const intended = { workspaceId: current.workspace_id, productId: current.product_id, currentSubscriptionId: current.id,
+    appInstanceId: 'app_scoped', status: 'active', now: Date.now() };
+  const statement = values => upsertWorkspaceProductEntitlementStatement({ ...intended, ...values });
+  const apply = values => ctx.run(() => statement(values).run());
+  await apply({ status: 'pending', appInstanceId: null });
+  assert.equal(model.snapshot().entitlements[0].status, 'pending', 'B10');
+  await apply({});
+  const original = model.snapshot().entitlements;
+  assert.deepEqual(original.map(row => [row.current_subscription_id, row.status, row.app_instance_id]), [[current.id, 'active', 'app_scoped']], 'B01');
+  for (const [id, values] of [
+    ['B02', { currentSubscriptionId: foreign.id }],
+    ['B03', { currentSubscriptionId: 'sub_other_product' }],
+    ['B04', { currentSubscriptionId: 'absent' }],
+    ['B05', { appInstanceId: 'app_foreign_ws' }],
+    ['B06', { appInstanceId: 'app_foreign_product' }],
+    ['B07', { appInstanceId: 'absent' }],
+    ['B08', { appInstanceId: null }],
+    ['B09', { appInstanceId: 'app_pending' }],
+  ]) {
+    await assert.rejects(apply(values), { code: '42501' }, id);
+    assert.deepEqual(model.snapshot().entitlements, original, id);
+    t.diagnostic(`${id}: 42501; committed writes=0`);
+  }
+  for (const [id, subscription] of [['B16', foreign.id], ['B17', 'sub_other_product']]) {
+    const connection = model.bindings.TECHLONG_SAAS_CONTROL_NATIVE_DB;
+    await assert.rejects(connection.prepare(`INSERT INTO workspace_product_entitlements
+      (id, workspace_id, product_id, current_subscription_id, app_instance_id, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (workspace_id, product_id) DO UPDATE SET current_subscription_id = ?`)
+      .bind('ent_conflict', current.workspace_id, current.product_id, current.id, 'app_scoped', 'active', 1, 1, subscription).run(),
+    { code: '42501' }, id);
+    assert.deepEqual(model.snapshot().entitlements, original, id);
+    t.diagnostic(`${id}: legal INSERT proposal, conflicting UPDATE rejected; committed writes=0`);
+  }
+  // The Stripe definer and bootstrapping writer must also hit the table guard.
+  for (const role of ['techlong_sandbox_first_purchase_webhook', 'techlong_first_open_writer', 'techlong_schema_owner']) {
+    await assert.rejects(model.pool(role).query(`INSERT INTO workspace_product_entitlements
+      (id, workspace_id, product_id, current_subscription_id, app_instance_id, status, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, ['ent_wrong', current.workspace_id, current.product_id, foreign.id, null, 'pending', 1, 1]),
+    { code: '42501' });
+  }
+  // The proposed pending row can omit the instance. PostgreSQL checks the final UPDATE as well.
+  await assert.rejects(apply({ status: 'ended', currentSubscriptionId: current.id, appInstanceId: null }), { code: '42501' });
+  const commits = model.counters.commits, rollbacks = model.counters.rollbacks;
+  await assert.rejects(ctx.run(() => model.bindings.TECHLONG_SAAS_CONTROL_NATIVE_DB.batch([
+    statement({ status: 'suspended' }), statement({ currentSubscriptionId: foreign.id }),
+  ])), { code: '42501' });
+  assert.deepEqual(model.snapshot().entitlements, original, 'B18');
+  assert.equal(model.counters.commits, commits);
+  assert.equal(model.counters.rollbacks, rollbacks + 1);
+  t.diagnostic('B18: commit=0 rollback=1; existing entitlement unchanged');
+  t.diagnostic(JSON.stringify({ table: 'workspace_product_entitlements', retainedRows: original.length,
+    transactionCommits: model.counters.commits - commits, rollbacks: model.counters.rollbacks - rollbacks, deniedWrites: 0 }));
+  // Current service status may remain active while the subscription is paused or past due.
+  model.patchSubscription(current.id, { status: 'paused' });
+  await apply({ status: 'suspended' });
+  assert.equal(model.snapshot().entitlements[0].status, 'suspended');
+  model.patchSubscription(current.id, { status: 'active' });
+  await apply({});
+  assert.equal(model.snapshot().entitlements[0].status, 'active', 'B12');
+  model.patchSubscription(current.id, { status: 'canceled' });
+  await apply({ status: 'ended', currentSubscriptionId: null, appInstanceId: null });
+  assert.deepEqual(model.snapshot().entitlements.map(row => [row.current_subscription_id, row.status, row.app_instance_id]),
+    [[null, 'ended', 'app_scoped']], 'B11');
+  t.diagnostic('B01/B10/B11/B12: legal current, pending, cancellation and suspended/resumed associations saved');
+});
+
+test('admin API runs with 0029 and 0030 grants: status, create, edit, manual payment and renewal', async t => {
+  useStripeDouble(t);
+  const acl = adminGrants(false);
+  const model = fixture('ca-central-1', 'adminacl', 'test', { productPlan: { ...plan, status: 'inactive' }, adminAcl: acl });
+  model.account.user.isPlatformAdmin = true;
+  const invoke = (...args) => adminRequest(model, ...args);
+  const change = (body, id = plan.id) => invoke(planAdmin.PATCH, 'PATCH', `/api/admin/plans/${id}`, body, { planId: id });
+  const failed = await change({ status: 'active' });
+  assert.equal(failed.status, 500);
+  assert.equal((await failed.json()).error.code, 'DATABASE_PERMISSION_DENIED');
+  assert.equal(model.snapshot().adminPlans[0].status, 'inactive');
+  applyWebGrants(acl, administrationSql);
+  const args = { productId: plan.product_id, templateVersionId: plan.template_version_id, name: 'New plan', description: '',
+    priceAmount: 1500, currency: 'CAD', billingInterval: 'month', deploymentProfileKey: 'standard-v1', features: [], limits: {}, templateConfiguration: {} };
+  for (const status of ['active', 'inactive', 'active']) {
+    const response = await change({ status });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).data.status, status);
+  }
+  const created = await invoke(planCreate.POST, 'POST', '/api/admin/plans', args);
+  assert.equal(created.status, 201, await created.clone().text());
+  const id = (await created.json()).data.id;
+  const updated = await change({ ...args, name: 'Renamed plan' }, id);
+  assert.equal(updated.status, 200, await updated.clone().text());
+  assert.equal((await updated.json()).data.name, 'Renamed plan');
+  assert.equal((await change({ status: 'active' }, 'absent')).status, 404);
+  assert.equal((await change({ status: 'invalid' })).status, 400);
+
+  const manual = await invoke(paymentAdmin.POST, 'POST', '/api/admin/payments', {
+    workspaceId: model.account.workspace.id, amount: 1500, currency: 'CAD', status: 'paid',
+    paidAt: Date.now(), paymentMethod: 'Bank', reference: 'synthetic', note: 'manual reconciliation',
+  });
+  assert.equal(manual.status, 201, await manual.clone().text());
+  assert.equal((await manual.json()).data.provider, 'manual');
+  model.account.user.isPlatformAdmin = false;
+  assert.equal((await change({ status: 'inactive' })).status, 403);
+  assert.match(renderToStaticMarkup(await auditRoutes(model).run(plansPage)), /Standard/);
+  const overdue = model.snapshot().subscriptions.find(row => row.status === 'past_due');
+  const paid = auditRoutes(model, overdue.workspace_id);
+  assert.match(renderToStaticMarkup(await paid.run(billingPage)), /续费并恢复/);
+  const order = await paid.open(overdue.id);
+  const event = paid.event(order);
+  assert.equal((await paid.deliver(event)).status, 200);
+  assert.equal((await paid.deliver(event)).status, 200);
+  assert.equal(model.snapshot().periodWrites.filter(row => row.subscriptionId === overdue.id).length, 1);
+  assert.equal(acl.some(row => row.grantee === webLogin && row.column === 'stripe_original_event_sha256'), false);
+  t.diagnostic('0029: SQLSTATE 42501; 0030: toggle 3, plan create/edit, manual payment and overdue renewal; duplicate term writes 0');
+});
+
+test('customer, template versions and manual subscriptions follow the formal admin API and scoped ACL', async () => {
+  const acl = adminGrants(false);
+  const model = fixture('ca-central-1', 'admincrud', 'test', { adminAcl: acl });
+  model.account.user.isPlatformAdmin = true;
+  const send = (route, path, input, params) => adminRequest(model, route, params ? 'PATCH' : 'POST', `/api/admin/${path}`, input, params);
+  async function check(response, status) {
+    assert.equal(response.status, status, await response.clone().text());
+    return response.json();
+  }
+  const customerInput = { name: 'Independent workspace', contactName: 'Fixture customer', contactEmail: 'customer@example.org' };
+  const templateInput = { productId: plan.product_id, name: 'Independent template', description: 'Synthetic', status: 'active' };
+  assert.equal((await check(await send(customerAdmin.POST, 'customers', customerInput), 500)).error.code, 'DATABASE_PERMISSION_DENIED');
+  assert.equal((await check(await send(templateAdmin.POST, 'templates', templateInput), 500)).error.code, 'DATABASE_PERMISSION_DENIED');
+  assert.equal(model.snapshot().administration.workspaces.length, 0);
+  applyWebGrants(acl, administrationSql);
+  const customer = (await check(await send(customerAdmin.POST, 'customers', customerInput), 201)).data;
+  assert.equal(customer.memberCount, 1);
+  assert.equal(model.snapshot().administration.workspace_members[0].user_id, customer.ownerId);
+  const customerRoute = `customers/${customer.id}`;
+  assert.equal((await check(await send(customerDetail.PATCH, customerRoute, { status: 'suspended' }, { customerId: customer.id }), 200)).data.status, 'suspended');
+  assert.equal((await check(await send(customerDetail.PATCH, customerRoute, { ...customerInput, name: 'Renamed workspace' }, { customerId: customer.id }), 200)).data.name, 'Renamed workspace');
+
+  const template = (await check(await send(templateAdmin.POST, 'templates', templateInput), 201)).data;
+  const templateRoute = `templates/${template.id}`;
+  assert.equal((await check(await send(templateDetail.PATCH, templateRoute, { ...templateInput, name: 'Renamed template' }, { templateId: template.id }), 200)).data.name, 'Renamed template');
+  const versionInput = { version: 1, configurationSchema: { fields: [] }, defaultConfiguration: {}, deploymentDriver: 'manual', deploymentWorkflowVersion: 'v1', status: 'draft' };
+  const versionResponse = await adminRequest(model, templateVersionAdmin.POST, 'POST', `/api/admin/${templateRoute}/versions`, versionInput, { templateId: template.id });
+  const version = (await check(versionResponse, 201)).data;
+  const versionRoute = `${templateRoute}/versions/${version.id}`;
+  const versionParams = { templateId: template.id, versionId: version.id };
+  const published = await send(templateVersionDetail.PATCH, versionRoute, { ...versionInput, status: 'published' }, versionParams);
+  assert.equal((await check(published, 200)).data.status, 'published');
+  const archived = await send(templateVersionDetail.PATCH, versionRoute, { status: 'archived' }, versionParams);
+  assert.equal((await check(archived, 200)).data.status, 'archived');
+  await check(await send(templateVersionDetail.PATCH, versionRoute, { status: 'archived' }, { ...versionParams, templateId: 'other_template' }), 404);
+
+  const now = Date.now();
+  const subscriptionInput = { workspaceId: customer.id, productId: plan.product_id, planId: plan.id, status: 'manual_pending',
+    currentPeriodStart: now, currentPeriodEnd: now + 30 * 86400_000, cancelAtPeriodEnd: false, instanceConfiguration: {} };
+  const insertGrants = acl.filter(row => row.grantee === webLogin && row.table === 'subscriptions' && row.operation === 'INSERT');
+  for (const grant of insertGrants) acl.splice(acl.indexOf(grant), 1);
+  assert.equal((await check(await send(subscriptionAdmin.POST, 'subscriptions', subscriptionInput), 500)).error.code, 'DATABASE_PERMISSION_DENIED');
+  acl.push(...insertGrants);
+  const created = (await check(await send(subscriptionAdmin.POST, 'subscriptions', subscriptionInput), 201)).data;
+  const subRoute = `subscriptions/${created.id}`, params = { subscriptionId: created.id };
+  for (const status of ['paused', 'active']) {
+    assert.equal((await check(await send(subscriptionDetail.PATCH, subRoute, { status }, params), 200)).data.status, status);
+  }
+  const updated = await send(subscriptionDetail.PATCH, subRoute, { ...subscriptionInput, currentPeriodEnd: now + 45 * 86400_000 }, params);
+  assert.equal((await check(updated, 200)).data.currentPeriodEnd, now + 45 * 86400_000);
+  assert.equal((await check(await send(subscriptionDetail.PATCH, subRoute, { ...subscriptionInput, workspaceId: 'other_workspace' }, params), 400)).error.code, 'WORKSPACE_CHANGE_NOT_ALLOWED');
+});
+
+test('0030 Web settlement and activation guards preserve accepted payments and forbid direct authority writes', async t => {
+  useStripeDouble(t);
+  const acl = adminGrants(true);
+  const webGuard = readWebGuard(administrationSql);
+  assert.deepEqual([webGuard.trigger, webGuard.invoker, webGuard.publicExecute], [true, true, false]);
+  const model = fixture('ca-central-1', 'aclfence', 'test', { adminAcl: acl, webGuard,
+    paymentSelect: [...PAYMENT_SELECT_SQL.matchAll(/"([a-z_]+)"/g)].map(match => match[1]).slice(0, -1) });
+  const route = auditRoutes(model);
+  const existing = model.snapshot().subscriptions.find(row => row.status === 'active');
+  const id = await route.open(existing.id);
+  const order = model.snapshot().orders.find(row => row.id === id);
+  const web = model.bindings.TECHLONG_SAAS_CONTROL_NATIVE_DB;
+  const raw = (sql, ...values) => web.prepare(sql).bind(...values).run();
+  assert.equal(effectivePrivilege(acl, webLogin, 'payment_records', 'UPDATE', 'status'), true);
+  await assert.rejects(raw('UPDATE payment_records SET status = ? WHERE id = ?', 'paid', order.payment_record_id), { code: '42501' });
+  await assert.rejects(raw('UPDATE users SET is_platform_admin = ? WHERE id = ?', 1, model.account.user.id), { code: '42501' });
+  await assert.rejects(raw('SELECT stripe_original_event_sha256 FROM public.payment_records WHERE id = ?', order.payment_record_id), { code: '42501' });
+  await assert.rejects(raw('SELECT public.complete_portable_stripe_purchase(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ...Array(11).fill(null)), { code: '42501' });
+  assert.equal((await route.deliver(route.event(id))).status, 200);
+  await assert.rejects(raw('UPDATE payment_records SET reference = ? WHERE id = ?', 'wrong-reference', order.payment_record_id), { code: '42501' });
+  assert.equal(model.snapshot().payments.find(row => row.id === order.payment_record_id).status, 'paid');
+  assert.equal(model.snapshot().periodWrites.length, 1);
+});
+
+test('0030 preserves credential registration and sessions and keeps instance activation behind approval', async () => {
+  const acl = adminGrants(true);
+  const model = fixture('ca-central-1', 'authadmin', 'test', { adminAcl: acl, webGuard: reviewedGuard });
+  model.account.user.isPlatformAdmin = true;
+  const route = auditRoutes(model);
+  const syntheticPassword = 'long synthetic password';
+  const registered = await route.run(() => registerAccount({ email: 'signup@example.org', name: 'Fixture signup',
+    workspaceName: 'Signup workspace', password: syntheticPassword }));
+  const login = await route.run(() => loginWithPassword('signup@example.org', syntheticPassword));
+  assert.equal(login.userId, registered.userId);
+  await route.run(() => deleteSession(login.session.token));
+  assert.equal(model.snapshot().administration.auth_sessions.length, 1);
+  await assert.rejects(route.run(() => loginWithPassword('signup@example.org', 'incorrect synthetic value')), { code: 'INVALID_CREDENTIALS' });
+
+  const customer = await adminRequest(model, customerAdmin.POST, 'POST', '/api/admin/customers', {
+    name: 'Invited enterprise', contactName: 'Invited owner', contactEmail: 'invited@example.org',
+  });
+  assert.equal(customer.status, 201, await customer.clone().text());
+  const { ownerId } = (await customer.json()).data;
+  const invitation = await route.run(() => createUserInvitation(ownerId, model.account.user.id));
+  const invited = await route.run(() => acceptInvitation({ token: invitation.token, email: 'invited@example.org',
+    name: 'Confirmed owner', password: syntheticPassword }));
+  assert.equal(invited.userId, ownerId);
+  assert.ok(model.snapshot().administration.auth_invitations.every(row => row.accepted_at !== null));
+  await assert.rejects(route.run(() => acceptInvitation({ token: invitation.token, email: 'invited@example.org',
+    name: 'Confirmed owner', password: syntheticPassword })), { code: 'INVITATION_INVALID' });
+
+  const subscription = model.snapshot().subscriptions.find(row => row.status === 'active');
+  const input = { subscriptionId: subscription.id, name: 'Pending app', slug: 'pending-app', tenantKey: 'pending_app',
+    status: 'pending', domain: 'pending.fixture.invalid', accessUrl: 'https://pending.fixture.invalid', sellerApkUrl: '' };
+  const posted = await adminRequest(model, instanceAdmin.POST, 'POST', '/api/admin/instances', input);
+  assert.equal(posted.status, 201, await posted.clone().text());
+  const { id } = (await posted.json()).data;
+  const patch = status => adminRequest(model, instanceDetail.PATCH, 'PATCH', `/api/admin/instances/${id}`, { status }, { instanceId: id });
+  assert.equal((await patch('suspended')).status, 200);
+  const blocked = await patch('active');
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).error.code, 'INSTANCE_ACTIVATION_REQUIRES_APPROVAL');
+  assert.equal(model.snapshot().instances[0].status, 'suspended');
+  assert.equal((await patch('pending')).status, 200);
+  assert.equal(model.snapshot().instances[0].status, 'pending');
+});
+
+test('past-due billing distinguishes an inactive plan, inactive product, and disabled Stripe', async () => {
+  for (const [label, planFields, stripe, expected] of [
+    ['inactiveplan', { status: 'inactive' }, 'true', '当前套餐已停用'],
+    ['inactiveproduct', { product_status: 'inactive' }, 'true', '该产品已停用'],
+    ['expiredtemplate', { template_version_status: 'archived' }, 'true', '模板版本不可用'],
+    ['disabledstripe', {}, 'false', '在线付款当前不可用'],
+  ]) {
+    const model = fixture('ca-central-1', label, 'test', { productPlan: { ...plan, ...planFields } });
+    model.bindings.TECHLONG_PLATFORM_STRIPE_ENABLED = stripe;
+    const overdue = model.snapshot().subscriptions.find(row => row.status === 'past_due');
+    const html = renderToStaticMarkup(await auditRoutes(model, overdue.workspace_id).run(billingPage));
+    assert.ok(html.includes(expected));
+    assert.doesNotMatch(html, /当前状态无需发起在线付款|续费并恢复/);
+  }
+});
 
 function sign(fixture, body, timestamp = Math.floor(Date.now() / 1000)) {
   const hmac = createHmac('sha256', fixture.environment.STRIPE_WEBHOOK_SECRET).update(`${timestamp}.${body}`).digest('hex');
@@ -743,7 +1225,7 @@ test('partial index keeps the first purchase unique and admits three renewals wi
   const scenarios = [['ca-central-1', 'newcan', 'new'], ['eu-west-1', 'newire', 'new'],
     ['ca-central-1', 'existing', 'open'], ['eu-west-1', 'overdue', 'past']];
   for (const [region, label, kind] of scenarios) {
-    const model = fixture(region, label);
+    const model = fixture(region, label, 'test', { webGuard: reviewedGuard });
     const workspace = kind === 'new' ? `wsp_${'a'.repeat(24)}` : kind === 'past' ? `${model.account.workspace.id}_past` : undefined;
     const routes = auditRoutes(model, workspace);
     const start = model.snapshot();
@@ -753,6 +1235,9 @@ test('partial index keeps the first purchase unique and admits three renewals wi
       const order = await routes.open();
       assert.equal((await routes.deliver(routes.event(order))).status, 200);
       subscription = model.snapshot().subscriptions.find(row => row.id === model.snapshot().orders[0].subscription_id);
+      const firstPurchase = model.snapshot();
+      assert.deepEqual(firstPurchase.entitlements.map(row => [row.current_subscription_id, row.app_instance_id, row.status]),
+        [[subscription.id, firstPurchase.instances[0].id, 'pending']], 'B13');
     }
     delete model.bindings.TECHLONG_FIRST_OPEN_ENVIRONMENT_JSON;
     const initialPeriod = subscription.current_period_end;
@@ -786,6 +1271,7 @@ test('partial index keeps the first purchase unique and admits three renewals wi
     }
     const result = model.snapshot();
     const first = kind === 'new' ? 1 : 0;
+    assert.deepEqual(result.entitlements, paid.entitlements, 'B14');
     assert.equal(result.orders.length, first + 3);
     assert.equal(result.payments.length, first + 3);
     assert.equal(result.subscriptions.length, start.subscriptions.length + first);
@@ -1039,7 +1525,9 @@ test('H14 a signed first-purchase replay leaves the suspended subscription and e
 
 test('audit legacy Node bindings render authorized first purchase', async t => {
   useStripeDouble(t);
-  const model = fixture('ca-central-1', 'legacy');
+  const fields = PAYMENT_SELECT_SQL.match(/^GRANT SELECT \(([^)]+)\) ON TABLE public\.payment_records /)[1];
+  const paymentSelect = fields.split(', ').map(name => JSON.parse(name));
+  const model = fixture('ca-central-1', 'legacy', 'test', { paymentSelect });
   model.setFulfillment();
   const bindings = model.bindings;
   const source = { ...model.environment,
@@ -1058,7 +1546,8 @@ test('audit legacy Node bindings render authorized first purchase', async t => {
   const { env: real } = await import('../ops/platform-hosting-v1/bindings.mjs');
   model.bindings = new Proxy({}, { get: (_, key) => key === 'TECHLONG_SAAS_CONTROL_NATIVE_DB' ||
     key === 'TECHLONG_SANDBOX_FIRST_PURCHASE_NATIVE_WEBHOOK_DB' ? bindings[key] : real[key] });
-  const scoped = auditRoutes(model, `wsp_${'b'.repeat(24)}`);
+  const scopedWorkspace = `wsp_${'b'.repeat(24)}`;
+  const scoped = auditRoutes(model, scopedWorkspace);
   const normal = auditRoutes(model);
   const render = (routes, page) => routes.run(async () => renderToStaticMarkup(await page()));
   const html = await render(scoped, plansPage);
@@ -1074,6 +1563,16 @@ test('audit legacy Node bindings render authorized first purchase', async t => {
   assert.equal(settled.status, 200, await settled.clone().text());
   assert.equal((await settled.json()).outcome, 'accepted');
   assert.equal(model.snapshot().jobs.length, 1);
+  const read = () => orderRead.GET(new Request(`${model.origin}/api/workspaces/${scopedWorkspace}/purchase-orders/${first}`),
+    { params: Promise.resolve({ workspaceId: scopedWorkspace, orderId: first }) });
+  assert.equal((await (await scoped.run(read)).json()).data.status, 'paid');
+  assert.match(await render(scoped, billingPage), /付款记录/);
+  assert.ok(model.counters.webPaymentReads >= 2);
+  const web = model.pool('techlong_platform_web_acceptance_v1');
+  for (const columns of ['*', 'stripe_original_event_sha256']) {
+    await assert.rejects(web.query(`SELECT ${columns} FROM public.payment_records WHERE id = $1`, ['pay_fixture']), { code: '42501' });
+  }
+  assert.match(model.snapshot().payments.find(row => row.stripe_original_event_sha256).stripe_original_event_sha256, /^[0-9a-f]{64}$/);
 
   for (const [name, independent, legacy, secret, allowed, renewal] of [
     ['new', 'true', undefined, source.STRIPE_SECRET_KEY, true, true],

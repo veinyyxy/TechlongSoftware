@@ -88,7 +88,7 @@ async function verifiedReceipt(captured, attempt, plan, config) {
     same(sql.environment?.rds, environment.rds) &&
     result.controlReceipt.migrationBinding?.databaseOid === sql.catalog?.databaseOid, 'CONTROL_INIT_SAVED_READBACK_MISMATCH')
   requireState(await bindControlReceipt({ receipt: result.controlReceipt, scope: plan.scope, target: readPermanentTarget(config.target),
-    environment, control: config.target.control }), 'CONTROL_INIT_READINESS_RECEIPT')
+    environment, control: config.target.control, requireAdminReadiness: plan.live.ledger.at(-1)?.filename.startsWith('0031_') }), 'CONTROL_INIT_READINESS_RECEIPT')
   return result.controlReceipt
 }
 
@@ -298,6 +298,29 @@ function validateJournal(journal, approval) {
     Array.isArray(journal.attempts) && journal.attempts.length <= 2, 'CONTROL_INIT_JOURNAL_SCOPE')
 }
 
+function cleanedControlAclRollback(plan, journal, target) {
+  validateJournal(journal, plan.approval)
+  const [primary, recovery] = journal.attempts
+  const failed = journal.finished
+  const environment = plan.live.handoff.foundation.environment
+  if (!primary?.captured || !recovery?.captured || !journal.unresolved || !same(plan.scope, target.scope) ||
+      environment.stackId !== target.stackIds.platform || environment.cellStackId !== target.stackIds.cell ||
+      failed?.approval !== plan.approval || failed.outcome !== 'CONTROL_INIT_DATABASE_RESULT_UNCONFIRMED' ||
+      failed.cleanupComplete !== true || failed.databaseReady !== false || failed.webDeploymentAllowed !== false || failed.pending?.length !== 0 ||
+      !journal.attempts.every(a => a.cleaned === true && a.run?.id && a.taskStopped === a.run.id && a.pending?.length === 0) ||
+      primary.run.id === recovery.run.id) return false
+  const first = validateCaptured(primary.captured, 0), second = validateCaptured(recovery.captured, 1)
+  const catalog = first['sql-plan']?.catalog
+  const failedStripeAcl = first.result?.code === 'CONTROL_STRIPE_SIGNED_EVENT_ACL' &&
+    Number.isInteger(catalog?.appliedStripe) && catalog.appliedStripe >= 0 && catalog.appliedStripe < 5
+  const failedAdminAcl = ['CONTROL_ADMIN_ACL_READBACK', 'CONTROL_ADMIN_ACL_GUARD', 'PLATFORM_ENTITLEMENT_SCOPE_DRIFT'].includes(first.result?.code) &&
+    catalog?.webAdminAclSha256 === null
+  return first['sql-intent']?.action === 'install-control-opening' && first.result?.ok === false &&
+    first.result.writes === 1 && catalog?.mode === 'verify' && (failedStripeAcl || failedAdminAcl) &&
+    same(first['sql-plan'], second['sql-plan']) && second.result?.ok === false &&
+    second.result.code === 'CONTROL_INIT_RECOVERY_READ_ONLY' && second.result.writes === 0
+}
+
 async function prepareWebRelease({ directory, config, target, plan, journal, readiness, request }) {
   const { scope } = target
   const { approval } = plan
@@ -430,11 +453,15 @@ export async function foundationInitMain(args) {
     const saved = await optional(join(directory, planFile))
     const previous = saved && checkPlan(saved)
     const journalFile = id => journalPath(directory, id)
+    let previousRolledBackApproval
     if (!apply && previous) {
       const unfinished = await optional(journalFile(previous.approval))
-      if (unfinished && (!unfinished.finished || unfinished.unresolved || unfinished.finished.cleanupComplete === false)) return {
-        ...unfinished.finished, ok: false, outcome: 'CONTROL_INIT_RESUME_REQUIRED', approval: previous.approval,
-        next: command(directory, profile, previous.approval) }
+      if (unfinished && (!unfinished.finished || unfinished.unresolved || unfinished.finished.cleanupComplete === false)) {
+        if (!cleanedControlAclRollback(previous, unfinished, target)) return {
+          ...unfinished.finished, ok: false, outcome: 'CONTROL_INIT_RESUME_REQUIRED', approval: previous.approval,
+          next: command(directory, profile, previous.approval) }
+        previousRolledBackApproval = previous.approval
+      }
     }
     const plan = apply && checkPlan(previous)
     requireState(!apply || (!approve || approve === plan.approval) && same(plan.execution, execution) &&
@@ -463,10 +490,11 @@ export async function foundationInitMain(args) {
       const body = { schema: initPlanSchema, id, scope, tableId: target.coordinationTableId, identity, execution, configSha256: hash(workConfig),
         packageSha256: hash(files), bootstrapSha256: digestBytes(bootstrap), orchestrationSha256: await orchestrationSha(),
         createdAt, validUntil: createdAt + validFor, live, ...(history && { historyVersion: history.manifest.version }),
+        ...(previousRolledBackApproval && { previousRolledBackApproval }),
         ...(runningStripe && { runningStripe }),
         databaseState: 'AWAITING_PRIVATE_READ_ONLY_CATALOG', maximumPrimaryTasks: 1, maximumReadOnlyRecoveryTasks: 1, cost: controlTaskCost(scope.region) }
       const savedPlan = { ...body, approval: hash(body) }
-      if (history) await archiveDeploymentMaterial(directory, join(directory, planFile))
+      if (history || previousRolledBackApproval) await archiveDeploymentMaterial(directory, join(directory, planFile))
       await replaceJson(join(directory, planFile), savedPlan)
       const sample = packControlInit(files, { config: workConfig, handoff: live.handoff, ledger: live.ledger, pins: live.pins, deadline: createdAt + timeout })
       const rows = transportRows(savedPlan, 0, sample.parts.length)

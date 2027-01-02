@@ -1,6 +1,10 @@
 # SaaS 租户首次开通总方案
 
-**当前检查点｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。原 249 项和新增 2 项全部通过。加拿大和爱尔兰的完整开通、续费及六组双 Web 竞争均有本轮原始回执。T4.3 正式数据库切换继续暂停。 [第 6.1 节](#platform-stripe-phase2-update-web-guard)
+**当前检查点｜已有 AWS SaaS 控制库无损增量升级至 0031，等待真实环境操作批准。** SaaS 平台后台管理数据库权限修正及数据库替身字段存在性保护已完成，全部离线验收及独立审核通过。 T4.2 已收尾，T4.3 正式切换继续暂停。 [第 6.1 节](#platform-admin-database-acl-review-fix-4)
+
+**历史验收｜`foundation:init` 0029 权限验收回滚已修复，离线验收通过。** 121 项通过。用户在本轮确认 0029 已上线。 [第 6.1 节](#platform-stripe-0029-web-acl)
+
+**历史验收｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。原 249 项和新增 2 项全部通过。加拿大和爱尔兰的完整开通、续费及六组双 Web 竞争均有本轮原始回执。T4.3 正式数据库切换继续暂停。 [第 6.1 节](#platform-stripe-phase2-update-web-guard)
 
 **当前检查点｜Stripe 第二阶段侧线程四项审核修正完成，联合离线验收通过，等待独立复核。** 249 项通过，A01–A20、S01–S32 和三组双环境联测通过。加拿大旧 Web 接管与已有订阅付款在同批完成。T4.3 正式数据库切换继续暂停。 [第 6.1 节](#platform-stripe-phase2-side-review)
 
@@ -173,6 +177,67 @@
 <a id="first-open-current"></a>
 
 ### 6.1 跟踪表：每次推进更新哪一行
+
+<a id="platform-admin-database-acl-review-fix-4"></a>
+#### 后台管理数据库权限字段存在性验收
+
+- **审核范围。** 用户确认第三轮 UPSERT 权限、C07 授权基线、权益唯一性和 B15 回读修正均已独立复核并核销。最后一项 P2 限八张受保护表的离线替身字段校验。T4.3 继续暂停。
+- **修复前实测。** 四条错误 SQL 各写入 1 行并提交 1 次，把 `updated_at` 从 1 改成 88。组合反例和独立 RETURNING 还返回了伪造的 `missing_column: null`。 [修复前 TAP](../outputs/platform-admin-database-acl-review-fix-4/before-fix.tap)
+- **修复。** 从 `db/postgres-schema.ts` 的实际列名绑定 INSERT、SET、WHERE、冲突目标、EXCLUDED 和 RETURNING。列存在性在权限检查、条件求值、匹配及写入之前确认。四条反例现均返回 `42703`，原行保持，提交 0、回滚 1。真实可空字段含未在行对象中显式存储的字段继续返回 NULL。 [定向 TAP](../outputs/platform-admin-database-acl-review-fix-4/check-protected-dml.tap) · [PostgreSQL 16 SQLSTATE](https://www.postgresql.org/docs/16/errcodes-appendix.html)
+- **完整离线复验通过。** 2027-01-02 00:32:37–01:02:09 UTC 同一批次。原 369 项按测试组、名称及次数全数匹配，新增 32 项，合计 401 次通过，400 个去重名称。失败、跳过及取消均为零。A01–A20、B01–B20、C01–C15、D01–D20 同批通过。TypeScript 通过，ESLint 零错误、12 条原有警告。2719 个源码、配置和测试摘要以及真实材料目录元数据前后一致。 [验收回执](../outputs/platform-admin-database-acl-review-fix-4/acceptance.json) · [逐名对照](../outputs/platform-admin-database-acl-review-fix-4/name-coverage.json)
+- **字段与业务对照。** 八张表共 111 个字段与正式 PostgreSQL SQL 定义一致，七张有可空列的表验证合法 NULL。四条反例修复后无写入提交，D20 验证事务中先前写入一并回滚。C07 核对 310 项实际授权及八组变异，C08 十三组变异通过。加拿大与爱尔兰每套联测各三笔开通、三次原子激活与独立回读，支付链各三次续费与延期。B15 共 18 次正常回读及 120 项故障拒绝。加拿大历史订阅付款入账一次，重复回调未新增入账或开通。 [字段专项](../outputs/platform-admin-database-acl-review-fix-4/field-existence-coverage.json) · [完整证据](../outputs/platform-admin-database-acl-review-fix-4/verification.md)
+- **第四轮最终独立审核通过。** 用户确认侧线程独立执行 `node --experimental-transform-types --test tests/platform-admin-acl-second-review.test.mjs`，81 项通过，失败、跳过、取消均为零。另确认四条反例均为 `42703`，非法提交 0、回滚 4，时间戳保持 1，八张表额外 24 次错误字段检查被拒绝。正式字段定义、310 项授权与 C07/C08、A01–D20 及双环境业务证据通过核对。81 项及额外反例作为独立审核结果单列，主线程计数为 401。当前工作区 2719 项摘要逐项复核一致。 [独立审核登记与核销表](../outputs/platform-admin-database-acl-review-fix-4/verification.md#第四轮最终独立审核登记)
+- **开发及离线验收结案。** SaaS 平台后台管理数据库权限修正及数据库替身字段存在性保护已完成，全部离线验收及独立审核通过。 本轮实际 AWS、Stripe、数据库、GitHub、镜像和部署操作均为零。实际迁移账本、临时资源状态及协调锁须在获批后回读。合成验收会话及内部验收套餐继续单列。
+- **现场前置准备。** 本地材料目录清册确认存在 `target.json`、`deploy-control.json`、控制准备/就绪回执、原初始化计划和 journals、发布回执、`history/` 及 `evidence/`。只根据文件名核对材料存在性。实际绑定、账本和锁的现状仍待获批回读。现场手册集中列出命令、按实际版本处理、临时资源核销、Web 另行发布及批准预算。
+- **唯一继续点。** 已有 AWS SaaS 控制库无损增量升级至 0031，等待真实环境操作批准。 从匹配的 `deploy-control.json` 启动新的 `foundation:init` 元数据预览。兼容迁移与 T4.3 正式切换互相独立。 [命令、状态和授权范围](saas-platform-aws-deploy-and-delete.md#existing-control-upgrade-0031)
+
+<a id="platform-admin-database-acl-review-fix-3"></a>
+#### 后台管理数据库权限第三轮独立审核
+
+- **审核范围。** UPSERT 的空值条件遗漏后续读取字段、C07 缺少 0026 的授权、权益替身及 B15 未检查完整记录集合。本轮先复现，再修正替身和回归，保留第二轮及以前的历史回执和迁移。T4.3 继续暂停。
+- **修复前。** 撤销 `status` 的 SELECT，单独状态条件返回 `42501`，两个带 `OR` 的空值条件分别错误地影响 1 行和 0 行。撤销两个索引推断列之一后仍写入 1 行。C07 原基线缺少 0026 的付款快照 INSERT。重复权益写入 1 行后，同一范围有 2 行，原 B15 仍通过。 [DML 和 B15 原始 TAP](../outputs/platform-admin-database-acl-review-fix-3/before-fix.tap) · [原权限基线 TAP](../outputs/platform-admin-database-acl-review-fix-3/before-c07-isolated.tap)
+- **实现。** 复合条件按括号和 AND／OR 优先级解析，表达式、索引推断列和 RETURNING 的读取权限在行匹配前确认。C07 从 `INSTALL_SQL` 和 0025–0031 的正式顺序复算，对照 `foundation:init` 成功初始化的目录及同一就绪回执。权益替身按整句最终状态检查主键及两个唯一索引，B15 用独立连接分别确认工作区与产品范围、非空实例的匹配数量。 [PostgreSQL 16 INSERT 权限](https://www.postgresql.org/docs/16/sql-insert.html)
+- **验收通过。** 2027-01-01 20:47:32–21:17:34 UTC 一次完整运行，原 349 项按名称和出现次数全数通过，新增 20 项。合计 369 项通过，368 个去重名称，失败、跳过、取消均为零。A01–A20、B01–B20、C01–C15 复验通过。TypeScript 通过，ESLint 为零错误、12 条原有警告。2719 份源码、配置和测试摘要、两份历史迁移及真实材料目录元数据前后一致。 [完整回执](../outputs/platform-admin-database-acl-review-fix-3/acceptance.json) · [逐名对照](../outputs/platform-admin-database-acl-review-fix-3/name-coverage.json)
+- **权限、唯一性和双环境。** 复合条件缺权限时返回 `42501`，未提交非法写入。C07 正向目录共 310 项授权，缺项和多余项均为零，八种权限及 C08 十三种触发器变异均被拒绝。权益三项唯一键冲突返回 `23505`。加拿大与爱尔兰每套联测各完成三笔开通、三次激活与独立回读和三次续费。两组联合及独立链路中，B15 合计 18 次正常回读及 120 项故障拒绝。加拿大历史订阅入账一次，重复回调无新增开通。 [证据及复验对照](../outputs/platform-admin-database-acl-review-fix-3/verification.md)
+- **唯一下一步。** 侧线程独立复核本轮源码及证据。真实 AWS、Stripe、数据库、GitHub、镜像和部署操作均为零。先前单列的合成验收会话、协调锁和内部验收套餐继续单独登记。
+
+<a id="platform-admin-database-acl-review-fix-2"></a>
+#### 后台管理数据库权限第二轮独立审核
+
+- **检查点。** 三张支付表的模拟写入覆盖了原始状态值，UPSERT 遗漏冲突更新权限，B15 使用付款快照，A17、A18、C07、C08 的反例需要补齐。原 295 项验收单独保留。本轮采用最终工作区完整离线重跑。T4.3 继续暂停。
+- **修复前证据。** 三张支付表的非法 INSERT 各写入 1 行，原状态分别被改成 `pending`、`creating`、`draft`。撤去权益目标列的 UPDATE 权限后，原替身仍将订阅关联清空。 [修复前 TAP](../outputs/platform-admin-database-acl-review-fix-2/before-fix.tap)
+- **实现。** 八张受保护表在模拟写入入口提取实际列、OLD 和 NEW，语句权限与触发器先于写入执行。UPSERT 在匹配冲突前核对完整语句权限。独立连接从提交后的原付款及激活共享状态读取权益。保留原 0030、0031 及正式发布门禁。 [实现与证据索引](../outputs/platform-admin-database-acl-review-fix-2/verification.md)
+- **最终离线复验。** 同一最终工作区统一重跑原 295 项并按名称与出现次数核对，新增 54 项。总计 349 次通过，348 个去重测试名称，失败、跳过及取消为零。A01–A20、B01–B20、C01–C15 复验通过。TypeScript 通过，ESLint 零错误、12 条警告。2649 份源码及测试摘要前后一致，真实部署材料目录元数据一致。 [命令与回执](../outputs/platform-admin-database-acl-review-fix-2/acceptance.json) · [原测试及新增名称对照](../outputs/platform-admin-database-acl-review-fix-2/name-coverage.json)
+- **写入与回读。** 三张支付表原非法直接写入及缺权 UPSERT 返回 `42501`，非法提交为零。A17 分别验证应用及数据库拒绝，A18 使用普通用户会话验证后台越权。C07 真实权限定义由 310 项变为 309 项时拒绝原回执，8 项授权和 13 项触发器变异在正式入口全部阻断。加拿大、爱尔兰各完成三笔开通、三次激活及权益独立回读和三次续费，续费期间新增开通及 Web 发布均为零。联合及独立场景合计 18 次 B15 成功回读、66 项故障注入被拒。 [表级与行级保护](../outputs/platform-admin-database-acl-review-fix-2/guard-coverage.json) · [UPSERT](../outputs/platform-admin-database-acl-review-fix-2/upsert-permission-coverage.json) · [B15](../outputs/platform-admin-database-acl-review-fix-2/entitlement-readback.json) · [C07/C08 TAP](../outputs/platform-admin-database-acl-review-fix-2/final-contract-drift.tap)
+- **唯一下一步。** 侧线程独立复核本轮代码和证据。真实 AWS、Stripe、数据库、GitHub、镜像发布及部署操作均为零。合成验收会话、可能遗留的协调锁与客户可见的内部验收套餐仍单独登记。T4.3 继续暂停。
+
+<a id="platform-admin-database-acl-review-fix"></a>
+#### 后台管理数据库权限独立审核修正
+
+- **独立审核。** 0030 对管理员凭据更新使用了普通注册条件，现有替身未模拟该更新触发器。权益缺少当前订阅归属检查，Web 发布也未绑定后台权限契约。此前 288 项结果作为历史保留。T4.3 继续暂停。
+- **修复前复现。** 原 0030 管理员正确和错误密码均返回 HTTP 500，SQLSTATE `42501`，会话及错误计数均为零。旧替身略过凭据更新保护时返回 200 和 401。原 0030 允许提交一条跨工作区的订阅关联。在本地重放旧发布核对逻辑后，仅含 0029 的历史回执可以生成 Web 计划。 [登录](../outputs/platform-admin-database-acl-review-fix/before-login.tap) · [权益](../outputs/platform-admin-database-acl-review-fix/before-entitlement.tap) · [发布](../outputs/platform-admin-database-acl-review-fix/before-web-replay.tap)
+- **兼容迁移。** 保留 0030 字节和校验和，追加 0031，以兼容本地授权范围之外无法核实是否已应用 0030 的环境。允许 Web 更新失败计数、锁定时间和更新时间，注册及邀请仍校验普通用户身份。新增全角色权益触发器，校验当前订阅、关联实例及历史订阅各自的工作区和产品，保持合法的历史实例与续费关系。已有不一致权益阻断并保留原数据。 [0031](../db/postgres-migrations/0031_platform_web_administration_review.sql)
+- **发布核对。** 控制库独立回读核对有效表和列级权限、触发器、函数及账本。新版 Web 配置与发布 CLI 核对当前权限摘要、环境和固定角色绑定。历史资源清册、原发布验收恢复与删除预览继续读取历史证据。 [部署操作](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+- **离线结果。** A01–A20、B01–B20、C01–C15 逐项通过。管理员正常登录、错误计数、锁定和到期恢复通过。跨工作区或产品、冲突更新及错误回执的越权写入均为零。从 0029 升级追加 0030、0031，原 0030 库仅追加 0031，同版重复执行的数据库迁移写入为零。加拿大和爱尔兰各完成三户开通及三次续费延期。续费新增实例、开通子进程和 Web 发布均为零。加拿大原订阅入账 1 次，重复回调未重复入账。 [逐项记录](../outputs/platform-admin-database-acl-review-fix/verification.md) · [双环境 TAP](../outputs/platform-admin-database-acl-review-fix/recheck-joint.tap)
+- **证据完整性。** 原 288 项逐名通过，合计 295 次通过，294 个去重测试名称。失败、跳过和取消均为零，TypeScript 通过，ESLint 零错误、12 条警告。旧索引测试的合成账本改为按版本截取，受影响的 13 个组重跑，其他组的实现和测试摘要一致。两次验收内各有 2605 份文件摘要前后一致，实际部署材料目录元数据一致。测试使用真实本机进程、HTTP、密码散列和 TLS，云、支付、数据库及外部连接使用替身。 [汇总和命令](../outputs/platform-admin-database-acl-review-fix/acceptance.json) · [测试名称对照](../outputs/platform-admin-database-acl-review-fix/name-coverage.json) · [最终源码摘要](../outputs/platform-admin-database-acl-review-fix/recheck-after.sha256)
+- **唯一下一步。** 独立复核本轮四项修正及证据。真实 AWS、Stripe、数据库、ECR 发布和部署操作均为零。合成验收会话及可能遗留的协调锁、客户套餐列表中的内部验收套餐继续单独登记。真实迁移和发布待独立复核后另行批准，T4.3 继续暂停。 [现场操作顺序](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
+<a id="platform-admin-database-acl"></a>
+#### 后台管理数据库权限完整性修复与离线验收
+
+- **现场结果。** 用户确认 Stripe Web 已部署且 ECS 新任务健康。管理员启用套餐失败。RDS 16.14 对 Web 运行角色的 `plans.status` 和 `plans.updated_at` 更新权限只读结果均为 false。现有 0029 历史迁移和签名摘要保护为本次修复基线。
+- **实现。** 0030 为后台和客户现有入口补齐列级授权，订单改为 25 列读取，保留 0029 付款签名摘要保护。权限和保护触发器在写入事务、提交后独立连接分别核对。工作区、邀请和手工实例相关保护随迁移安装。数据库权限错误保留 SQLSTATE `42501`，只记录脱敏错误码，账单提示区分产品、套餐、模板和支付配置。 [逐项权限审核](../outputs/platform-admin-database-acl/audit.md) · [0030](../db/postgres-migrations/0030_platform_web_administration.sql)
+- **正式入口回归。** 修复前套餐启用返回 `INTERNAL_ERROR`，SQLSTATE `42501`。0030 后正式 API 启用、停用、再次启用均成功。套餐、客户、模板、订阅、付款、注册与邀请、新实例和状态查询通过。旧 0029 库的 0030 注入失败提交 0 次，恢复后提交 1 次，确认回包丢失后独立回读，重跑新增权限写入为 0。原用户、订单、付款、角色和历史账本保持。 [修复前 TAP](../outputs/platform-admin-database-acl/before.tap) · [正式入口 TAP](../outputs/platform-admin-database-acl/verified-control.tap)
+- **最终离线结果。** 288 项通过，失败、跳过和取消均为零。保留初批的测试加载器错误与本机租户进程超时，补齐真实错误模块绑定后支付回归 113 项通过，隔离重跑零订单双环境用例通过。加拿大和爱尔兰每环境开通三户，联合场景各续费三次，续费新增开通及平台发布均为零。模拟 AWS、Stripe、数据库，使用真实本机进程、HTTP 和 TLS。真实材料元数据未变，历史迁移未改，真实 AWS、Stripe、数据库及部署操作均为零。 [验收回执](../outputs/platform-admin-database-acl/acceptance.json) · [双环境 TAP](../outputs/platform-admin-database-acl/verified-joint.tap)
+- **唯一下一步。** 独立审核后再另行批准真实 `foundation:init` 预览和执行。套餐启停可在数据库升级后使用现有 Web，完整界面和错误诊断需发布新版 Web。T4.3 保持暂停。 [部署顺序](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
+<a id="platform-stripe-0029-web-acl"></a>
+#### 第二阶段 · 0029 权限验收回滚修复
+
+- **现场回查。** 用户确认 Sandbox `techlong_control` 两份 Stripe Secret 已准备。首任务返回 `CONTROL_STRIPE_SIGNED_EVENT_ACL`，只读恢复返回 `CONTROL_INIT_RECOVERY_READ_ONLY`，写入为零。两次临时任务均清理，数据库及 Web 发布未就绪。实库迁移账本、付款函数及签名摘要新列均未落库。旧 Web 角色的整表 `SELECT` 由 `techlongadmin` 直接授予，且无转授权。 [本地正式入口复现](../outputs/platform-stripe-0029-web-acl/before.tap)
+- **实现。** 全新初始化仅授予 Web 付款表 17 项列级 `SELECT`。已有库在同一事务内核对表所有者、角色归属及授权来源，锁住付款表并转换这项已确认的旧授权，然后执行缺失迁移与独立验收。保留既有列级写入、Webhook 摘要权限、函数执行检查和历史迁移。已清理且符合本次回滚证据的旧计划归档后生成新的预览。 [部署操作](saas-platform-aws-deploy-and-delete.md)
+- **离线回归。** 正式 `foundation:init` 从旧权限升级后提交 1 次，0029 入账，独立回读就绪。注入权限验收失败后回滚 1 次、提交 0 次，数据库状态恢复到事务前。6 项授权漂移在首次 SQL 写入前拒绝。同一成功批准重跑的新增 SQL 写入和临时任务均为零。账单、订单页和 Stripe 回调验证通过。 [初始化 TAP](../outputs/platform-stripe-0029-web-acl/verified-control-init.tap) · [Stripe TAP](../outputs/platform-stripe-0029-web-acl/verified-stripe-independent.tap)
+- **最终验收与继续点。** 121 项通过，失败、跳过和取消均为零。ESLint 零错误、11 条既有警告。2642 份源码和测试文件摘要前后一致，真实部署目录元数据一致，历史迁移无改动。真实 AWS、Stripe、RDS 和发布操作均为零。下一步待授权后生成新的 `foundation:init` 预览，并按新摘要单独批准执行。控制库通过独立回读后才生成 Web 发布预览。T4.3 保持暂停。 [验收索引](../outputs/platform-stripe-0029-web-acl/verification.md) · [实际命令和结果](../outputs/platform-stripe-0029-web-acl/verified-runs.json)
 
 <a id="platform-stripe-phase2-update-web-guard"></a>
 #### 第二阶段 · 全部离线验收及独立审核通过

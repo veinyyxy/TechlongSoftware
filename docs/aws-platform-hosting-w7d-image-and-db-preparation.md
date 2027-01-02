@@ -1,5 +1,13 @@
 # W7d：可追溯镜像、独立 ECR 身份及数据库权限准备
 
+现行 RDS 后台授权从正式 `foundation:init` 追加迁移 0030、0031 并独立回读。0031 保留 Web 运行角色的列级授权，允许符合登录流程的计数、锁定和时间字段更新，继续保护敏感凭据字段。工作区权益的表级保护覆盖包括 Stripe Webhook 在内的各写入身份。下文的 Neon 元数据清单和验收角色范围保留作历史追溯。 [现行修正与证据](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix)
+
+第二轮复验使用正式授权检查八张表的模拟写入，UPSERT 在行匹配前核对完整语句权限。管理员邀请、普通用户提权、权限契约及目录漂移均有独立反例。 [第二轮证据](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-2)
+
+第三轮离线复验按 `INSTALL_SQL`、0025–0029、0030–0031 的生效顺序核对 Web 角色授权，并以通过控制库目录回读及 Web 发布校验的同一回执作为变异基线。复合谓词和唯一索引回归覆盖行匹配前的 SELECT 权限检查、整句写入回滚及激活后新连接对重复权益的拒绝。 [第三轮证据](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-3)
+
+最后一项 P2 已补齐八张受保护表的替身字段绑定。整表 SELECT 不改变字段目录，未知字段、缺权限、合法 NULL 分别得到 `42703`、`42501` 和实际 NULL。401 项离线复验通过，用户已确认最终独立审核通过。历史迁移及授权继续使用原校验和。尚待批准已有 AWS 控制库升级至 0031。 [最终审核证据](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-4) · [现行现场步骤](saas-platform-aws-deploy-and-delete.md#existing-control-upgrade-0031)
+
 后续执行结果：本页准备完成后用户批准清单717984e9，唯一一次CreateStack已提交但因IAM principal格式错误而部分失败；仓库与未附加boundary存在，发布角色不存在。**不可重放原清单或将下文Absent快照当作现状。** 见[实际失败与独立核验](aws-platform-hosting-w7d-foundation-partial-result.md)。
 
 2026-10-21；沿用[W7c两小时受控验收](aws-platform-hosting-w7c-two-hour-https.md)。本阶段只准备工程和只读材料，不批准/执行 ECR 创建或发布、IAM/数据库授权、Secret 供给、平台部署或清理。`executionReady=false`，两小时运行窗口尚未开始。

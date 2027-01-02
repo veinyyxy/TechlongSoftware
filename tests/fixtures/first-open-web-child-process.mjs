@@ -151,6 +151,9 @@ async function runSection8Child(executionId, ask, runPortableFirstOpenFixture, r
         return persisted.dispatchAck;
       },
       async onExecutionEvent(event) { assert.equal(await ask('portableExecutionEvent', childIdentity, event), true); },
+      ...(deployed.independentStripe && { async onControlActivationCommit(binding) {
+        assert.equal(await ask('portableControlActivationCommit', childIdentity, binding), true);
+      } }),
       claimLease: scope => ask('portableClaimLease', childIdentity, scope),
       ...(isolation?.retainEndpoints && { surviving: {
         start: spec => ask('portableTenantEndpointStart', childIdentity, spec),
@@ -214,6 +217,9 @@ async function child(executionId, ask) {
         return runPortableFirstOpenFixture({ region: portableRegion, executionId, signal, ...(paidOrder && { paidOrder }),
           ...(persisted && { approvalSnapshot: persisted.snapshot, dispatchAck: persisted.dispatchAck,
             async onExecutionEvent(event) { assert.equal(await ask('portableExecutionEvent', identity, event), true); } }),
+          ...(deployed?.independentStripe && { async onControlActivationCommit(binding) {
+            assert.equal(await ask('portableControlActivationCommit', identity, binding), true);
+          } }),
           ...(deployed && { environment: deployedEnvironment, platformDigest: deployed.imageDigest,
             publicSubnets: installed.cell.publicSubnetIds, mediaRoleBoundaryArn: installed.mediaRoleBoundaryArn,
             tenantExecutionRoleBoundaryArn: installed.tenantExecutionRoleBoundaryArn,

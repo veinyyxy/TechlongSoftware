@@ -7,10 +7,10 @@ import { reconcileControlInit } from './prepare-foundation-init.mjs'
 import { assertIncrementalTarget, deploymentHistoryStatus, preserveDeployment, recordVerifiedDeployment } from './deployment-history.mjs'
 import { dirname } from 'node:path'
 
-async function createDeploymentAdapter({ config, scope, request, transport }) {
+async function createDeploymentAdapter({ config, scope, request, transport, historicalAcceptance, approvedDetails }) {
   const { createPermanentCloud } = await import('./permanent-cloud.mjs')
   const {
-    bindControlReceipt, validateControlReceiptTarget, verifyControlSecretPins, verifyPlatformWebsite, verifyStripeDrainingPayments,
+    bindControlReceipt, requireWebAdminReadiness, validateControlReceiptTarget, verifyControlSecretPins, verifyPlatformWebsite, verifyStripeDrainingPayments,
   } = await import('./permanent-acceptance.mjs')
   const target = config.target && readPermanentTarget(config.target)
   requireState(target || transport, 'LEGACY_PLATFORM_DEPLOYMENT_HISTORICAL_ONLY')
@@ -18,6 +18,8 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
   const inputs = target ? { network: target.network, databases: target.rds, roles: target.roles,
     ...targetReleaseInputs(config.target, target) } : config.inputs
   if (target) validateControlReceiptTarget(config.controlReceipt, target, inputs.control)
+  const requireAdminReadiness = Boolean(target && inputs.release && !historicalAcceptance && (!approvedDetails || approvedDetails.web))
+  if (requireAdminReadiness && config.controlReceipt) await requireWebAdminReadiness(config.controlReceipt, target)
   const initialization = config.controlReceipt?.initialization
   requireState(!initialization || initialization.webDeploymentAllowed === true, 'CONTROL_INIT_WEB_DEPLOYMENT_BLOCKED')
   const managed = target && checkManagedControlPreparation(config, target)
@@ -36,7 +38,7 @@ async function createDeploymentAdapter({ config, scope, request, transport }) {
     ...cloud,
     identity: () => readAwsIdentity(request),
     bindControl: async environment => {
-      const args = { receipt: config.controlReceipt, scope, environment, control: inputs.control, target }
+      const args = { receipt: config.controlReceipt, scope, environment, control: inputs.control, target, requireAdminReadiness }
       const binding = await bindControlReceipt(args)
       if (binding) await verifyControlSecretPins({ request, scope, control: args.control, target, enableOpening: Boolean(target?.firstOpen) })
       return binding
@@ -302,7 +304,7 @@ export function permanentDeployMain(argv = process.argv.slice(2)) {
   const recovery = argv[0] === 'recover-acceptance'
   return runPlatformCli({
     operation: 'deploy', argv: recovery ? ['apply', ...argv.slice(1)] : argv,
-    createAdapter: createDeploymentAdapter, plan: planDeployment, apply: applyDeployment,
+    createAdapter: args => createDeploymentAdapter({ ...args, historicalAcceptance: recovery }), plan: planDeployment, apply: applyDeployment,
     ...(recovery && { recoverAcceptance: resumeAcceptance }),
     lockMaterials: async (config, directory) => {
       if (!config.controlPreparation) return

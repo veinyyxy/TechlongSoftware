@@ -314,6 +314,22 @@ $InitApproval = Read-Host 'Approved foundation:init digest'
 npm.cmd run foundation:init -- "$Materials" --profile "$Profile" --apply --approve "$InitApproval"
 ```
 
+**0029 权限验收失败后的重新预览。** 已有环境的 Stripe Secret、`deploy-control.json` 和目标仍然有效时，从上面命令块的 `foundation:init` 预览开始。工具会核对原批次、两次任务回执及清理状态。若原任务在 `CONTROL_STRIPE_SIGNED_EVENT_ACL` 失败，恢复任务以 `CONTROL_INIT_RECOVERY_READ_ONLY` 确认写入为零，且两次任务均已清理，工具归档原计划并返回新的 `approval` 和 `plan.previousRolledBackApproval`。用新的摘要确认本次执行。保留原计划的历史副本、原 journal 和回执。其他结果未确认的批次仍返回 `CONTROL_INIT_RESUME_REQUIRED`。
+
+获批执行在同一数据库事务内转换已核实的旧版 Web 整表 `SELECT`，授予账单和订单所需的 17 项列级 `SELECT`，再执行缺失迁移及权限验收。`CONTROL_WEB_PAYMENT_ACL_DRIFT` 表示付款表归属、Web 授权来源、角色成员关系或列级授权与预期不符。先核对实际权限来源。等待 `CONTROL_READY_INDEPENDENTLY_VERIFIED` 和 `webDeploymentAllowed: true`，再运行下面的 Web 配置生成与发布预览。Web 发布使用自己的计划和批准摘要。
+
+**已部署环境追加后台权限及审核修正。** 获得现场授权后用现有材料和 Profile。从 0029 追加 0030 和 0031，已有原 0030 的环境仅追加 0031。`deploy-control.json`、RDS 绑定、运行角色及固定 Secret 版本均适用时，直接从上方的 `foundation:init` 预览开始。核对新增迁移、实际栈和数据库后，使用本次 `approval` 执行。保留历史审批、业务数据和运行角色密码。
+
+继续生成 Web 配置前，在 `control-readiness.json` 核对 `initialization.webDeploymentAllowed` 为 `true`，`evidence.controlLedgerVersion` 为 `0031_platform_web_administration_review.sql`，以及 `evidence.webAdminAclSha256` 和 `evidence.controlLedgerSha256` 均存在。工具会按当前授权、保护触发器、函数、迁移账本及目标绑定重新核对摘要。`PLATFORM_PERMANENT_CONTROL_ADMIN_ACL_READINESS` 表示权限或账本证据不适用于本次发布。保留原计划和回执，按下节的状态表区分已完成、回滚和待独立回读，再生成 Web 配置和计划。 [0031 现场流程](#existing-control-upgrade-0031)
+
+控制库初始化核对数据库目录中的有效权限和触发器，Web 配置及发布预览核对回执与当前权限契约的匹配。第二轮离线复验覆盖八张受保护表的实际写入，以及权益 UPSERT 的 INSERT、UPDATE、表达式读取和冲突更新两阶段。租户激活后在新连接联合回读权益、订阅、实例、作业和激活完成记录。业务开通由已激活的实例确认，首购权益状态沿用原流程。 [第二轮验收](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-2)
+
+第三轮离线回归以 `foundation:init` 的成功目录和就绪回执作为 C07/C08 对照，保留 0026 的付款快照列授权。权益写入替身在行匹配前核对 UPSERT 的完整条件及冲突目标读取权限，并按主键、工作区与产品组合、非空实例检查唯一性。激活后的 B15 独立回读核对两个范围内的完整权益集合，额外记录即使缺少关联对象也会触发失败。369 项离线验收通过，该轮问题已核销。 [第三轮验收与证据](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-3)
+
+最后一项 P2 复用正式 PostgreSQL 列定义，在权限与执行前拒绝不存在的字段，同时保留缺权限拒绝及合法 NULL。主线程原 369 项和新增 32 项全部通过，用户确认侧线程最终独立审核通过。实际 AWS 控制库升级须另行批准。 [字段专项与审核结案](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-4)
+
+`foundation:init` 将迁移和核验代码打包给临时工作程序，可使用已确认的 Web 镜像。应用修订随独立核验的固定镜像发布。过期验收会话、实际协调锁以及内部验收套餐分别按下节判断。 [0031 现场流程](#existing-control-upgrade-0031)
+
 用准备就绪的固定 ECR 镜像、控制库回执和两项 Secret 固定版本发布 Web。命令返回实际的配置、计划路径和预览摘要。已有同范围文件时，工具自动为不同内容分配新路径。`foundation:stripe-status` 支持附加 `--json`，输出已部署 Web、固定版本和控制库回执状态。Stripe API、真实投递及当前数据库状态分别标示为 `NOT_TESTED`，可用性待现场验证。
 
 ```powershell
@@ -329,6 +345,253 @@ $WebApproval = Read-Host 'Approved Web deployment digest'
 node --experimental-strip-types "$Ops/deploy.mjs" apply --config "$WebConfig" --profile "$Profile" --plan "$WebPlan" --approve "$WebApproval" --evidence "$Evidence"
 npm.cmd run foundation:stripe-status -- "$Materials" --profile "$Profile"
 ```
+
+<a id="existing-control-upgrade-0031"></a>
+
+#### 已有 SaaS 平台控制库增量升级至 0031
+
+Sandbox 本次目标是加拿大中部的 `techlong_control` 及 `console.sandbox.techlong.cloud`。实际账本、身份和资源归属以获准后的回读为准。离线验收及独立审核已结案，现场升级待批。T4.2 已收尾，T4.3 正式切换继续暂停。
+
+| 交付范围 | 执行路径 |
+|---|---|
+| 仅升级数据库权限 | 沿用匹配的 `mode=update`、平台和 Cell 栈物理 ID、`deploy-control.json`、控制准备及旧就绪证据。直接 `foundation:init` 预览与获批执行。已有可用固定 ECR 镜像可承载迁移。跳过 `foundation:prepare`、`foundation:control`、`foundation:config`、Git 提交和 Web 发布 |
+| 只发布应用代码 | 先确认现场已经达到 0031 且有同范围、同账本、同权限契约的就绪回执。核验包含应用修复的提交和 ECR 镜像，补读发布回执，离线生成 Web 配置，单独预览和发布。已有有效回执且目录状态正常时复用数据库就绪证据 |
+| 数据库和应用都升级 | 先令控制库通过 0031 独立回读，再按照另批批准发布应用镜像及 Web。已有包含精确批准提交和本轮代码的镜像时，复用其固定摘要，省去重复构建和推送 |
+
+现有 `foundation:prepare` 管理共享基础资源、Stripe 材料及相应权限。现有 `foundation:control` 生成 `deploy-control.json`，核对托管控制库、固定 Secret 版本、原基础设施证据和本地版本。仅当这些前置材料缺失、实际绑定漂移或获批范围包含变更时，才重回对应入口单独预览。缺少历史证据时先找回原批准材料。单独运行 `foundation:config` 不能补造控制准备证据。 [基础准备](../ops/platform-hosting-deploy-v1/prepare-foundation.mjs) · [控制准备](../ops/platform-hosting-deploy-v1/prepare-foundation-control.mjs) · [现有目标核对](../ops/platform-hosting-deploy-v1/control-init-cloud.mjs)
+
+##### 1. 本地预检
+
+在 Windows PowerShell 从仓库根目录执行。以下命令只读取本地版本、迁移文件、材料文件名及历史清单。迁移哈希不符、关键文件缺失、历史清单绑定不唯一时，停在这里。目录名称存在仅证明材料存在，云端绑定仍由预览核对。可安全重复。
+
+```powershell
+Set-Location -LiteralPath 'E:\NodejsProject\TechlongSoftware'
+$Materials = 'E:\NodejsProject\TechlongSoftware\aws_deploy_materials'
+$Ops = Join-Path $PWD.Path 'ops\platform-hosting-deploy-v1'
+$Profile = 'techlong-sandbox-user'
+$Region = 'ca-central-1'
+$Account = '402010193138'
+$Repository = 'techlong-sandbox-platform-web'
+$PlatformUrl = 'https://console.sandbox.techlong.cloud'
+
+node --version
+git rev-parse HEAD
+git status --short
+$MigrationHashes = @{
+  '0030_platform_web_administration.sql' = 'c5d9db8ec5e2aba364f3a2f08ffdfc198eb8f20fff43d526212e68b121a86e2e'
+  '0031_platform_web_administration_review.sql' = 'dc1dab644fda75f372055f9cb7438cbeb921e53f9125cd87f627199fc12bf678'
+}
+foreach ($Migration in $MigrationHashes.Keys) {
+  $Observed = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path 'db\postgres-migrations' $Migration)).Hash.ToLowerInvariant()
+  if ($Observed -ne $MigrationHashes[$Migration]) { throw "Migration checksum mismatch: $Migration" }
+}
+foreach ($Name in @('target.json','deploy-control.json','foundation-control.receipt.json','control-readiness.json')) {
+  if (!(Test-Path -LiteralPath (Join-Path $Materials $Name) -PathType Leaf)) { throw "Control material missing: $Name" }
+}
+node --experimental-strip-types "$Ops\deploy.mjs" history "$Materials"
+```
+
+`history` 返回 `VERIFIED_HISTORY` 时可追溯上一份成功版本，`liveStatus` 仍是 `UNVERIFIED`。`UNVERIFIED` 或无当前历史引用时核对原成功配置、计划及回执能否由工具按实际范围接管。保留旧计划、版本和 journal。若部署前发现已审源码发生变化，先确认准确差异和迁移包来源。
+
+##### 2. 身份和只读元数据预览
+
+获批后才在同一 PowerShell 运行。登录已有效时从 STS 开始。核对 `Account`、实际 ARN 和主体 ID 与 `target.json` 的执行身份及获批范围一致。Profile 选择本机登录，区域由目标配置约束，STS 显式传同一地区。预览在 AWS 只读，同时在本地保存 `foundation-init.plan.json`，必要时归档已有计划和成功版本。预览不会读取私网 SQL 或 Secret 值。
+
+```powershell
+aws login --profile "$Profile" --region "$Region"
+aws sts get-caller-identity --profile "$Profile" --region "$Region" --query '{Account:Account,Arn:Arn,UserId:UserId}' --output json --no-cli-pager
+npm.cmd run foundation:init -- "$Materials" --profile "$Profile"
+```
+
+成功为 `CONTROL_INIT_PLAN`，记录新 `approval`、`plan.live`、`plannedResources`、`iam`、`networkChange` 及成本。计划有效期四小时。核对目标栈、RDS 物理身份、已存在的运行角色/Secret 版本、ECR 载体、协调表及待允许的临时写入。计划列出的 `live.ledger` 是包内预期账本。`databaseState=AWAITING_PRIVATE_READ_ONLY_CATALOG` 表示实际账本仍待读取。批准只读预览后可重跑预览，重生成即使用新摘要。若返回 `CONTROL_INIT_RESUME_REQUIRED`，先按第 4 步处理原批次。开通启用时同时验证既有租户镜像和发布证据。过期租户发布证据只有在实际目录已登记且核验相符时可复用，出现相应 gate 停止核对。
+
+配置已有固定 `release.image` 时，工具核对该镜像和提交标签。配置无固定发布镜像时会选符合条件的最新候选，最终以 `plan.live.image` 为准。若需明确沿用某一旧载体，把经获准回读的完整 ECR 摘要填入 `$WorkerImage`，预览可加 `--image`。它必须与现有显式发布绑定相容；`--apply` 禁带 `--image`。
+
+```powershell
+$WorkerImage = Read-Host 'Approved existing ECR image URI with @sha256 digest'
+npm.cmd run foundation:init -- "$Materials" --profile "$Profile" --image "$WorkerImage"
+```
+
+##### 3. 执行兼容迁移
+
+用户批准本次摘要后，在原目录用同一 Profile 执行。此命令可以产生预览所列临时 AWS 写入，并在符合条件时写入控制库。私人账本由一次短时 Fargate 任务先以只读事务读取。正式链路为 `control-init-bootstrap.mjs` → `control-init-worker.mjs` → `prepare-platform-control.mjs`。本机打包并固定工作器、正式 SQL、0030/0031 及校验代码，临时任务从既有协调表取包，由合格固定镜像提供 Node、数据库驱动及运行依赖。数据库权限升级无需等待新的 Git 提交、推送或镜像。 [打包](../ops/platform-hosting-deploy-v1/control-init-package.mjs) · [任务执行](../ops/platform-hosting-deploy-v1/control-init-worker.mjs) · [迁移事务](../ops/platform-hosting-deploy-v1/prepare-platform-control.mjs)
+
+```powershell
+$InitApproval = Read-Host 'Approved SHA-256 from this CONTROL_INIT_PLAN'
+npm.cmd run foundation:init -- "$Materials" --profile "$Profile" --apply --approve "$InitApproval"
+```
+
+| 私网实际读回状态 | 工具行为及现场判断 |
+|---|---|
+| 已应用至 0029 | 已有库走 `verify` 路径，在同一个受锁事务追加 0030 与 0031，写入对应账本，核对历史权益和权限。之后以新连接独立回读 |
+| 已应用原 0030 | 核对顺序和已应用摘要，只追加 0031 |
+| 已应用 0031 且契约相符 | 独立回读并签发就绪证明。没有其他批准内的兼容差异时 SQL 写入为零，初始化 CLI 返回 `CONTROL_READY_INDEPENDENTLY_VERIFIED`。Web 同版结果另用 `ALREADY_READY` |
+| 0031 已提交，结果回包丢失 | 原批次使用同一 journal 的已保存证明和只读恢复核对状态。第二次任务禁止 SQL 写入。保留后续签发回执的证据 |
+| 账本顺序、哈希、库 OID 或角色/权限/触发器意外不符 | 停在对应 gate，保留输出及历史记录。确认具体差异后另审。已有库继续要求同一物理数据库 |
+| 历史权益不一致 | `PLATFORM_ENTITLEMENT_SCOPE_DRIFT` 阻断事务。只读核对订阅、实例及工作区/产品范围后再另审。现有客户行保留 |
+
+`foundation:init` 的兼容事务也能收束实际发现的待升级开通目录、受限支付权限和已识别旧 Web 开通栅栏。若需将批准严格限于 0030/0031 两条 SQL，元数据预览尚不足以排除其他兼容变更。先从已有获准 VPC 私网来源对同一 `deploy-control.json` 执行只读 `prepare-platform-control.mjs plan`，另存计划并核对 `catalog`、`legacyOpeningSource` 及 `stripeDrain`。本机 PowerShell 缺少私网连通时，按批准范围建立可回读的私网来源。普通 `foundation:init --apply` 在同一任务内先读再处理，CLI 没有预览单独 Fargate SQL 目录的选项。只有批准覆盖相应实际差异才执行。既有环境 `deploy-control.json` 和就绪证明通过绑定时，初始化空库分支会被挡住。
+
+```powershell
+# 仅在获准且能连接同一私网 RDS 的 Windows 执行位置运行
+$CatalogPlan = Join-Path $Materials ('control-catalog.0031.' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
+node --experimental-strip-types "$Ops\prepare-platform-control.mjs" plan --config "$Materials\deploy-control.json" --profile "$Profile" --out "$CatalogPlan"
+```
+
+这一私网 plan 读取固定管理员材料并在新连接执行 SQL 只读事务，可另存本地回执，不发出数据库维护写入。完整流程保护同一个共享 RDS、业务数据和登录、支付、租户、发布目录及已成功部署记录。沿用现有 Stripe Secret、控制库登录 Secret、RDS CA、VPC、ALB 和常驻 ECS。兼容 SQL 对指定角色、触发器和账本进行最小差异升级。禁止以重新初始化、导入、清空、重置密码、整套删除或自动数据纠正作为恢复手段。
+
+##### 4. 结果、续跑及临时资源核销
+
+按 `foundation-init.<本次摘要>.journal.json` 和返回的 `evidence` 看最后确认点。只查看 `outcome`、`code`、`failure`、`pending`、`databaseReady`、`cleanupComplete`、`webDeploymentAllowed` 及原任务绑定，保留初次 `-result.json` 和后续 `-current.json`。出现异常时先看这些字段，勿仅凭任务定义仍在删除推断 SQL 成败。
+
+| 输出或现场状态 | 下一步 |
+|---|---|
+| `CONTROL_READY_INDEPENDENTLY_VERIFIED` | `databaseReady=true`、`cleanupComplete=true`、`webDeploymentAllowed=true`，检查新回执及发布绑定。只升级数据库时到此完成 |
+| `CONTROL_READY_TASK_DEFINITION_DELETE_PENDING` | 原任务已停止、exit 0、独立 SQL 回读已通过，其余临时资源已核销，唯一剩余项是同一任务定义已经进入 `DELETE_IN_PROGRESS`。可以用同一 apply 或 Web plan 的 `reconcileControlInit` 独立复核这条尾项。以 `webDeploymentAllowed=true` 和对应的同批回执为准。定义状态本身不证明数据库就绪 |
+| `CONTROL_INIT_CLEANUP_PENDING` 或未完成 journal | 相同目录、原 Profile 与本批原摘要重跑第 3 步。工具读既有任务和写入意图，再完成其清理。若结果未知，先读原 journal，不开新迁移。只有定义删除的上述已核实特例允许继续 Web |
+| `CONTROL_INIT_READ_ONLY_RECOVERY_REQUIRED` | 主任务已停并清理，仍需独立 SQL 回读。原有效计划、身份和固定材料仍满足时，使用同一 apply 接续其唯一一次只读任务。过期、来源变化或恢复额度已用完时停在独立私网回读安排，单独批准所需的只读来源和资源 |
+| `CONTROL_INIT_DATABASE_RESULT_UNCONFIRMED` | 保留原计划、journal 和证据，独立核对库 OID、实际账本及等待项。已完成 journal 的同一 apply 可能只返回原结果，不能用反复执行当作新读回。若落在代码支持的明确回滚形态且两次任务均核销，重新预览会归档原计划并生成新摘要 |
+| `CONTROL_INIT_FAILED_CLEANED`／权限门禁失败 | 已确认清理且不存在未核实写入时，先纠正明确的前置问题，再生成新预览和批准。遇 `CONTROL_ADMIN_ACL_READBACK`、`CONTROL_ADMIN_ACL_GUARD` 或权益归属错误时，先读回并报告实际差异 |
+| 已提交、`control-readiness.json` 缺失 | 若 journal 尚可续跑且保存了成功的同批 SQL 证明，用原批准走回执和清理收尾。已完成 journal 的补发要求原就绪回执及 SQL 证据匹配。缺原回执时先恢复可验证的原归档，或另批从原受信私网来源只读核对并重新签证。已有成功部署缺少就绪证据时，新 init 预览可能以 `DEPLOYMENT_INCREMENTAL_CONTROL_READY_RECEIPT_REQUIRED` 停止 |
+| `ALREADY_READY` | 这是 Web 部署路径同版确认结果。检查输出中的 ECS/ECR、网站及控制记录回读，不重复发布 |
+
+每次任务占一个临时 Fargate 任务定义、任务、专用安全组、其托管 ENI 和临时公网 IPv4，复用同一 VPC、既有应用公网子网和 ECS 集群。任务无入站和端口映射，出站仅 TCP 443 与目标 RDS 安全组 TCP 5432。RDS 临时允许该组一条 5432 入站。两套有操作标签的临时 IAM 角色分别负责拉取及限项读写，使用固定版本 Secret 与必要的受限 KMS。任务在内存读取证书和数据库凭据，保留 RDS TLS 主机名与 CA 验证。协调表仅新增本次传输项及条件所有权锁，现有表保持。无新增 CloudWatch 日志组，任务退出码、SQL 只读计划、写入意图、结果和清理状态由 DynamoDB 交换及本地 journal/回执保存。清理先撤 RDS 入站，再确认任务停止、ENI 和公网地址释放、删除专用组、任务定义、角色与传输项，条件释放本批锁。状态异常时将未核销项目留给同批处理。 [临时资源与核销实现](../ops/platform-hosting-deploy-v1/control-init-cloud.mjs) · [状态及续跑实现](../ops/platform-hosting-deploy-v1/prepare-foundation-init.mjs)
+
+##### 5. 独立验证 0031 就绪
+
+优先使用已获批执行中自动完成的新连接回读。它核对同一库 OID、账本 SHA-256、正式有效授权集合（含 `plans.status`、`plans.updated_at` UPDATE 及越权/PUBLIC 授权）、Web 与 Webhook 各自登录、八张表的保护触发器、函数安全属性和权益历史范围，以及原控制库合成记录、业务 schema 和相关部署绑定。以下命令在本机核对同批回执的非凭据字段，不联网，也可重复。查看指定的早期只读回执来判断迁移前的实际版本；`ledger` 目标列表不能替代实际已应用条目。
+
+```powershell
+$Ready = Get-Content -Raw -LiteralPath "$Materials\control-readiness.json" | ConvertFrom-Json
+if ($Ready.initialization.approval -ne $InitApproval -or $Ready.initialization.webDeploymentAllowed -ne $true -or
+    $Ready.evidence.controlLedgerVersion -ne '0031_platform_web_administration_review.sql' -or
+    $Ready.evidence.controlLedgerSha256 -notmatch '^[a-f0-9]{64}$' -or
+    $Ready.evidence.webAdminAclSha256 -notmatch '^[a-f0-9]{64}$') { throw '0031 readiness evidence is incomplete' }
+$Ready.evidence | Select-Object controlLedgerVersion,controlLedgerSha256,webAdminAclSha256
+```
+
+自动回读覆盖数据库目录和指定的合成记录。若获批还需要核对迁移前后客户数据量，从同一私网只读入口保留无正文的行数对照。对活跃业务的计数差异按同期正常业务写入解释，并核对原迁移事务的实际写入范围。以下为可选只读核对，密码由正式运行位置私下提供。 [权限及回执核验](../ops/platform-hosting-deploy-v1/permanent-admin-acl.mjs) · [Web 门禁](../ops/platform-hosting-deploy-v1/permanent-acceptance.mjs)
+
+```sql
+BEGIN READ ONLY;
+SELECT current_database() AS db, current_user AS role,
+       current_setting('transaction_read_only') AS read_only;
+SELECT filename, checksum
+FROM public.schema_migrations
+WHERE filename IN ('0030_platform_web_administration.sql', '0031_platform_web_administration_review.sql')
+ORDER BY filename;
+SELECT has_column_privilege('techlong_platform_web_acceptance_v1', 'public.plans', 'status', 'UPDATE') AS plans_status_update,
+       has_column_privilege('techlong_platform_web_acceptance_v1', 'public.plans', 'updated_at', 'UPDATE') AS plans_updated_at_update;
+SELECT 'users' AS relation, count(*) FROM public.users
+UNION ALL SELECT 'user_credentials', count(*) FROM public.user_credentials
+UNION ALL SELECT 'workspaces', count(*) FROM public.workspaces
+UNION ALL SELECT 'workspace_members', count(*) FROM public.workspace_members
+UNION ALL SELECT 'products', count(*) FROM public.products
+UNION ALL SELECT 'plans', count(*) FROM public.plans
+UNION ALL SELECT 'app_instance_templates', count(*) FROM public.app_instance_templates
+UNION ALL SELECT 'subscriptions', count(*) FROM public.subscriptions
+UNION ALL SELECT 'payment_records', count(*) FROM public.payment_records
+UNION ALL SELECT 'payment_webhook_events', count(*) FROM public.payment_webhook_events
+UNION ALL SELECT 'subscription_purchase_orders', count(*) FROM public.subscription_purchase_orders
+UNION ALL SELECT 'app_instances', count(*) FROM public.app_instances
+UNION ALL SELECT 'workspace_product_entitlements', count(*) FROM public.workspace_product_entitlements;
+ROLLBACK;
+```
+
+##### 6. 另行批准的 Web 更新
+
+应用层修改包括后台邀请和管理、凭据写入处理、账单与实例维护。要交付这些代码，需要包含它们的镜像。本机的未提交修改不随当前 HEAD 发布。第一步确认同版 0031 实际就绪。从已批准、含所需应用改动的提交取完整 40 位 `sourceCommit`，在受保护的发布分支推送。工作流只由分支 push 触发，默认 `main` 取决于 `ECR_RELEASE_BRANCH`，按 `GITHUB_SHA` 构建。用户亲自批准配置的 GitHub environment，核对发布模式和对应 Run ID。Git 提交、推送和 ECR 发布各按确认范围进行。现存完全匹配的已发布摘要可直接用。 [ECR 工作流](../.github/workflows/platform-ecr-release.yml)
+
+```powershell
+# 镜像尚未发布时，先完成另行批准的审查范围提交
+$SourceCommit = (git rev-parse --verify HEAD).Trim()
+git show --stat --oneline "$SourceCommit"
+```
+
+只在分支确认为 `main`、本机 `main` 指向审核后的提交且推送已获批时运行。推送会触发工作流，用户在对应环境批准。
+
+```powershell
+git push origin main
+```
+
+工作流发布完成后，用实际 Run ID 回读镜像标签与摘要。若直接复用已发布镜像，将 `$SourceCommit` 设为其审核通过的完整提交。
+
+```powershell
+$RunId = Read-Host 'Successful GitHub Actions run ID'
+$ReleaseTag = "sha-$SourceCommit-$RunId"
+$ImageDigest = (aws ecr describe-images --registry-id "$Account" --repository-name "$Repository" --image-ids "imageTag=$ReleaseTag" --profile "$Profile" --region "$Region" --query 'imageDetails[0].imageDigest' --output text --no-cli-pager).Trim()
+if ($ImageDigest -notmatch '^sha256:[a-f0-9]{64}$') { throw 'ECR digest not confirmed' }
+$ImageUri = "$Account.dkr.ecr.$Region.amazonaws.com/$Repository@$ImageDigest"
+Write-Output "release.image=$ImageUri"
+Write-Output "release.sourceCommit=$SourceCommit"
+```
+
+获准后备份原目标文件，仅更新实际材料目录 `target.json` 的 `release.image` 与 `release.sourceCommit`。保留栈物理 ID、身份、VPC、域名、RDS、Stripe 配置、Secret 固定版本和租户绑定。保持 `deploy-control.json` 对已完成数据库计划的原绑定。用**刚完成的同范围 0031 批次**的 `$InitApproval` 回读新 ECR 摘要并补发 `foundation-web-release.receipt.json`。`--apply` 走已完成 journal 的发布补件分支，此处只读 ECR 并写本地回执。该分支依赖已成功的 SQL 计划及结果、就绪回执和历史配置一致。保留原 Web、历史计划和旧镜像。
+
+```powershell
+$ReleaseStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+if (Test-Path -LiteralPath "$Materials\target.before-web-0031.$ReleaseStamp.json") { throw 'Release backup already exists' }
+Copy-Item -LiteralPath "$Materials\target.json" -Destination "$Materials\target.before-web-0031.$ReleaseStamp.json"
+notepad.exe "$Materials\target.json"
+```
+
+保存两个 `release` 字段后，执行发布回执补读、离线配置生成及获批的 Web 只读预览。
+
+```powershell
+npm.cmd run foundation:init -- "$Materials" --profile "$Profile" --apply --approve "$InitApproval"
+if ($LASTEXITCODE -ne 0) { throw 'Release evidence readback did not complete' }
+$RequestedConfig = Join-Path $Materials "deploy-web-0031-$ReleaseStamp.json"
+$ConfigJson = npm.cmd run --silent foundation:config -- "$Materials" --web --out "$RequestedConfig"
+if ($LASTEXITCODE -ne 0) { throw 'Web config command failed' }
+$Compiled = ($ConfigJson -join [Environment]::NewLine) | ConvertFrom-Json
+if ($Compiled.outcome -ne 'FOUNDATION_CONFIG_READY') { throw 'Web config was not generated' }
+$WebConfig = $Compiled.output
+$RequestedPlan = Join-Path $Materials "web.plan.0031.$ReleaseStamp.json"
+$PlanJson = node --experimental-strip-types "$Ops\deploy.mjs" plan --config "$WebConfig" --profile "$Profile" --out "$RequestedPlan"
+if ($LASTEXITCODE -ne 0) { throw 'Web preview command failed' }
+$Preview = ($PlanJson -join [Environment]::NewLine) | ConvertFrom-Json
+if ($Preview.manifest.details.blocked -or !$Preview.manifest.details.web -or $Preview.manifest.details.foundation.action -ne 'noop') {
+  throw 'Preview does not confirm an isolated Web release'
+}
+$WebPlan = $Preview.output
+$Preview.manifest.details | Select-Object blocked,deploymentMode,resources,blockers
+$Preview.sha256
+```
+
+仅在该 Web 预览及资源差异已批准后执行。
+
+```powershell
+$ApprovedWeb = Read-Host 'Approved SHA-256 from this Web preview'
+if ($ApprovedWeb -ne $Preview.sha256) { throw 'Web approval digest mismatch' }
+$WebEvidence = Join-Path $Materials "web-evidence-0031-$ReleaseStamp"
+node --experimental-strip-types "$Ops\deploy.mjs" apply --config "$WebConfig" --profile "$Profile" --plan "$WebPlan" --approve "$ApprovedWeb" --evidence "$WebEvidence"
+```
+
+`foundation:config --web` 离线编译，并返回实际的隔离输出路径。`deploy.mjs plan` 仅读云端状态并保存本地计划；使用实际 `output`，重复预览生成新的计划和摘要。检查平台基础设施和 Cell 为 `NO_CHANGE`。Web 差异仅允许该批准的任务定义修订、ECS 滚动以及正式模板预览中确属发布范围的 Web 绑定。发现额外 IAM、网络、Secret、RDS 或租户资源变更时停止。执行按实际 CloudFormation 变更集复查拆分范围，最后回读镜像、运行配置、健康、域名与合成订单。`DEPLOYED` 或 `ALREADY_READY` 且独立验收通过才更新成功历史。`ROLLED_BACK` 需要原版独立回读成立，`RESULT_UNCONFIRMED` 沿用原 Web config、plan、摘要和证据目录继续确认。失败时保留用户与租户数据及上一份成功记录。 [版本化配置](../ops/platform-hosting-deploy-v1/build-permanent-foundation-config.mjs) · [Web 发布与回读](../ops/platform-hosting-deploy-v1/permanent-deploy.mjs)
+
+##### 7. 现场功能验收
+
+在同一平台域名核对旧管理员、普通账号、套餐及模板管理、客户和工作区、订阅账单、续费入口、Stripe 状态以及原订单/实例是否可见。匿名健康、只浏览页面、对非授权账号读权限及状态检查属于只读观察。实际登录会生成会话并可能更新登录计数，使用获准测试身份。对“测试套餐1”启用、停用、编辑及恢复原值会修改业务数据，提前记录准确 ID、原值及允许次数。模板、客户和工作区变更、真实付款或续费、租户开通分别明确批准。Stripe 本步骤确认原固定配置，验收真实扣款另行批准。
+
+```powershell
+# 获准进行公开健康和平台配置状态核对后
+Invoke-WebRequest -Uri "$PlatformUrl/api/health"
+npm.cmd run foundation:stripe-status -- "$Materials" --profile "$Profile" --json
+```
+
+过期合成验收会话一般不阻止已有库兼容升级，业务验收记录本身仍需存在并相符。Web 发版需要能读回合成订单，提前核对会话。匹配旧 `PENDING` Web 验收锁时，走原计划的 `recover-acceptance` 并确认释放；无该锁仅需续发时，走既有获批私网 `renew-session plan/apply`。实际存在的并行或未决协调锁会阻断相应 apply，先核对持有者与原批准，使用原入口完成恢复。历史锁回执仅供追踪。内部 Deployment acceptance 套餐展示属于独立事项，日常升级保留其已绑定验收记录。 [会话及原锁恢复](#53-准备私有控制库就绪回执)
+
+##### 后续批准批次
+
+| 批次 | 绑定范围和批准内容 | 建议累计窗口及用量 |
+|---|---|---|
+| 核对和预览 | Sandbox、加拿大中部、同一已核验 Profile 身份和物理环境。批准必要登录续期、STS 复核及 `foundation:init` 的栈、EC2、RDS、ECS、IAM、ECR、DynamoDB 和 Secret 元数据。允许本地计划/历史归档。若要求计划中排除所有其他 SQL 差异，单列既有私网只读目录与读取固定管理员材料的权限 | 20 分钟、累计最多 120 个 AWS 元数据读取；私网来源如需临时资源，另按实际明确范围 |
+| 控制库执行、核销和独立确认 | 本次实际 `approval`、两座栈、RDS OID 对应库、同一固定凭据和载体。允许计划中的临时 DynamoDB 项、两临时角色与 inline 权限及 PassRole、专用安全组及一条 RDS 临时规则、Fargate 任务和定义、必要清理与独立回读。首任务最多一次，SQL 结果不明时原计划最多一次只读恢复任务，最多一次批准内兼容 SQL 事务 | 45 分钟和累计最多 700 个必要读取（含轮询、身份和读回）。每任务代码截止 10 分钟，批准摘要 4 小时内有效。源代码的加拿大中部估算为每 2 分钟约 USD 0.00062、每 10 分钟 USD 0.00310，两次各 10 分钟约 USD 0.00620。DynamoDB、Secret/KMS、镜像传输及托管释放延迟另计。全部核销后新增固定月费 USD 0 |
+| 应用镜像 | 已审的精确提交、受保护分支和 GitHub environment、固定 ECR 仓库及允许的推送权限。提交、推送与人工发布批准按对应范围执行；已有合格镜像省略构建 | 工作流超时 30 分钟。取回 ECR 摘要及发布回执补读有少量请求和镜像存储用量 |
+| Web 预览 | 同一环境的当前 0031 就绪回执、固定 ECR 摘要及 Secret 版本。允许核对目标角色、CloudFormation、ECS、监听器、域名和已有 Web；本地生成候选及批准计划 | 20 分钟及累计最多 250 个元数据读取。只读 AWS、写本地证据 |
+| Web 更新和验收 | 实际 Web 审批摘要，一次获批变更集更新，Web 任务定义与服务滚动及读回；只读网站、现有合成订单检查。过期会话续发、测试套餐等实际业务写入单列 | 60 分钟及累计最多 600 个 AWS 必要读取。临时重叠 Web 任务按实际 Fargate 和 IPv4 用量计，原共享资源没有新增固定项 |
+
+上述请求上限是待批的整批审查上限，CLI 没有此数值的统一硬限参数。一次批准内使用同一账户、身份、资源和计划进行复核、凭据续期、轮询、回读及原批次清理。单个 API 的次数归入同一累计额度。超过累计额度或需新资源/新写入时，登记未完成项并补审准确范围。已有临时资源保留原批次清理路径。当前尚未生成任何新执行摘要。
 
 #### 已有环境增量升级和部署历史
 
@@ -349,7 +612,7 @@ npm.cmd run foundation:stripe-status -- "$Materials" --profile "$Profile"
 | 更新 Web 镜像 | 顶层 `release.image` 填同一环境 ECR 的完整摘要引用，`release.sourceCommit` 填对应已发布提交。用已有已完成的 `foundation:init --apply --approve "$InitApproval"` 独立回读新发布证明，再执行 Web 命令块。数据库版本和 Secret 不变时可复用。 |
 | 只轮换一个 Stripe 密钥 | 执行下文匹配的单一轮换命令、刷新 `foundation:control` 材料、运行 Web 命令块。原 Secret 像其他固定版本一样保留至回退窗口结束。 |
 | 只改 Stripe 公开配置 | 更新 `stripe` 中的公开字段并执行上面的准备、控制材料及 Web 命令。模式变化仍按排空步骤操作。 |
-| 已有数据库升级 | 执行 `foundation:control`、`foundation:init` 命令块。旧回执仅用于核对身份及来源。以实际迁移账本判定缺项，独立回读就绪后才编译 Web。 |
+| 已有数据库升级 | 绑定完整时从 `foundation:init` 预览开始，旧版账本以获批私网回读判定。仅在前置材料实际缺失或匹配失败时另行预览 `foundation:control`。 [已有控制库升级至 0031](#existing-control-upgrade-0031) |
 | 同版本重跑 | 运行上面的 Web 构建、预览及执行。预期 `ALREADY_READY`，仅回读和验收。无需重做基础设施或控制库写入。 |
 | 中断续跑 | 对停止的步骤，重复原 `--apply --approve` 命令及其原配置和计划。部署操作重新取得原写入记录时返回 `RESUME`。先回读，再完成未确认步骤。 |
 | 发布失败 | `ROLLED_BACK` 要求独立核对旧任务定义、旧镜像和实际站点健康。若为 `RESULT_UNCONFIRMED`，保留原计划和证据，用原 `apply` 继续核对。若唯独原验收会话过期，使用本手册的 `recover-acceptance`。 |

@@ -16,6 +16,7 @@ import { regionalCa } from './platform-foundation-prepare-aws.mjs'
 import { privateInitProvider } from './platform-control-init-provider.mjs'
 import { connectImportDatabase } from './platform-control-import-db.mjs'
 import { applyControlHistorySql, controlHistoryReadback } from './platform-control-history-sql.mjs'
+import { applyWebGrants, effectivePrivilege, entitlementScopeValid, readWebGuard } from './control-web-acl.mjs'
 
 export const cookie = 'saas_session=' + '5'.repeat(64)
 export const at = '2026-01-01T12:00:00.000Z'
@@ -970,11 +971,48 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           return { rows: [{ originalEventAcl: tx.stripeOriginalEventAcl === true,
             reviewAcl: tx.stripeReviewAcl === true && tx.stripeWebReviewWrite !== true }] }
         }
+        if (sql.includes('AS "paymentOwnerMatches"') && sql.includes('AS "columnAclExact"')) {
+          const [web, expected] = args
+          const { owner, table, columns, member } = tx.paymentAcl
+          const relevant = entry => [web, 'PUBLIC'].includes(entry.grantee)
+          const direct = entry => entry.grantee === web && entry.grantor === role && !entry.grantable
+          const wholeTable = privilege => table.some(entry => relevant(entry) && entry.privilege === privilege)
+          return { rows: [{ tableOid: '16422', paymentOwnerMatches: owner === role, directRole: !member,
+            tableSelect: wholeTable('SELECT'), legacyGrant: table.some(entry => direct(entry) && entry.privilege === 'SELECT'),
+            tableAclExact: table.filter(relevant).every(entry => direct(entry) && entry.privilege === 'SELECT'),
+            columnAclExact: columns.filter(relevant).every(entry => direct(entry) &&
+              (entry.privilege === 'SELECT' ? expected.includes(entry.column) : ['INSERT', 'UPDATE'].includes(entry.privilege))),
+            selectCoverage: expected.every(column => wholeTable('SELECT') ||
+              columns.some(entry => relevant(entry) && entry.column === column && entry.privilege === 'SELECT')) }] }
+        }
         if (sql.includes('AS "signedEventAcl"')) {
           assert.deepEqual(args, ['techlong_platform_web_acceptance_v1', 'techlong_sandbox_first_purchase_webhook'])
+          const acl = tx.paymentAcl
+          const signed = 'stripe_original_event_sha256'
+          const access = (role, privilege) => [...acl.table, ...acl.columns.filter(row => row.column === signed)]
+            .some(row => [role, 'PUBLIC'].includes(row.grantee) && row.privilege === privilege)
+          const permitted = !acl || access(args[1], 'SELECT') && access(args[1], 'UPDATE') &&
+            !['SELECT', 'INSERT', 'UPDATE'].some(privilege => access(args[0], privilege))
           return { rows: [{ signedEventAcl: tx.stripeSignedEventAcl === true &&
-            tx.stripeSignedPurchaseExecute === true && tx.stripeSignedWebAccess !== true && tx.stripeSignedPublicExecute !== true }] }
+            permitted && tx.stripeSignedPurchaseExecute === true && tx.stripeSignedWebAccess !== true && tx.stripeSignedPublicExecute !== true }] }
         }
+        if (sql.includes('AS "adminAcl"') && sql.includes('AS "adminGuard"')) {
+          const [web, tables, grants, guarded, sha256, , admissionSha256, entitlementSha256, scopeSha256] = args
+          const expected = JSON.parse(grants)
+          const acl = tx.webAdministrationGrants ?? []
+          const direct = acl.filter(row => tables.includes(row.table) && [web, 'PUBLIC'].includes(row.grantee))
+          const guard = tx.webAdministrationGuard
+          return { rows: [{ adminAcl: tables.every(table => tx.tables.some(row => row.name === table && row.schema === 'public')) &&
+            expected.every(row => effectivePrivilege(acl, web, row.table_name, row.operation, row.column_name)) &&
+            direct.every(row => row.grantee === web && row.grantor === 'techlongadmin' && !row.grantable && expected.some(e =>
+              e.table_name === row.table && e.operation === row.operation && (!e.column_name || e.column_name === row.column))),
+          adminGuard: guard?.trigger === true && guard.invoker === true && !guard.publicExecute && guard.sha256 === sha256 &&
+            guard.admissionRestricted && guard.admissionSha256 === admissionSha256 &&
+            guard.entitlement?.installed && guard.entitlement.bodySha256 === entitlementSha256 &&
+            guard.entitlement.validatorSha256 === scopeSha256 &&
+            JSON.stringify(guard.tables) === JSON.stringify([...guarded].sort()) }] }
+        }
+        if (sql.includes('AS "entitlementScopeValid"')) return { rows: [{ entitlementScopeValid: validEntitlementHistory(tx) }] }
         if (sql.startsWith('SELECT\n  pg_catalog.to_regnamespace(\'deployment_release\')')) return { rows: [{
           present: Boolean(tx.releaseDirectory), ownerExists: tx.roles.some(row => row.name === args[0]),
           owner: tx.releaseDirectory?.owner, ownerRestricted: tx.roles.some(row => row.name === args[0] && !row.login),
@@ -1039,6 +1077,12 @@ export async function createOfflineTransport({ config, scope, operation, accepta
         if (sql.startsWith('SELECT o.workspace_id')) {
           assert.ok(role === 'techlong_platform_web_acceptance_v1' || role === 'techlongadmin')
           assert.deepEqual(args, [tx.record.workspaceId, tx.record.orderId])
+          if (role !== 'techlongadmin') {
+            const { table, columns } = tx.paymentAcl
+            assert.ok(['id', 'status', 'workspace_id'].every(column =>
+              [...table, ...columns.filter(row => row.column === column)].some(row =>
+                [role, 'PUBLIC'].includes(row.grantee) && row.privilege === 'SELECT')))
+          }
           return { rows: [tx.record] }
         }
         if (sql.startsWith('SELECT c.relname AS name, n.nspname AS schema')) {
@@ -1166,6 +1210,39 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           all.controlReleaseDdlMutationOutcome = 'submitted'
         }
         modelControlReleaseAndGrants(tx, submittedSql, current.fault)
+        if (tx.webAdministrationGrants) {
+          const executionSql = current.omitAdminStatusGrant && submittedSql.includes('$admin_acl$')
+            ? submittedSql.replace(/deployment_profile_key, status, features, limits,\s+template_configuration, updated_at\)/,
+              'deployment_profile_key, features, limits, template_configuration, updated_at)') : submittedSql
+          applyWebGrants(tx.webAdministrationGrants, executionSql, role)
+          const guard = readWebGuard(executionSql, tx.webAdministrationGuard)
+          if (guard) tx.webAdministrationGuard = guard
+          if (executionSql.includes('$validate_entitlements$') && !validEntitlementHistory(tx)) {
+            throw Object.assign(new Error('PLATFORM_ENTITLEMENT_SCOPE_DRIFT'), { code: '23514' })
+          }
+        }
+        if (sql.startsWith('REVOKE SELECT ON TABLE public.payment_records FROM ')) {
+          assert.equal(readOnly, false)
+          const [,, grantee] = /^REVOKE (SELECT) ON TABLE public\.payment_records FROM "(\w+)" RESTRICT$/.exec(sql)
+          const revoked = row => row.grantee === grantee && row.grantor === role && row.privilege === 'SELECT'
+          tx.paymentAcl.table = tx.paymentAcl.table.filter(row => !revoked(row))
+          tx.paymentAcl.columns = tx.paymentAcl.columns.filter(row => !revoked(row))
+        }
+        const tableSelect = /^GRANT SELECT ON TABLE (.+) TO "(\w+)"$/.exec(sql)
+        if (tableSelect?.[1].split(', ').some(name => name.replaceAll('"', '') === 'public.payment_records')) {
+          tx.paymentAcl.table.push({ privilege: 'SELECT', grantee: tableSelect[2], grantor: role, grantable: false })
+        }
+        for (const grant of sql.matchAll(/GRANT ((?:SELECT|INSERT|UPDATE) \([\w",\s]+\)(?:,\s*(?:SELECT|INSERT|UPDATE) \([\w",\s]+\))*)\s+ON (?:TABLE )?public\.payment_records TO "?(\w+)"?/g)) {
+          const [, privileges, grantee] = grant
+          if (!tx.paymentAcl || current.suppressSignedEventGrant && privileges.includes('stripe_original_event_sha256')) continue
+          for (const [, privilege, names] of privileges.matchAll(/(SELECT|INSERT|UPDATE) \(([^)]+)\)/g)) {
+            for (const column of names.split(',').map(name => name.trim().replaceAll('"', ''))) {
+              if (!tx.paymentAcl.columns.some(row => row.grantee === grantee && row.column === column && row.privilege === privilege)) {
+                tx.paymentAcl.columns.push({ column, privilege, grantee, grantor: role, grantable: false })
+              }
+            }
+          }
+        }
         if (tx.businessTables) {
           const billingMigration = /(?:^|\n)\s*(?:DO \$platform_stripe\$|ALTER TABLE public\.payment_records\s+ADD COLUMN IF NOT EXISTS stripe_)/.test(submittedSql)
           const execute = text => {
@@ -1222,6 +1299,8 @@ export async function createOfflineTransport({ config, scope, operation, accepta
           return { rows: [{ result: record }] }
         }
         if (/^CREATE TABLE users\s*\(/m.test(sql)) {
+          tx.webAdministrationGrants = []
+          tx.paymentAcl = { owner: role, table: [], columns: [] }
           tx.stripeIndex = /CREATE UNIQUE INDEX subscription_purchase_orders_subscription_unique\s+ON subscription_purchase_orders \(subscription_id\)\s+WHERE order_type = 'new_subscription'/.test(sql) ? 'partial' : 'all'
           tx.tables = modelControlBaselineTables(sql, explicitPath)
           const seed = sql.match(/^INSERT INTO deployment_environments \([\s\S]*?\) VALUES \(([\s\S]*?)^\);/m)
@@ -1368,6 +1447,12 @@ export async function createOfflineTransport({ config, scope, operation, accepta
       throw Error('UNEXPECTED_OFFLINE_POLL')
     } }
 }
+function validEntitlementHistory(tx) {
+  const history = tx.businessTables ?? {}
+  return (history.workspace_product_entitlements ?? []).every(row =>
+    entitlementScopeValid(row, history.subscriptions ?? [], history.app_instances ?? []));
+}
+
 function modelControlReleaseAndGrants(tx, sql, fault) {
   const modelTables = tx.modelTables ??= []
   const present = name => modelTables.includes(name.includes('.') ? name : 'public.' + name)

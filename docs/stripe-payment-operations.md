@@ -83,6 +83,12 @@ stripe listen --events checkout.session.completed,checkout.session.async_payment
 
 ## 生产前核对
 
+套餐启停需要 0030 授予 Web 对 `plans.status` 和 `plans.updated_at` 的列级更新权限。`DATABASE_PERMISSION_DENIED` 对应服务端 SQLSTATE `42501`，操作结果和日志仅含脱敏错误码。套餐停用、产品停用、模板版本不可用及 Stripe 未配置分别显示。0030 保留 Stripe Webhook 结算角色与 0029 签名摘要边界，并阻止 Web 修改已确认付款、将 Stripe 订单直接标记为已支付。 [后台权限升级操作](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
+
+0031 补齐管理员登录的安全状态更新和订阅权益归属。Stripe Webhook 首购产生的待审批权益也经过同一个归属检查。续费沿用原订阅，支付入账及 Webhook 幂等保护继续由原契约核对。新版 Web 发布需要当前后台权限及账本回执。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix)
+
+已有 AWS 环境启用独立 Stripe 时，控制库必须先通过 `foundation:init` 独立回读。迁移 `0029_stripe_signed_payment_event.sql` 要求 Web 角色无法访问 `payment_records.stripe_original_event_sha256`，Stripe Webhook 角色拥有该列的 `SELECT` 和 `UPDATE`。旧环境的 Web 整表 `SELECT` 会延伸至新列，初始化工具会在同一迁移事务内把已核实的直接授权收窄到原 17 项业务列。Web 保留原列级写入权限。遇到其他权限来源或归属漂移，工具停止并报告 `CONTROL_WEB_PAYMENT_ACL_DRIFT`。已完成清理的原权限验收失败按部署手册重新预览和确认摘要。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md)
+
 - 轮换 Webhook 端点签名密钥前，确认滚动期间同一份 Stripe 请求能携带旧、新有效签名。离线回归将同一个原始请求体和双 `v1` 签名交给两版 Web，数据库只接受一次有效入账。云端端点的签名重叠设置及实际投递仍需现场验证。 [第二阶段进度](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
 
 - 目标托管平台的 secret 使用生产 Stripe 密钥，并与生产 Workbench Webhook 端点签名密钥匹配。

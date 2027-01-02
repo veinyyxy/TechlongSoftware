@@ -1,6 +1,8 @@
 # SaaS 平台 AWS 部署工具通用化修改清单
 
-同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。四项输入准备、可移植部署和完整开通的各自验收结果见部署手册与当前继续点。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#platform-single-admin-deploy)
+同一版本的工具、平台镜像和租户镜像应能用于不同 AWS 商业区域和账号。每个环境维护一份 `target.json`。四项输入准备、可移植部署和完整开通的各自验收结果见部署手册。 [部署与删除手册](saas-platform-aws-deploy-and-delete.md) · [当前继续点](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-4)
+
+已有环境的后台数据库权限及字段保护已通过离线验收和用户确认的最终独立审核。目标绑定有效时，`foundation:init` 复用已验证的固定 ECR 镜像运行本地打包的兼容迁移，按私网账本决定追加范围。应用代码随独立发布的 Web 镜像交付，Web 发布须验证当前 0031 就绪回执。实际控制库升级待批，T4.3 正式切换继续暂停。 [已有环境升级至 0031](saas-platform-aws-deploy-and-delete.md#existing-control-upgrade-0031)
 
 ## 1. 操作者需要提供什么
 
@@ -35,6 +37,8 @@ RDS 新环境默认采用 `aws-managed-default`，首先只读查询 `alias/aws/
 支付库使用相同的迁移顺序和列级授权适配各环境。0026 保留首次购买的唯一订阅绑定，允许同一订阅保存多条续费历史。0027 保存经独立核验的结算确认摘要。0028 补齐原始 Stripe 事件列级权限和人工核对原因。0029 在首次付款事务内固定已验签的事件 ID、事件类型和原始载荷摘要。空库与旧库通过正式入口校验账本、有效部分索引、支付列级权限和原生首购函数权限。续费和已有订阅付款只依赖本环境的控制库及平台支付配置。
 
 两份 IAM 边界随环境配置。部署计划回读 Web 的实际身份、信任及托管策略版本。每单领取后只为本租户固定 Secret 版本配置专属 ECS 执行角色，Management、Inspector、轮换和单租户退役均核对同一物理角色。正式租户支付授权查找同环境、同工作区的批准版本，轮换和退役的资源归属也来自本环境独立回读。 [操作与审核](saas-platform-aws-deploy-and-delete.md#单租户退役)
+
+后台控制库权限按本环境的迁移账本追加 0030 和 0031。各环境继续使用一份目标材料、实际栈及 RDS 绑定。新连接核对有效权限、授予来源、保护触发器及权益归属后签发新回执。发布工具将摘要与环境、数据库身份、角色及固定 Secret 版本绑定。历史回执继续供接管、盘点、回退核对及删除预览使用。 [部署操作](saas-platform-aws-deploy-and-delete.md#platform-stripe-deployment)
 
 证书轮换继续使用该环境已核验的平台域名、Web 角色和租户资源绑定。操作者从本机调用相同入口，由现有 Web 核验本环境租户任务的私网 TLS 9443。过期恢复和最终权限回读无需往 `target.json` 添加任何租户数据。 [轮换操作](saas-platform-aws-deploy-and-delete.md#租户管理-tls-固定版本轮换)
 

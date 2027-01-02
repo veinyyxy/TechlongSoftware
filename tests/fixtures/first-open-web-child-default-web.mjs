@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { portableWebInjectedSecrets, resolvePortableWebTaskSecrets } from './platform-portable-web-secrets.mjs';
 import { createPurchaseHttpFixture } from './separated-first-open-http.mjs';
 import { fixture as stripeDatabaseFixture, plan as stripePlan } from './platform-stripe-database.mjs';
+import { readBackActivatedEntitlement } from './first-open-entitlement-readback.mjs';
 import { createFirstOpenWebReviewBinding, firstOpenChildProcessEnvironment } from '../../ops/platform-hosting-v1/first-open-web-child.ts';
 import { readFirstOpenInstallation } from '../../ops/platform-hosting-v1/first-open-installation.ts';
 import { createPaymentAuthorizationWebFixture } from './first-open-payment-authorization.mjs';
@@ -289,6 +290,10 @@ process.on('message', async ({ kind, id, action, args }) => {
     if (action === 'interrupt') value = interrupt(args[0]);
     if (action === 'pay') value = await pay(...args);
     if (action === 'stripe-state' && independent) value = { ...stripe.snapshot(), counters: { ...stripe.counters }, pid: process.pid };
+    if (action === 'stripe-control-activation-commit' && independent) value = stripe.commitActivation(args[0]);
+    if (action === 'stripe-control-activation-confirm' && independent) value = stripe.confirmActivation(...args);
+    if (action === 'stripe-entitlement-readback' && independent) value = await readBackActivatedEntitlement(
+      () => stripe.connectEntitlementReadback(args[1]), args[0]);
     if (action === 'stripe-subscription-status' && independent) {
       assert.ok(['active', 'paused', 'past_due', 'canceled'].includes(args[1]));
       stripe.patchSubscription(args[0], { status: args[1] });

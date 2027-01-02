@@ -1,4 +1,5 @@
 import { getDatabase } from "@/db";
+import { postgresErrorCode } from "@/db/postgres-error";
 import { randomId, stableId } from "@/lib/domain/ids";
 import type { DeploymentProfileKey } from "@/lib/deployments/profiles";
 import {
@@ -457,7 +458,8 @@ export async function createPlan(input: PlanInput): Promise<PlanView> {
         now,
       )
       .run();
-  } catch {
+  } catch (error) {
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "PLAN_NAME_CONFLICT",
       "这个产品已经存在同名套餐，请使用其他名称。",
@@ -537,7 +539,7 @@ export async function updatePlan(
       throw new ManagementError("PLAN_NOT_FOUND", "没有找到该套餐。", 404);
     }
   } catch (error) {
-    if (error instanceof ManagementError) throw error;
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "PLAN_NAME_CONFLICT",
       "这个产品已经存在同名套餐，请使用其他名称。",
@@ -836,8 +838,8 @@ export async function createCustomer(
     db
       .prepare(
         `INSERT INTO users (
-          id, email, name, status, is_platform_admin, created_at, updated_at
-        ) VALUES (?, ?, ?, 'active', 0, ?, ?)
+          id, email, name, status, created_at, updated_at
+        ) VALUES (?, ?, ?, 'active', ?, ?)
         ON CONFLICT(email) DO UPDATE SET updated_at = excluded.updated_at`,
       )
       .bind(ownerId, email, input.contactName, now, now),

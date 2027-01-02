@@ -1,4 +1,5 @@
 import { getDatabase } from "@/db";
+import { postgresErrorCode } from "@/db/postgres-error";
 import { ManagementError } from "@/lib/admin/management";
 import { randomId } from "@/lib/domain/ids";
 import type {
@@ -253,7 +254,8 @@ export async function createAppInstanceTemplate(
         now,
       )
       .run();
-  } catch {
+  } catch (error) {
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "TEMPLATE_NAME_CONFLICT",
       "这个产品已经存在同名实例模板。",
@@ -298,7 +300,8 @@ export async function updateAppInstanceTemplate(
         templateId,
       )
       .run();
-  } catch {
+  } catch (error) {
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "TEMPLATE_NAME_CONFLICT",
       "这个产品已经存在同名实例模板。",
@@ -416,7 +419,8 @@ export async function createAppInstanceTemplateVersion(
         now,
       )
       .run();
-  } catch {
+  } catch (error) {
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "TEMPLATE_VERSION_CONFLICT",
       `模板版本 v${input.version} 已经存在。`,

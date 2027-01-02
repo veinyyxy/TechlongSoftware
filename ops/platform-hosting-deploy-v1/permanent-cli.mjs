@@ -37,6 +37,11 @@ export function errorCode(error) {
 export function describePlatformError(error) {
   const code = errorCode(error)
   const messages = {
+    CONTROL_WEB_PAYMENT_ACL_DRIFT: ['付款表归属、Web 授权来源或列级读取范围无法核实。', '核对表所有者、Web 角色成员关系及 PUBLIC、整表和列级授权来源。保留现有 ACL，确认差异后重新预览。'],
+    CONTROL_ADMIN_ACL_READBACK: ['后台数据库有效权限与当前契约不符。', '核对 Web 的表级、列级和 PUBLIC 授权来源。数据库就绪回执暂停签发。'],
+    CONTROL_ADMIN_ACL_GUARD: ['后台数据库写入保护未通过核对。', '核对保护触发器及函数身份、执行权限和函数摘要。'],
+    PLATFORM_PERMANENT_CONTROL_ADMIN_ACL_READINESS: ['后台权限契约摘要或迁移账本缺失，或与目标环境不匹配。', '使用同一环境材料重新预览并批准 foundation:init，独立回读后重新生成 Web 配置和发布计划。'],
+    PLATFORM_ENTITLEMENT_SCOPE_DRIFT: ['已有权益的订阅、实例或状态与其归属不一致。', '先只读核对已有权益，确认修正范围后再重新预览。'],
     INSTALL_STACK_NAME_OCCUPIED: ['目标平台或 Cell 栈已存在。', '使用已有平台的实际栈绑定和 update 材料。已批准的首次部署续跑沿用原部署计划。'],
     INSTALL_WEB_SERVICE_OCCUPIED: ['目标 Web 服务或任务已存在。', '核对其栈、集群和任务归属后，以实际绑定重新预览。'],
     UPDATE_WEB_SERVICE_OCCUPIED: ['平台栈模板缺少 Web 资源，但目标 ECS 服务或仍占用支付配置的任务已存在。', '核对原 Web 的实际归属和固定版本权限，保留原资源。确认绑定后重新预览。'],
@@ -417,7 +422,8 @@ async function runConfiguredPlatformCli({ operation, argv, createAdapter, plan, 
   const request = readCounts ? deletionPreviewRequest(cloudRequest, readCounts, config.deletion?.previewReads) : cloudRequest
   const factory = filename && !transport ? offline.createOfflineAdapter : createAdapter
   requireState(typeof factory === 'function', 'PLATFORM_ADAPTER_REQUIRED')
-  const adapter = await factory({ operation, config, scope, request, transport, ...(filename && { createAdapter }) })
+  const adapter = await factory({ operation, config, scope, request, transport, approvedDetails: expected?.details,
+    ...(filename && { createAdapter }) })
   const identify = async () => boundIdentity(scope, await adapter.identity())
   const identity = await identify()
   if (expected) requireState(hash(expected.identity) === hash(identity), 'APPROVED_EXECUTION_IDENTITY_CHANGED')

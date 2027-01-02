@@ -6,6 +6,7 @@ import {
 } from "@/lib/auth/credentials";
 import { requirePlatformAdminApi } from "@/lib/auth/admin-api";
 import { hasTrustedOrigin } from "@/lib/auth/session";
+import { managementErrorResponse } from "@/lib/admin/http";
 
 interface RouteContext {
   params: Promise<{ customerId: string }>;
@@ -51,10 +52,6 @@ export async function POST(request: Request, context: RouteContext) {
         status: error.status,
       });
     }
-    console.error("Failed to create customer invitation", error);
-    return Response.json(
-      apiError("INVITATION_CREATE_FAILED", "邀请链接生成失败。"),
-      { status: 500 },
-    );
+    return managementErrorResponse(error);
   }
 }

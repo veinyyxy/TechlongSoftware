@@ -47,6 +47,7 @@ export async function renderBillingFixture({
   actor = owner, workspace = workspaceId, role = "owner", admin = false, loggedIn = true, sandbox = true,
   query = prohibited, ordinary = {}, portableOrder,
 } = {}) {
+  const emptyBilling = () => ({ currentSubscriptions: [], historicalSubscriptions: [], payments: [] });
   const purchases = load(runtimeJs, {
     "cloudflare:workers": { env: { ...env, TECHLONG_SANDBOX_FIRST_PURCHASE: sandbox ? "true" : "false" } },
     "@neondatabase/serverless": { neon: prohibited },
@@ -69,19 +70,22 @@ export async function renderBillingFixture({
     "@/components/billing/CheckoutSubscriptionButton": { CheckoutSubscriptionButton: prohibited },
     "@/components/billing/PendingPurchaseOrderActions": { PendingPurchaseOrderActions: prohibited },
     "@/lib/admin/management": { getPlan: prohibited },
-    "@/lib/admin/presentation": { formatMoney: (a,c) => a+" "+c },
+    "@/lib/admin/presentation": { formatMoney: (a,c) => a+" "+c, formatDate: String },
     "@/lib/auth/account": { getDashboardAccount: async () => {
       if (!loggedIn) throw Error("FIXTURE_AUTH_REQUIRED");
       return { user: { id: actor, isPlatformAdmin: admin }, workspace: { id: workspace }, membership: { role } };
     } },
-    "@/lib/billing/management": { getWorkspaceBillingSummary: ordinary.summary ?? prohibited },
+    "@/lib/billing/management": { getWorkspaceBillingSummary: ordinary.summary ?? (sandbox ? prohibited : emptyBilling) },
     "@/lib/billing/presentation": {},
     "@/lib/customer-dashboard/presentation": {},
-    "@/lib/payments/stripe": { hasStripePaymentConfiguration: () => false },
-    "@/lib/purchases/management": { listPurchaseOrders: ordinary.list ?? prohibited, reconcileWorkspaceExpiredSubscriptions: ordinary.reconcile ?? prohibited },
+    "@/lib/payments/stripe": { platformStripeConfiguration: () => ({ status: "legacy" }), hasStripePaymentConfiguration: () => false },
+    "@/lib/purchases/management": {
+      listPurchaseOrders: ordinary.list ?? (sandbox ? prohibited : () => []),
+      reconcileWorkspaceExpiredSubscriptions: ordinary.reconcile ?? (sandbox ? prohibited : () => undefined),
+    },
     "@/lib/purchases/sandbox-first-purchase-runtime": purchases,
     "@/lib/purchases/portable-first-purchase-runtime": {
-      portableFirstPurchaseSelected: () => portableOrder !== undefined,
+      portableFirstPurchaseConfig: () => portableOrder ? {} : null,
       readPortablePurchaseOrder: portableOrder ?? prohibited,
     },
   });
@@ -112,14 +116,17 @@ test("the portable billing draft guides its owner back to the existing purchase 
     calls.push(keys);
     return { orderId, status: "draft", currency: "CAD", amount: 1500, checkoutUrl: null };
   };
-  const html = await renderBillingFixture({ sandbox: false, portableOrder });
-  assert.match(html, /用原套餐和原配置重试/);
+  const ordinary = { list: () => [{ id: orderId, status: "draft", paymentStatus: "pending", amount: 1500, currency: "CAD" }] };
+  const html = await renderBillingFixture({ sandbox: false, portableOrder, ordinary });
+  assert.match(html, /请使用原套餐和原配置核对付款/);
   assert.match(html, /href="\/dashboard\/plans"/);
+  assert.match(html, /当前订阅/);
   assert.doesNotMatch(html, /继续 Stripe 付款|<form/);
   assert.deepEqual(calls, [[workspaceId, owner]]);
 
-  const member = await renderBillingFixture({ sandbox: false, portableOrder: prohibited, role: "member" });
-  assert.doesNotMatch(member, /用原套餐和原配置重试/);
+  const member = await renderBillingFixture({ sandbox: false, portableOrder: prohibited, ordinary, role: "member" });
+  assert.match(member, /仅工作区 Owner 可以操作订单/);
+  assert.doesNotMatch(member, /请使用原套餐和原配置核对付款|继续 Stripe 付款/);
 });
 
 test("billing blocks anonymous, non-owners, admins and other workspaces before issuing the narrow SQL",async()=>{

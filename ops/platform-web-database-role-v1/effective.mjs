@@ -1,4 +1,4 @@
-import {ROLE,PROFILE,must,CONNECTION_LIMIT,same} from './contract.mjs';
+import {ROLE,PROFILE,TABLE_SELECT,PAYMENT_SELECT_COLUMNS,must,CONNECTION_LIMIT,same} from './contract.mjs';
 const normalPrivileges=['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN'];
 const tableBits=normalPrivileges.map(p=>`'${p}',pg_catalog.has_table_privilege(s.oid,c.oid,'${p}')`).join(',');
 const columnBits=['SELECT','INSERT','UPDATE','REFERENCES'].map(p=>`'${p}',pg_catalog.has_column_privilege(s.oid,c.oid,col.attnum,'${p}')`).join(',');
@@ -28,15 +28,17 @@ export function assertEffective(e,c,roleOid){
   must(same(e.schemas.map(s=>s.name).sort(),c.schemas.map(s=>s.name).sort())&&
     same(e.relations.map(t=>[t.schema,t.name,t.kind]).sort(),c.relations.map(t=>[t.schema,t.name,t.kind]).sort()),'EFFECTIVE_COVERAGE');
   for(const s of e.schemas)must(s.USAGE===(s.name==='public')&&s.CREATE===false,'EFFECTIVE_SCHEMA');
-  for(const t of e.relations){const allowed=t.schema==='public'?(PROFILE.selectTables.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[]):[];
+  for(const t of e.relations){const allowed=t.schema==='public'?(TABLE_SELECT.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[]):[];
     const original=c.relations.find(r=>r.schema===t.schema&&r.name===t.name);
     if(t.kind==='S'){must(t.table===null&&Object.values(t.sequence).every(v=>v===false),'EFFECTIVE_SEQUENCE');continue;}
     must(same(t.columns.map(col=>col.name),original.columns.map(col=>col.name)),'EFFECTIVE_COLUMN_COVERAGE');
     must(Object.keys(t.table).length===normalPrivileges.length,'EFFECTIVE_TABLE_SHAPE');
     for(const p of normalPrivileges)must(t.table[p]===allowed.includes(p),'EFFECTIVE_TABLE');
     for(const col of t.columns)for(const p of ['SELECT','INSERT','UPDATE','REFERENCES']){
-      const specific=t.schema==='public'&&t.name==='user_credentials'&&
-        ((p==='SELECT'&&PROFILE.credentialsSelectColumns.includes(col.name))||(p==='UPDATE'&&PROFILE.credentialsUpdateColumns.includes(col.name)));
+      const specific=t.schema==='public'&&(
+        (t.name==='user_credentials'&&((p==='SELECT'&&PROFILE.credentialsSelectColumns.includes(col.name))||
+          (p==='UPDATE'&&PROFILE.credentialsUpdateColumns.includes(col.name))))||
+        (t.name==='payment_records'&&p==='SELECT'&&PAYMENT_SELECT_COLUMNS.includes(col.name)));
       must(col[p]===(allowed.includes(p)||specific),'EFFECTIVE_COLUMN');}
   }
   return {exactTableColumnAndSchemaPrivileges:true,connectFromPublic:true,temporaryFromPublic:true,roleConfigExact:true};

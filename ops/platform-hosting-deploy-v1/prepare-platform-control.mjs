@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { readRdsControlDatabaseTarget, rdsControlPoolOptions } from '../../db/postgres-rds.ts'
-import { STATEMENTS as WEB_ROLE_STATEMENTS } from '../platform-web-database-role-v1/contract.mjs'
+import { PAYMENT_SELECT_COLUMNS, PAYMENT_SELECT_SQL, ROLE as WEB_ROLE, STATEMENTS as WEB_ROLE_STATEMENTS } from '../platform-web-database-role-v1/contract.mjs'
 import { portableFirstPurchaseInstallStatements, portableFirstPurchaseModeChangeStatements, portableFirstPurchaseUpgradeStatements } from '../platform-web-database-role-v1/sandbox-first-purchase-ddl.ts'
 import { firstOpenRdsControlGrantPlan, firstOpenRdsReleaseDirectoryGrants,
   writerLifecycleClaimRead } from '../aws-sandbox/first-open-rds-control-grants.mjs'
@@ -21,6 +21,7 @@ import { bindPermanentFirstOpenEnvironment, permanentFirstOpenTenantParameters,
 import { platformPurchaseMode, platformStripeSettings, readPermanentTarget, targetReleaseInputs } from './permanent-target.mjs'
 import { readRunningStripe, readStripeDrainTask, requireStripeTransition } from './platform-stripe-preparation.mjs'
 import { permanentPurchaseDigest, readPermanentPurchaseCatalog, stripeBillingDigest, stripeBillingMigrations } from './permanent-purchase.mjs'
+import { adminAclMigrations, verifyWebAdministrationAcl, webAdminReadinessDigest } from './permanent-admin-acl.mjs'
 import { installPermanentReleaseDirectory, readPermanentReleaseDirectory, registerPermanentTenantRelease,
   releaseOwnerRole, verifyPermanentTenantRelease } from './permanent-release-catalog.mjs'
 import { checkManagedControlPreparation, managedAcceptanceToken, managedAdminUrl, readControlCa, readControlLogin } from './control-preparation-runtime.mjs'
@@ -98,11 +99,13 @@ async function controlResourceMigrations(target) {
 
 const controlStripeMigrations = () => Promise.all(stripeBillingMigrations.map(async filename => ({ filename,
   sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8') })))
+const controlAdminMigrations = () => Promise.all(adminAclMigrations.map(async filename => ({ filename,
+  sql: await readFile(new URL(`../../db/postgres-migrations/${filename}`, import.meta.url), 'utf8') })))
 
 export async function controlApprovedLedger(target, host) {
   const { plan } = await planFirstOpenRds0014({ host, databaseOid: '1', migratorRoleOid: '1', approvedUntil: '2099-01-01T00:00:00.000Z' },
     { region: target.scope.region, instanceId: target.rds.identifier, caSha256: target.rds.ca.sha256 })
-  return [...plan.priorLedger, plan.migration, ...[...await controlResourceMigrations(target), ...await controlStripeMigrations()]
+  return [...plan.priorLedger, plan.migration, ...[...await controlResourceMigrations(target), ...await controlStripeMigrations(), ...await controlAdminMigrations()]
     .map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))]
 }
 
@@ -143,6 +146,34 @@ async function inTransaction(connect, readOnly, work) {
 
 const oidOf = (roles, role, login) => roles.find(row => row.name === role && row.login === login)?.oid
 
+async function readWebPaymentReadAcl(client, role) {
+  requireState(role === WEB_ROLE, 'CONTROL_WEB_PAYMENT_ROLE')
+  const row = one(await client.query(`SELECT c.oid::text AS "tableOid",
+      (c.relowner = actor.oid AND c.relkind = 'r') AS "paymentOwnerMatches",
+      NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = web.oid) AS "directRole",
+      pg_catalog.has_table_privilege(web.oid, c.oid, 'SELECT') AS "tableSelect",
+      EXISTS (SELECT FROM pg_catalog.aclexplode(c.relacl) a
+        WHERE a.grantee = web.oid AND a.grantor = actor.oid AND a.privilege_type = 'SELECT' AND NOT a.is_grantable) AS "legacyGrant",
+      NOT pg_catalog.has_table_privilege(web.oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(c.relacl) a WHERE a.grantee = 0 OR
+          (a.grantee = web.oid AND (a.grantor <> actor.oid OR a.privilege_type <> 'SELECT' OR a.is_grantable))) AS "tableAclExact",
+      NOT EXISTS (SELECT FROM pg_catalog.pg_attribute col CROSS JOIN LATERAL pg_catalog.aclexplode(col.attacl) a
+        WHERE col.attrelid = c.oid AND col.attnum > 0 AND NOT col.attisdropped AND (a.grantee = 0 OR
+          (a.grantee = web.oid AND (a.grantor <> actor.oid OR a.is_grantable OR
+            a.privilege_type NOT IN ('SELECT','INSERT','UPDATE') OR
+            (a.privilege_type = 'SELECT' AND col.attname::text <> ALL($2::text[])))))) AS "columnAclExact",
+      (SELECT count(*) = cardinality($2::text[]) FROM pg_catalog.pg_attribute col
+        WHERE col.attrelid = c.oid AND col.attnum > 0 AND NOT col.attisdropped AND col.attname::text = ANY($2::text[])
+          AND pg_catalog.has_column_privilege(web.oid, c.oid, col.attnum, 'SELECT')) AS "selectCoverage"
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles actor ON actor.rolname = current_user
+    JOIN pg_catalog.pg_roles web ON web.rolname = $1 WHERE c.oid = 'public.payment_records'::regclass`,
+  [role, PAYMENT_SELECT_COLUMNS]), 'CONTROL_WEB_PAYMENT_ACL_DRIFT')
+  requireState(row.paymentOwnerMatches === true && row.directRole === true && row.tableAclExact === true &&
+    row.columnAclExact === true && row.selectCoverage === true && typeof row.tableSelect === 'boolean' &&
+    row.tableSelect === row.legacyGrant, 'CONTROL_WEB_PAYMENT_ACL_DRIFT')
+  return { tableOid: row.tableOid, mode: row.tableSelect ? 'legacy-table-select' : 'columns' }
+}
+
 async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
   const { db_oid: oid } = await checkedIdentity(client, admin, readOnly, databaseOid)
   const catalog = one(await client.query(catalogSql), 'CONTROL_CATALOG_COUNTS')
@@ -155,9 +186,10 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
       ...(later.some(row => firstOpenLifecycleMigrations.includes(row.filename)) && { lifecycle: 'pending' }) }
   }
   const { rows } = await client.query('SELECT filename, checksum FROM public.schema_migrations ORDER BY filename')
-  const lifecycleMigrations = later.filter(row => !stripeBillingMigrations.includes(row.filename))
+  const lifecycleMigrations = later.filter(row => !adminAclMigrations.includes(row.filename) && !stripeBillingMigrations.includes(row.filename))
   const stripeMigrations = later.filter(row => stripeBillingMigrations.includes(row.filename))
   const appliedStripe = rows.filter(row => stripeBillingMigrations.includes(row.filename))
+  const appliedAdmin = rows.filter(row => adminAclMigrations.includes(row.filename))
   requireState(appliedStripe.every((row, i) => row.filename === stripeMigrations[i]?.filename &&
     row.checksum === stripeMigrations[i]?.checksum), 'CONTROL_STRIPE_LEDGER_PARTIAL')
   const lifecycleExpected = lifecycleMigrations.length > 2
@@ -170,7 +202,11 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
       'CONTROL_FIRST_OPEN_LIFECYCLE_LEDGER_PARTIAL')
     lifecycle = appliedLifecycle === 0 ? 'pending' : appliedLifecycle === firstOpenLifecycleMigrations.length ? 'verified' : 'upgrade'
   }
-  await verifyFirstOpenRds0014Catalog(client, [...(lifecycleExpected ? lifecycleMigrations.slice(0, 2 + appliedLifecycle) : lifecycleMigrations), ...appliedStripe])
+  requireState(!appliedAdmin.length || appliedStripe.length === stripeBillingMigrations.length &&
+    appliedAdmin.every((row, i) => row.filename === adminAclMigrations[i] &&
+      row.checksum === later.find(expected => expected.filename === row.filename)?.checksum), 'CONTROL_ADMIN_ACL_LEDGER')
+  await verifyFirstOpenRds0014Catalog(client, [...(lifecycleExpected ? lifecycleMigrations.slice(0, 2 + appliedLifecycle) : lifecycleMigrations),
+    ...appliedStripe, ...appliedAdmin])
   const index = one(await client.query(readStripeIndexSql), 'CONTROL_STRIPE_ORDER_INDEX')
   const firstPurchasePredicate = index.predicate?.replace(/^\((.*)\)$/, '$1') === "order_type = 'new_subscription'::text"
   requireState(index.validKey === true && (firstPurchasePredicate ||
@@ -228,6 +264,9 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
     [logins.web.role, logins.stripe.role]), 'CONTROL_STRIPE_SIGNED_EVENT_ACL')
     requireState(signedEventAcl === true, 'CONTROL_STRIPE_SIGNED_EVENT_ACL')
   }
+  const paymentReadAcl = await readWebPaymentReadAcl(client, logins.web.role)
+  requireState(appliedStripe.length < stripeBillingMigrations.length || paymentReadAcl.mode === 'columns', 'CONTROL_WEB_PAYMENT_ACL_DRIFT')
+  const webAdminAclSha256 = appliedAdmin.length === adminAclMigrations.length ? await verifyWebAdministrationAcl(client, logins.web.role) : null
   if (appliedLifecycle >= 2) {
     const row = one(await client.query(`SELECT
       (SELECT count(*)::int FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'public.first_open_executions'::regclass
@@ -375,7 +414,7 @@ async function readCatalog(client, readOnly, logins, databaseOid, later = []) {
   requireState(roles.length === expected.length && migratorRoleOid &&
     Object.values(logins).every(pin => oidOf(roles, pin.role, true)), 'CONTROL_RUNTIME_ROLES_UNCONFIRMED')
   return { mode: 'verify', databaseOid: oid, migratorRoleOid, roleOids: Object.fromEntries(roles.map(role => [role.name, role.oid])),
-    appliedStripe: appliedStripe.length,
+    appliedStripe: appliedStripe.length, appliedAdmin: appliedAdmin.length, paymentReadAcl, webAdminAclSha256,
     ...(lifecycleExpected && { lifecycle, appliedLifecycle }) }
 }
 
@@ -559,7 +598,8 @@ export async function createControlAdapter({ config, scope, request, transport, 
   const acceptanceNonce = config.controlReceipt?.acceptanceNonce ?? managed?.acceptanceNonce
   const resourceMigrations = await controlResourceMigrations(target)
   const stripeMigrations = await controlStripeMigrations()
-  const later = [...resourceMigrations, ...stripeMigrations].map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))
+  const adminMigrations = await controlAdminMigrations()
+  const later = [...resourceMigrations, ...stripeMigrations, ...adminMigrations].map(({ filename, sql }) => ({ filename, checksum: migrationChecksum(sql) }))
   let migrationPlan
   async function assertNoUnresolvedLegacyExecution(client) {
     const row = one(await client.query(`SELECT NOT EXISTS (
@@ -803,6 +843,7 @@ export async function createControlAdapter({ config, scope, request, transport, 
               for (const sql of portableFirstPurchaseInstallStatements(binding, purchaseMode)) await client.query(sql)
             }
             for (const { sql } of stripeMigrations) await client.query(sql)
+            for (const { sql } of adminMigrations) await client.query(sql)
             await seedAcceptance(client, target, record, token, stamp)
             await registerRelease(client, actual.tenantRelease)
             const installed = await inspectCatalog(client, false, approved.environment, databaseOid, actual.tenantRelease)
@@ -814,7 +855,7 @@ export async function createControlAdapter({ config, scope, request, transport, 
         requireState(controlCatalogMatches(approved.catalog, actual.catalog), 'APPROVED_CONTROL_CATALOG_CHANGED')
         const needsFence = actual.legacyOpeningSource && !actual.legacyOpeningFence.installed
         const needsDrainAcl = actual.stripeDrain && !actual.stripeDrainAcl
-        if (needsFence || needsDrainAcl || actual.catalog.appliedStripe !== stripeMigrations.length ||
+        if (needsFence || needsDrainAcl || actual.catalog.appliedStripe !== stripeMigrations.length || !actual.catalog.webAdminAclSha256 ||
           ['absent', 'upgrade', 'mode-change'].includes(actual.catalog.purchase?.state) || ['pending', 'upgrade'].includes(actual.catalog.lifecycle) ||
           actual.catalog.releaseDirectory?.schema === 'absent' || actual.tenantRelease && actual.catalog.releaseDirectory?.record === 'absent') {
           await writeOnce('install-control-opening', approved, async () => {
@@ -848,7 +889,19 @@ export async function createControlAdapter({ config, scope, request, transport, 
                     [filename, migrationChecksum(sql), now()])
                 }
               }
+              if (catalog.paymentReadAcl.mode === 'legacy-table-select') {
+                await client.query('LOCK TABLE public.payment_records IN ACCESS EXCLUSIVE MODE')
+                requireState(hash(await readWebPaymentReadAcl(client, control.logins.web.role)) === hash(catalog.paymentReadAcl),
+                  'CONTROL_WEB_PAYMENT_ACL_DRIFT')
+                await client.query(`REVOKE SELECT ON TABLE public.payment_records FROM ${quote(WEB_ROLE)} RESTRICT`)
+                await client.query(PAYMENT_SELECT_SQL)
+              }
               for (const { filename, sql } of stripeMigrations.slice(catalog.appliedStripe)) {
+                await client.query(sql)
+                await client.query('INSERT INTO public.schema_migrations(filename, checksum, applied_at) VALUES ($1,$2,$3)',
+                  [filename, migrationChecksum(sql), now()])
+              }
+              for (const { filename, sql } of adminMigrations.slice(catalog.appliedAdmin)) {
                 await client.query(sql)
                 await client.query('INSERT INTO public.schema_migrations(filename, checksum, applied_at) VALUES ($1,$2,$3)',
                   [filename, migrationChecksum(sql), now()])
@@ -876,6 +929,7 @@ export async function createControlAdapter({ config, scope, request, transport, 
       requireState(hash(stripeDrain) === hash(actual.stripeDrain ?? null), 'STRIPE_DRAIN_READBACK_CHANGED')
       requireState(independent.mode === 'verify', 'CONTROL_LEDGER_READBACK')
       requireState(independent.appliedStripe === stripeMigrations.length, 'CONTROL_STRIPE_LEDGER_READBACK')
+      requireState(independent.webAdminAclSha256, 'CONTROL_ADMIN_ACL_READBACK')
       requireState(target.firstOpen?.enabled !== true || independent.lifecycle === 'verified', 'CONTROL_FIRST_OPEN_LIFECYCLE_READBACK')
       requireState(!target.firstOpen || independent.releaseDirectory?.schema === 'verified' &&
         (!actual.tenantRelease || independent.releaseDirectory.record === 'verified'), 'CONTROL_RELEASE_CATALOG_READBACK')
@@ -920,6 +974,7 @@ export async function createControlAdapter({ config, scope, request, transport, 
           ...(independent.lifecycle === 'verified' && { firstOpenLifecycleSha256:
             hash({ version: 'lifecycle/v4', environment: deploymentEnvironment.firstOpenEnvironment, tenantRelease }) }),
           migration0014ReadbackSha256: hash({ ...independent, ledger: actual.ledger }), secretBindingsSha256: hash(control.logins) } }
+      controlReceipt.evidence.webAdminAclSha256 = await webAdminReadinessDigest(controlReceipt, actual.ledger, independent.webAdminAclSha256)
       return result(true, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', { controlReceipt })
     } catch (error) {
       return result(false, 'CONTROL_SETUP_INCOMPLETE', describePlatformError(error))
@@ -929,18 +984,21 @@ export async function createControlAdapter({ config, scope, request, transport, 
 
 function controlCatalogMatches(expected, actual) {
   const { purchase: expectedPurchase, lifecycle: expectedLifecycle, appliedLifecycle: expectedCount, appliedStripe: expectedStripe,
-    releaseDirectory: expectedDirectory, ...expectedCatalog } = expected
+    releaseDirectory: expectedDirectory, paymentReadAcl: expectedAcl, webAdminAclSha256: expectedAdminAcl, appliedAdmin: expectedAdmin, ...expectedCatalog } = expected
   const { purchase: actualPurchase, lifecycle: actualLifecycle, appliedLifecycle: actualCount, appliedStripe: actualStripe,
-    releaseDirectory: actualDirectory, ...actualCatalog } = actual
+    releaseDirectory: actualDirectory, paymentReadAcl: actualAcl, webAdminAclSha256: actualAdminAcl, appliedAdmin: actualAdmin, ...actualCatalog } = actual
   const samePurchase = hash(expectedPurchase ?? null) === hash(actualPurchase ?? null) ||
     ['absent', 'upgrade', 'mode-change'].includes(expectedPurchase?.state) && actualPurchase?.state === 'verified' && expectedPurchase.sha256 === actualPurchase.sha256
   const sameDirectory = hash(expectedDirectory ?? null) === hash(actualDirectory ?? null) ||
     expectedDirectory?.record === 'absent' && actualDirectory?.schema === 'verified' &&
       (expectedDirectory.schema === 'absent' || actualDirectory.record === 'verified')
   return samePurchase && sameDirectory && (expectedStripe === actualStripe || actualStripe === stripeBillingMigrations.length) &&
+    (expectedAdmin === actualAdmin || actualAdmin === adminAclMigrations.length) && (!expectedAdminAcl || expectedAdminAcl === actualAdminAcl) &&
     (expectedLifecycle === actualLifecycle && expectedCount === actualCount ||
     ['pending', 'upgrade'].includes(expectedLifecycle) && actualLifecycle === 'verified') &&
-    (expected.mode === 'initialize' || hash(expectedCatalog) === hash(actualCatalog))
+    (expected.mode === 'initialize' || hash(expectedCatalog) === hash(actualCatalog) && (
+      hash(expectedAcl ?? null) === hash(actualAcl ?? null) || expectedAcl?.mode === 'legacy-table-select' &&
+      actualAcl?.mode === 'columns' && expectedAcl.tableOid === actualAcl.tableOid && actualStripe === stripeBillingMigrations.length))
 }
 
 export async function preparePlatformControlMain(argv = process.argv.slice(2)) {

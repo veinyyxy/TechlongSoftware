@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import test from "node:test";
 import ts from "typescript";
 import * as rds from "../db/postgres-rds-target.ts";
+import * as postgresError from "../db/postgres-error.ts";
 import * as environmentBinding from "../ops/platform-hosting-v1/first-open-environment.ts";
 import { portableFirstPurchaseCatalog, portableFirstPurchaseInstallStatements } from "../ops/platform-web-database-role-v1/sandbox-first-purchase-ddl.ts";
 import * as checkoutConfig from "../lib/purchases/sandbox-first-purchase-config.ts";
@@ -176,7 +177,8 @@ test("published first-purchase HTTP routes recover the same checkout in both env
     });
     const sandbox = { sandboxFirstPurchaseSelected: () => false };
     const apiResponse = await load("../lib/api/response.ts", {});
-    const http = await load("../lib/admin/http.ts", { "@/lib/api/response": apiResponse, "./management": { ManagementError } });
+    const http = await load("../lib/admin/http.ts", { "@/lib/api/response": apiResponse, "./management": { ManagementError },
+      "@/db/postgres-error": postgresError });
     const checkout = await load("../app/api/workspaces/[workspaceId]/purchase-orders/route.ts", {
       "@/lib/api/response": apiResponse,
       "@/lib/admin/http": http,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {load} from 'js-yaml';
 import {QUERIES} from '../ops/platform-web-database-v1/catalog.mjs';
-import {PROFILE,ROLE,TABLES,STATEMENTS,INSTALL_SQL,LOCK_SQL,SETTINGS,SCOPE,hash,canonical,
+import {PROFILE,ROLE,TABLES,TABLE_SELECT,PAYMENT_SELECT_COLUMNS,STATEMENTS,INSTALL_SQL,LOCK_SQL,SETTINGS,SCOPE,hash,canonical,
   assertBaseline,assertFresh,assertInstalled} from '../ops/platform-web-database-role-v1/contract.mjs';
 import {EFFECTIVE_SQL,assertEffective} from '../ops/platform-web-database-role-v1/effective.mjs';
 import {installTransaction,independentRead} from '../ops/platform-web-database-role-v1/install.mjs';
@@ -14,23 +14,25 @@ const grant=(privilege)=>({grantee:oid,grantor:'100',privilege,grantable:false})
 function catalog(){return {identity:{database:target.database,actor:target.actor,session_actor:target.actor,read_only:'on',server_version_num:'180006',
   actor_role:{oid:'100',createRole:true,super:false},candidate_role:null,database_metadata:{oid:'200',owner:'100',acl:[{grantee:'0',privilege:'CONNECT'},{grantee:'0',privilege:'TEMPORARY'}]}},
   relations:[...TABLES,'auth_invitations'].map((name,i)=>({schema:'public',name,oid:String(300+i),owner:'100',kind:'r',rls:false,forceRls:false,acl:[],
-    columns:(name==='user_credentials'?[...new Set([...PROFILE.credentialsSelectColumns,...PROFILE.credentialsUpdateColumns,'password_changed_at'])]:['id']).map(name=>({name,acl:[]}))})),
+    columns:(name==='user_credentials'?[...new Set([...PROFILE.credentialsSelectColumns,...PROFILE.credentialsUpdateColumns,'password_changed_at'])]:
+      name==='payment_records'?[...PAYMENT_SELECT_COLUMNS,'stripe_original_event_sha256']:['id']).map(name=>({name,acl:[]}))})),
   schemas:[{name:'public',owner:'100',acl:[{grantee:'0',privilege:'USAGE'}]},{name:'controller',owner:'100',acl:[]}],routines:[],memberships:[],defaultAcls:[],authTriggers:[]};}
 function installed(b=catalog()){
   const c=structuredClone(b);c.identity.candidate_role={oid,name:ROLE,login:false,super:false,inherit:false,createRole:false,createDb:false,replication:false,bypassRls:false,connectionLimit:5,hasRoleSettings:true};
-  for(const t of c.relations){const allowed=PROFILE.selectTables.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[];
-    t.acl.push(...allowed.map(grant));if(t.name==='user_credentials')for(const col of t.columns){
-      if(PROFILE.credentialsSelectColumns.includes(col.name))col.acl.push(grant('SELECT'));
-      if(PROFILE.credentialsUpdateColumns.includes(col.name))col.acl.push(grant('UPDATE'));}}
+  for(const t of c.relations){const allowed=TABLE_SELECT.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[];
+    t.acl.push(...allowed.map(grant));for(const col of t.columns){
+      if(t.name==='user_credentials'&&PROFILE.credentialsSelectColumns.includes(col.name)||
+         t.name==='payment_records'&&PAYMENT_SELECT_COLUMNS.includes(col.name))col.acl.push(grant('SELECT'));
+      if(t.name==='user_credentials'&&PROFILE.credentialsUpdateColumns.includes(col.name))col.acl.push(grant('UPDATE'));}}
   c.schemas[0].acl.push(grant('USAGE'));c.memberships.push({role:ROLE,roleOid:oid,member:target.actor,memberOid:'100',grantor:'100',admin:true,inherit:false,set:false});return c;
 }
 function effective(c=installed()){
   return {role_settings:{oid,connectionLimit:5,config:['search_path=pg_catalog, public, pg_temp']},database_privileges:{CONNECT:true,CREATE:false,TEMPORARY:true},
     schemas:c.schemas.map(s=>({name:s.name,USAGE:s.name==='public',CREATE:false})),relations:c.relations.map(t=>{
-      const allowed=PROFILE.selectTables.includes(t.name)?['SELECT']:t.name==='auth_sessions'?PROFILE.sessionPrivileges:[];
+      const allowed=t.acl.map(entry=>entry.privilege);
       return {schema:t.schema,name:t.name,kind:t.kind,table:Object.fromEntries(['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN'].map(p=>[p,allowed.includes(p)])),sequence:null,
-        columns:t.columns.map(col=>({name:col.name,...Object.fromEntries(['SELECT','INSERT','UPDATE','REFERENCES'].map(p=>[p,allowed.includes(p)||
-          (t.name==='user_credentials'&&((p==='SELECT'&&PROFILE.credentialsSelectColumns.includes(col.name))||(p==='UPDATE'&&PROFILE.credentialsUpdateColumns.includes(col.name))))]))}))};})};
+        columns:t.columns.map(col=>({name:col.name,...Object.fromEntries(['SELECT','INSERT','UPDATE','REFERENCES'].map(p=>
+          [p,allowed.includes(p)||col.acl.some(entry=>entry.privilege===p)]))}))};})};
 }
 function client({failStatement,commitError=false,hasRole=false}={}){
   const calls=[];let written=hasRole,readOnly=false,committed=hasRole;
@@ -51,12 +53,15 @@ const manifest=()=>({schema:'techlong/platform-web-nologin-review/v1',sourceComm
   baseline:{...BASELINE},baselineCatalogSha256:'c'.repeat(64),target,targetSha256:hash(canonical(target)),riskSha256:'d'.repeat(64),
   sourcePins:SOURCES.map(file=>({file,sha256:'e'.repeat(64)})),ciReceipt:{file:'F:/ChatGPT_workshop/techlong-platform-web-role-ci-123.json',runId:123,sha256:'f'.repeat(64)}});
 
-test('exact seven disabled-role statements, fixed tables and no password, LOGIN, PUBLIC/default grant or controller change',async()=>{
-  assert.equal(STATEMENTS.length,7);assert.equal(TABLES.length,15);assert.equal(SCOPE.metadataSelectsMax,23);assert.equal(SCOPE.awsCalls,0);
+test('disabled-role grants use a fixed payment projection and grant no password, LOGIN, PUBLIC/default or controller changes',async()=>{
+  assert.equal(STATEMENTS.length,8);assert.equal(TABLES.length,15);assert.equal(SCOPE.metadataSelectsMax,23);assert.equal(SCOPE.awsCalls,0);
   assert.match(STATEMENTS[0],/NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 5$/);
   assert.doesNotMatch(INSTALL_SQL,/\bPASSWORD\b|\bLOGIN\b|TO PUBLIC|DEFAULT PRIVILEGES|REVOKE|DROP|controller\./);
   assert.match(SETTINGS.at(-1),/createrole_self_grant=''/);assert.match(LOCK_SQL,/IN ACCESS SHARE MODE$/);
   assert.equal((await readFile(new URL('../ops/platform-web-database-role-v1/no-login.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n'),INSTALL_SQL);
+  const payments=effective().relations.find(row=>row.name==='payment_records');
+  assert.equal(payments.table.SELECT,false);
+  assert.equal(payments.columns.find(col=>col.name==='stripe_original_event_sha256').SELECT,false);
 });
 test('baseline and exact delta reject drift, extra grants, role membership and LOGIN',()=>{
   const b=catalog();assertBaseline(b);assertFresh(b,b);assertInstalled(installed(),b,oid);

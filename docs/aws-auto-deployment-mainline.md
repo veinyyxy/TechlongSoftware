@@ -2,9 +2,23 @@
 
 后续工作先遵守[执行手册：主线顺序、开窗门槛与禁止偏离](aws-auto-deployment-execution-runbook.md)。下方历史阶段文字保留追溯，不构成当前执行指令或批准。
 
-## 当前状态：SaaS 平台 Stripe 独立支付第二阶段
+## 当前状态：后台权限审核结案，0031 现场升级待批
 
-**当前检查点｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。251 项通过，失败、跳过及取消均为零。A01–A20、S01–S32、六组双 Web 竞争及双环境三单开通与三次续费均通过。真实部署另行授权，T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
+**验收结案｜SaaS 平台后台管理数据库权限修正及数据库替身字段存在性保护已完成，全部离线验收及独立审核通过。** 主线程完整复验 401 项通过，用户确认侧线程专项 81 项及额外独立反例通过。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-4)
+
+**唯一继续点｜已有 AWS SaaS 控制库无损增量升级至 0031，等待真实环境操作批准。** 现场版本以获准后的私网账本回读为准。应用镜像发布及 Web 更新单独批准。T4.2 已收尾，T4.3 正式切换继续暂停。 [0031 操作步骤](saas-platform-aws-deploy-and-delete.md#existing-control-upgrade-0031)
+
+**历史验收｜后台管理数据库权限第三轮修正。** 原 369 项通过，用户确认第三轮既有修复通过独立复核并核销。 [第三轮记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-3)
+
+**历史验收｜后台管理数据库权限第二轮修正。** 原 295 项逐名通过，合计 349 次通过，失败、跳过及取消均为零。 [历史记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix-2)
+
+**历史验收｜后台管理数据库权限第一轮修正。** 0031 及原 295 项离线结果保留。 [历史记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl-review-fix)
+
+**历史验收｜0030 后台管理数据库权限初版。** 原 288 项通过记录保留。 [原第 6.1 节记录](saas-first-open-ecs-migration-plan.md#platform-admin-database-acl)
+
+**历史验收｜`foundation:init` 0029 权限验收回滚已修复，离线验收通过。** 121 项通过。当时的继续点为另行授权后生成新的 `foundation:init` 预览。用户在本轮确认实际已升级 0029，并已发布 Stripe Web。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-0029-web-acl)
+
+**历史验收｜Stripe 第二阶段全部离线验收及独立审核通过。** 用户已确认审核结论。251 项通过，失败、跳过及取消均为零。A01–A20、S01–S32、六组双 Web 竞争及双环境三单开通与三次续费均通过。真实部署另行授权，T4.3 继续暂停。 [第 6.1 节](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-update-web-guard)
 
 **上一轮侧线程四项审核修正记录。** 249 项通过，失败、跳过及取消均为零。A01–A20、S01–S32 和三组双环境联测通过。 [第 6.1 节历史记录](saas-first-open-ecs-migration-plan.md#platform-stripe-phase2-side-review)
 

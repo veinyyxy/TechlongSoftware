@@ -1,4 +1,5 @@
 import { getDatabase } from "@/db";
+import { postgresErrorCode } from "@/db/postgres-error";
 import { ManagementError } from "@/lib/admin/management";
 import {
   getSubscription,
@@ -311,7 +312,7 @@ async function assertSubscriptionForInstance(
   productId: string,
   subscriptionId: string | null,
   status: AppInstanceStatus,
-): Promise<void> {
+): Promise<string | null> {
   if (!subscriptionId) {
     if (status === "active" && !canActivateAppInstance(null)) {
       throw new ManagementError(
@@ -320,7 +321,7 @@ async function assertSubscriptionForInstance(
         400,
       );
     }
-    return;
+    return null;
   }
 
   const subscription = await getSubscription(subscriptionId);
@@ -348,6 +349,7 @@ async function assertSubscriptionForInstance(
       400,
     );
   }
+  return subscription.status === "canceled" ? null : subscription.id;
 }
 
 export function syncWorkspaceAppInstanceStatusStatement(
@@ -481,7 +483,7 @@ export async function createAppInstance(
   input: AppInstanceInput,
   createdByUserId: string,
 ): Promise<AppInstanceView> {
-  await Promise.all([
+  const [, , currentSubscriptionId] = await Promise.all([
     assertWorkspaceExists(input.workspaceId),
     assertProductAssignable(input.productId),
     assertSubscriptionForInstance(
@@ -539,10 +541,10 @@ export async function createAppInstance(
       upsertWorkspaceProductEntitlementStatement({
         workspaceId: input.workspaceId,
         productId: input.productId,
-        currentSubscriptionId: input.subscriptionId,
+        currentSubscriptionId,
         appInstanceId: id,
         status:
-          input.status === "active"
+          input.subscriptionId && !currentSubscriptionId ? "ended" : input.status === "active"
             ? "active"
             : input.status === "suspended"
               ? "suspended"
@@ -552,7 +554,7 @@ export async function createAppInstance(
       syncWorkspaceAppInstanceStatusStatement(input.workspaceId, now),
     ]);
   } catch (error) {
-    if (error instanceof ManagementError) throw error;
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "APP_INSTANCE_CONFLICT",
       "实例路径或租户标识已经存在，请使用其他值。",
@@ -627,12 +629,13 @@ export async function updateAppInstance(
       400,
     );
   }
-  await Promise.all([
+  const requestedSubscriptionId = existing.currentSubscriptionId ?? input.subscriptionId;
+  const [, currentSubscriptionId] = await Promise.all([
     assertProductAssignable(input.productId, existing.productId),
     assertSubscriptionForInstance(
       input.workspaceId,
       input.productId,
-      existing.currentSubscriptionId ?? input.subscriptionId,
+      requestedSubscriptionId,
       input.status,
     ),
   ]);
@@ -667,11 +670,10 @@ export async function updateAppInstance(
       upsertWorkspaceProductEntitlementStatement({
         workspaceId: existing.workspaceId,
         productId: existing.productId,
-        currentSubscriptionId:
-          existing.currentSubscriptionId ?? existing.subscriptionId,
+        currentSubscriptionId,
         appInstanceId: existing.id,
         status:
-          input.status === "active"
+          requestedSubscriptionId && !currentSubscriptionId ? "ended" : input.status === "active"
             ? "active"
             : input.status === "suspended"
               ? "suspended"
@@ -681,7 +683,7 @@ export async function updateAppInstance(
       syncWorkspaceAppInstanceStatusStatement(existing.workspaceId, now),
     ]);
   } catch (error) {
-    if (error instanceof ManagementError) throw error;
+    if (postgresErrorCode(error) !== "23505") throw error;
     throw new ManagementError(
       "APP_INSTANCE_CONFLICT",
       "实例路径或租户标识已经存在，请使用其他值。",
@@ -704,10 +706,11 @@ export async function updateAppInstanceStatus(
   if (!existing) {
     throw new ManagementError("APP_INSTANCE_NOT_FOUND", "没有找到该应用实例。", 404);
   }
-  await assertSubscriptionForInstance(
+  const requestedSubscriptionId = existing.currentSubscriptionId ?? existing.subscriptionId;
+  const currentSubscriptionId = await assertSubscriptionForInstance(
     existing.workspaceId,
     existing.productId,
-    existing.currentSubscriptionId ?? existing.subscriptionId,
+    requestedSubscriptionId,
     status,
   );
   if (status === "active" && !isValidAppInstanceAccessUrl(existing.accessUrl)) {
@@ -732,11 +735,10 @@ export async function updateAppInstanceStatus(
     upsertWorkspaceProductEntitlementStatement({
       workspaceId: existing.workspaceId,
       productId: existing.productId,
-      currentSubscriptionId:
-        existing.currentSubscriptionId ?? existing.subscriptionId,
+      currentSubscriptionId,
       appInstanceId: existing.id,
       status:
-        status === "active"
+        requestedSubscriptionId && !currentSubscriptionId ? "ended" : status === "active"
           ? "active"
           : status === "suspended"
             ? "suspended"

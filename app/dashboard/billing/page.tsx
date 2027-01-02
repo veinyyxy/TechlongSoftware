@@ -216,10 +216,16 @@ export default async function BillingPage() {
               const renewable =
                 subscription.status === "active" ||
                 subscription.status === "past_due";
-              const purchasablePlan =
-                plan?.status === "active" &&
-                plan.productId === subscription.productId &&
-                plan.priceAmount > 0;
+              const paymentCandidate = legacyPayable || renewable;
+              let planIssue: string | undefined;
+              if (paymentCandidate) {
+                if (!plan || plan.productId !== subscription.productId) planIssue = "当前套餐配置无法核实，请联系平台管理员。";
+                else if (plan.productStatus !== "active") planIssue = "该产品已停用，无法在线付款或续费。";
+                else if (plan.status !== "active") planIssue = "当前套餐已停用，无法在线付款或续费。";
+                else if (renewable && (plan.templateStatus !== "active" || plan.templateVersionStatus !== "published")) {
+                  planIssue = "当前套餐的模板版本不可用，无法续费。";
+                } else if (plan.priceAmount <= 0) planIssue = "当前套餐没有可用的在线付款金额，请联系平台管理员。";
+              }
               return (
                 <article className="app-instance-card" key={subscription.id}>
                   <div className="app-instance-card-heading">
@@ -286,29 +292,25 @@ export default async function BillingPage() {
                     <div className="notice notice-danger compact-notice">
                       当前产品已停用，不能发起在线付款，请联系平台管理员。
                     </div>
-                  ) : legacyPayable && !plan ? (
-                    <div className="notice notice-danger compact-notice">
-                      当前套餐暂不可用，请联系平台管理员检查配置。
-                    </div>
-                  ) : legacyPayable && !purchasablePlan ? (
+                  ) : planIssue ? (
                     <div className="notice notice-warning compact-notice">
-                      当前套餐已停用或无需在线付款，请联系平台管理员确认付款方式。
+                      {planIssue}
                     </div>
-                  ) : (legacyPayable || renewable) && !onlinePaymentEnabled ? (
+                  ) : paymentCandidate && !onlinePaymentEnabled ? (
                     <div className="notice notice-warning compact-notice">
                       在线付款当前不可用（{stripePaymentDiagnostic()}）。请联系管理员办理人工付款。
                     </div>
-                  ) : (legacyPayable || renewable) && account.membership.role !== "owner" ? (
+                  ) : paymentCandidate && account.membership.role !== "owner" ? (
                     <div className="notice notice-warning compact-notice">
                       仅工作区 Owner 可以发起在线付款。
                     </div>
-                  ) : legacyPayable && plan && purchasablePlan ? (
+                  ) : legacyPayable && plan ? (
                     <CheckoutSubscriptionButton
                       endpoint={`/api/workspaces/${account.workspace.id}/checkout`}
                       planName={`${subscription.productName} · ${plan.name}`}
                       subscriptionId={subscription.id}
                     />
-                  ) : renewable && plan && purchasablePlan ? (
+                  ) : renewable && plan ? (
                     <div className="plan-card-actions">
                       <Link
                         className="button button-dark button-small"

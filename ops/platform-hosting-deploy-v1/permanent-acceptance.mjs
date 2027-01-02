@@ -65,7 +65,19 @@ export function validateControlReceiptTarget(receipt, target, control) {
 
 // The existing migration tool makes the transaction and its independent RDS readback.
 // Deploy only re-verifies the local plan and the operator-approved receipt binding.
-export async function bindControlReceipt({ receipt, scope, environment, control, target, requirePaymentReadiness = true }) {
+export async function requireWebAdminReadiness(receipt, target) {
+  const evidence = receipt?.evidence;
+  const { adminAclMigrations, webAdminReadinessDigest } = await import('./permanent-admin-acl.mjs');
+  requireEvidence(evidence?.controlLedgerVersion === adminAclMigrations.at(-1) &&
+    digest.test(evidence.webAdminAclSha256 ?? ''), 'CONTROL_ADMIN_ACL_READINESS');
+  const { controlApprovedLedger } = await import('./prepare-platform-control.mjs');
+  const ledger = await controlApprovedLedger(target, receipt.instance.host);
+  requireEvidence(evidence.controlLedgerSha256 === hash(ledger) && receipt.migrationBinding?.databaseOid &&
+    evidence.webAdminAclSha256 === await webAdminReadinessDigest(receipt, ledger), 'CONTROL_ADMIN_ACL_READINESS');
+}
+
+export async function bindControlReceipt({ receipt, scope, environment, control, target, requirePaymentReadiness = true,
+  requireAdminReadiness = false }) {
   if (receipt === undefined || receipt === null) return null;
   const { account, region, stackName } = scope;
   const binding = controlReceiptScope(scope);
@@ -96,6 +108,7 @@ export async function bindControlReceipt({ receipt, scope, environment, control,
   });
   requireEvidence(plan.engine === 160014 && plan.database === receipt.database && planSha256 === migration.planSha256 &&
     hash(migration.migration ?? null) === hash([plan.migration.filename, plan.migration.checksum]), 'CONTROL_MIGRATION_BINDING');
+  if (requireAdminReadiness) await requireWebAdminReadiness(receipt, target);
   const { databaseSwitchSha256, migration0014ReadbackSha256, secretBindingsSha256 } = evidence;
   let firstOpenEnvironment;
   let purchaseReady = false;

@@ -13,6 +13,7 @@ import { readFirstOpenInstallation } from '../ops/platform-hosting-v1/first-open
 import { createTenantPaymentAuthorizationStore } from './fixtures/first-open-payment-authorization.mjs';
 import { deliverIndependentPayment, payOverHttp, purchaseWithoutCatalogRelease, renewOverHttp } from './fixtures/separated-first-open-http.mjs';
 import { createSurvivingTenantEndpoints } from './fixtures/first-open-loopback-control.ts';
+import { readbackFaults } from './fixtures/first-open-entitlement-readback.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/first-open-web-child-process.mjs', import.meta.url));
 const defaultWebFixture = new URL('./fixtures/first-open-web-child-default-web.mjs', import.meta.url).href;
@@ -40,6 +41,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
   const webHosts = new Set();
   const webEnvironments = new WeakMap();
   const webDeployments = new WeakMap();
+  const webControls = new WeakMap();
   const tenantPayments = new WeakMap();
   const paymentStores = new Map();
   const missingCatalog = new Set();
@@ -87,7 +89,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       assert.equal(instances.has(paid.instanceId), false);
       assert.equal(paid.plan.region, region);
       const persisted = environment && await persistPortablePayment(paid, environment, deployed?.tenantRelease);
-      instances.set(paid.instanceId, { mode: `portable:${region}`, paid, persisted });
+      instances.set(paid.instanceId, { mode: `portable:${region}`, paid, persisted, fundingWeb: web });
       return true;
     }
     if (operation === 'portableFixtureReservation') {
@@ -268,7 +270,17 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       row.events.push(event);
       row.step = event.step;
       row.status = event.status === 'failed' || event.status === 'unknown' ? event.status : 'running';
+      if (deployed?.independentStripe && event.step === 'activation' && event.status === 'completed') {
+        assert.equal(await webControls.get(instances.get(row.instance).fundingWeb)('stripe-control-activation-confirm', row.id, event), true);
+      }
       return true;
+    }
+    if (operation === 'portableControlActivationCommit') {
+      const seed = instances.get(row.instance);
+      const { review } = seed.persisted;
+      assert.deepEqual(host, { executionId: row.id, instanceId: row.instance, workspaceId: review.workspaceId, subscriptionId: review.subscriptionId });
+      assert.equal(webEnvironments.get(seed.fundingWeb).environmentId, row.snapshot.environmentId);
+      return webControls.get(seed.fundingWeb)('stripe-control-activation-commit', host);
     }
     if (operation === 'portableActivated') {
       const [, receipt] = args;
@@ -374,6 +386,7 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       requests.set(id, { resolve, reject });
       send({ kind: 'command', id, action, args });
     });
+    webControls.set(host, control);
     const ready = defaultWeb ? (async () => {
       let last = '';
       for (let attempt = 0; attempt < 100; attempt++) {
@@ -772,6 +785,26 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       }
       const shown = await view(host, paid.instanceId);
       assert.equal(shown.execution.status, 'succeeded');
+      if (deployed?.independentStripe) {
+        const seed = instances.get(paid.instanceId);
+        const { review, release } = seed.persisted;
+        assert.deepEqual(row.paid.entitlement, { workspace_id: row.snapshot.workspaceId, product_id: release.productId,
+          current_subscription_id: review.subscriptionId, app_instance_id: row.portableReceipt.instanceId, status: 'pending' });
+        const readback = { workspace: review.workspaceId, product: release.productId, subscription: review.subscriptionId,
+          instance: row.portableReceipt.instanceId, execution: row.id };
+        const read = fault => webControls.get(seed.fundingWeb)('stripe-entitlement-readback', readback, fault);
+        await read();
+        t.diagnostic(`${region} B15 ${paid.instanceId}: independent committed entitlement, subscription, instance and execution verified`);
+        if (index === 0) {
+          const original = structuredClone(row.paid.entitlement);
+          for (const fault of Object.keys(readbackFaults)) {
+            await assert.rejects(read(fault), /B15|OFFLINE_ENTITLEMENT_READBACK_CONNECTION/, fault);
+            assert.deepEqual(row.paid.entitlement, original);
+            t.diagnostic(`${region} B15-FAULT ${fault}: rejected with original payment snapshot unchanged`);
+          }
+          await read();
+        }
+      }
       if (acceptedDeployments[region]) {
         assert.equal(shown.execution.id, row.id);
         assert.deepEqual(shown.events.map(({ step, status }) => `${step}:${status}`),
@@ -867,6 +900,11 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       const renewals = [];
       for (let cycle = 1; cycle <= 3; cycle++) renewals.push(await host.request('renew', first, cycle));
       const after = await measure();
+      assert.equal(before.state.entitlements.length, 3);
+      assert.deepEqual(after.state.entitlements, before.state.entitlements);
+      assert.equal(new Set(after.state.entitlements.map(row => JSON.stringify([row.workspace_id, row.product_id]))).size, 3);
+      assert.equal(new Set(after.state.entitlements.map(row => row.app_instance_id)).size, 3);
+      t.diagnostic(`${region} B15-RENEWAL three entitlements and exact bindings retained through three renewals`);
       assert.deepEqual(before.eventProofs, ['new_subscription', 'new_subscription', 'new_subscription']);
       assert.deepEqual(after.eventProofs.slice(before.eventProofs.length), ['renewal', 'renewal', 'renewal']);
       const deltas = Object.fromEntries(Object.entries(before.counts).filter(([, value]) => typeof value === 'number')
@@ -947,7 +985,8 @@ test('real Web fixture hosts launch one fixed child per approved order with pers
       assert.ok(duplicates.every(duplicate => duplicate.id === row.id));
       assert.equal(executions.size, beforeRace + 1);
       await waitFor(() => row.exit);
-      assert.equal(row.exit.code, 0);
+      assert.equal(row.exit.code, 0, JSON.stringify({ region, exit: row.exit,
+        web: competitors.map(replica => replica.diagnostic()), rpcErrors: errors.map(error => error.message) }));
       assert.equal(row.spawnCalls, 1);
       assert.equal(row.portableReceipt.claims, 1);
       if (deployed?.section8) assert.equal(row.claims, 1);

@@ -13,7 +13,7 @@ import { serverOptions } from '../ops/platform-hosting-v1/contract.mjs'
 import { readPlatformStripe } from '../lib/payments/platform-stripe-config.ts'
 import { createRdsPostgresDatabase } from '../db/postgres-rds.ts'
 import { CONTROL_RECEIPT_SCHEMA, controlReceiptScope } from '../ops/platform-hosting-deploy-v1/permanent-acceptance.mjs'
-import { permanentPurchaseDigest } from '../ops/platform-hosting-deploy-v1/permanent-purchase.mjs'
+import { permanentPurchaseDigest, stripeBillingMigrations } from '../ops/platform-hosting-deploy-v1/permanent-purchase.mjs'
 import { deployedStripe } from '../ops/platform-hosting-deploy-v1/platform-stripe-preparation.mjs'
 import { OWNER_TAG, platformStripePins, readPermanentTarget, TARGET_SCHEMA } from '../ops/platform-hosting-deploy-v1/permanent-target.mjs'
 import { renderFoundationWebExecutionPolicy, renderPermanentFirstOpenIamCandidate } from '../ops/aws-sandbox/first-open-web-iam-candidate.mjs'
@@ -35,6 +35,7 @@ import { firstOpenRdsControlGrantPlan, writerLifecycleClaimRead } from '../ops/a
 import { createEcsFirstOpenControlPorts } from '../lib/deployments/execution/ecs-first-open-runtime.ts'
 import { CLAIM_FIRST_ONBOARDING } from '../lib/deployments/first-onboarding.ts'
 import { cycleFixture } from './instance-release-cycle-fixture.ts'
+import { readbackFaults } from './fixtures/first-open-entitlement-readback.mjs'
 
 const exec = promisify(execFile)
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -124,11 +125,11 @@ async function scene(t) {
   const save = state => writeFile(statePath, JSON.stringify(state))
   await save(initial)
   const read = async () => JSON.parse(await readFile(statePath, 'utf8'))
-  async function run(file, args, expected = 0) {
+  async function run(file, args, expected = 0, extraEnv = {}) {
     const accepted = Array.isArray(expected) ? expected : [expected]
     try {
       const { stdout } = await exec(process.execPath, ['--experimental-strip-types', repo + file, ...args], {
-        cwd: root, env: { ...process.env, TECHLONG_PORTABILITY_TEST_STATE: statePath, TECHLONG_DELETE_MATERIALS_TEST_STATE: statePath },
+        cwd: root, env: { ...process.env, TECHLONG_PORTABILITY_TEST_STATE: statePath, TECHLONG_DELETE_MATERIALS_TEST_STATE: statePath, ...extraEnv },
         maxBuffer: 4 * 1024 * 1024, windowsHide: true,
       })
       assert.ok(accepted.includes(0), stdout)
@@ -279,11 +280,18 @@ async function syntheticReceipt(raw, state) {
   const { scope, rds } = readPermanentTarget(raw)
   const migrationBinding = { host: state.host, databaseOid: '16414', migratorRoleOid: '17734', approvedUntil: '2026-12-31T12:00:00.000Z' }
   const { plan, planSha256 } = await planFirstOpenRds0014(migrationBinding, { region: scope.region, instanceId: rds.identifier, caSha256: rds.ca.sha256 })
-  return { schema: CONTROL_RECEIPT_SCHEMA, scope: controlReceiptScope(scope), stackId: state.stackIds.platform, database: 'techlong_control',
+  const receipt = { schema: CONTROL_RECEIPT_SCHEMA, scope: controlReceiptScope(scope), stackId: state.stackIds.platform, database: 'techlong_control',
     instance: { identifier: rds.identifier, resourceId: state.dbi, host: state.host, port: 5432, engineVersion: '16.14' },
     logins: raw.control.logins, migrationBinding, migration: { outcome: 'applied', planSha256, migration: [plan.migration.filename, plan.migration.checksum] },
     evidence: { databaseSwitchSha256: hash('synthetic control cutover'), migration0014ReadbackSha256: hash('synthetic ledger readback'),
       secretBindingsSha256: hash(raw.control.logins) }, record }
+  const { controlApprovedLedger } = await import('../ops/platform-hosting-deploy-v1/prepare-platform-control.mjs')
+  const { webAdminReadinessDigest } = await import('../ops/platform-hosting-deploy-v1/permanent-admin-acl.mjs')
+  const ledger = await controlApprovedLedger(readPermanentTarget(raw), state.host)
+  receipt.evidence.controlLedgerSha256 = hash(ledger)
+  receipt.evidence.controlLedgerVersion = ledger.at(-1).filename
+  receipt.evidence.webAdminAclSha256 = await webAdminReadinessDigest(receipt, ledger)
+  return receipt
 }
 
 const deploy = 'deploy.mjs', retire = 'delete-platform.mjs'
@@ -1700,6 +1708,177 @@ function verifyPrivateInitCleanup(state, environment) {
   assert.ok(!state.calls.some(call => /(?:delete-db-instance|delete-stack|delete-network-interface|detach-network-interface|create-service|create-cluster|create-nat-gateway)$/.test(call.operation)))
 }
 
+test('C01–C10, C14: Web plan rejects historical or changed administrative readiness before writes', { timeout: 240_000 }, async t => {
+  const { io, folder } = await privateInitScene(t)
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const config = (await io.runNpm(folder, 'foundation:config', '--out', join(folder, 'deploy-web.json'))).output
+  const ready = JSON.parse(await readFile(config, 'utf8'))
+  const candidate = join(folder, 'deploy-web-old.json')
+  const before = await io.read()
+  const noWrite = async () => {
+    const after = await io.read()
+    assert.deepEqual(writes(after), writes(before))
+    for (const id of Object.keys(before.environments)) assert.equal(after.environments[id].controlSim?.writes, before.environments[id].controlSim?.writes)
+  }
+  const evidenceError = 'PLATFORM_PERMANENT_CONTROL_ADMIN_ACL_READINESS'
+  const targetError = 'PLATFORM_PERMANENT_CONTROL_RECEIPT_TARGET'
+  for (const [id, mutate, error] of [
+    ['C01', receipt => { receipt.evidence.controlLedgerVersion = '0029_stripe_signed_payment_event.sql'; delete receipt.evidence.webAdminAclSha256 }, evidenceError],
+    ['C02', receipt => { delete receipt.evidence.webAdminAclSha256 }, evidenceError],
+    ['C03', receipt => { receipt.evidence.webAdminAclSha256 = 'a'.repeat(64) }, evidenceError],
+    ['C04', receipt => { receipt.scope.account = '111111111111' }, targetError],
+    ['C05', receipt => { receipt.logins.web.role = receipt.logins.stripe.role }, targetError],
+    ['C06', receipt => { receipt.evidence.controlLedgerSha256 = '1'.repeat(64) }, evidenceError],
+    ['C07', receipt => { receipt.evidence.webAdminAclSha256 = hash('0029 plus changed grants') }, evidenceError],
+    ['C08', receipt => { receipt.evidence.webAdminAclSha256 = hash('0030 trigger bodies only') }, evidenceError],
+  ]) {
+    const changed = structuredClone(ready)
+    mutate(changed.controlReceipt)
+    await writeFile(candidate, JSON.stringify(changed))
+    assert.equal((await io.plan(deploy, candidate, 2)).code, error, id)
+    if (id === 'C01') {
+      const receipt = join(folder, 'control-readiness.json')
+      const original = await readFile(receipt, 'utf8')
+      try {
+        await writeFile(receipt, JSON.stringify(changed.controlReceipt))
+        await assert.rejects(io.runNpm(folder, 'foundation:config', '--web', '--out', join(folder, 'deploy-web-blocked.json')),
+          e => e.stdout.includes(evidenceError) || e.stderr.includes(evidenceError))
+      } finally { await writeFile(receipt, original) }
+    }
+    await noWrite()
+    t.diagnostic(`${id}: ${error}; CloudFormation/ECS/SQL/delete writes=0`)
+  }
+  const approved = await io.plan(deploy, config)
+  assert.ok(approved.manifest.details.web, 'C09')
+  assert.equal((await io.apply(deploy, candidate, approved, 2)).code, 'APPROVED_PLAN_MISMATCH', 'C14')
+  await noWrite()
+  assert.equal((await io.apply(deploy, config, approved)).outcome, 'DEPLOYED')
+  const repeat = await io.plan(deploy, config)
+  assert.equal((await io.apply(deploy, config, repeat)).outcome, 'ALREADY_READY', 'C10')
+})
+
+test('review C07/C08: immutable valid receipt rejects real contract mutations and separate database drift', { timeout: 300_000 }, async t => {
+  const { io, folder, current, config } = await privateInitScene(t)
+  const { aclMutations, mutateAclSql } = await import('./fixtures/admin-acl-contract-mutations.mjs')
+  const { applyWebGrants, readWebGuard, webLogin, webhookLogin } = await import('./fixtures/control-web-acl.mjs')
+  const { INSTALL_SQL } = await import('../ops/platform-web-database-role-v1/contract.mjs')
+  const { adminAclPolicy, adminAclMigrations, webAdminReadinessDigest } = await import('../ops/platform-hosting-deploy-v1/permanent-admin-acl.mjs')
+  await io.initNpm(folder)
+  assert.equal((await io.initNpm(folder, ['--apply'])).databaseReady, true)
+  const web = (await io.runNpm(folder, 'foundation:config', '--web')).output
+  const readiness = join(folder, 'control-readiness.json')
+  const original = await readFile(readiness, 'utf8'), webBytes = await readFile(web, 'utf8')
+  const stable = await io.read()
+  const baselineCalls = writes(stable)
+  const catalogWrites = current(stable).controlSim.writes
+  const revisions = [...stripeBillingMigrations, ...adminAclMigrations]
+  const canonical = Object.fromEntries(await Promise.all(revisions.map(async filename => [filename,
+    await readFile(new URL('../db/postgres-migrations/' + filename, import.meta.url), 'utf8')])))
+  const loader = new URL('./fixtures/admin-acl-contract-mutations.mjs', import.meta.url).href
+  const originalPolicy = await adminAclPolicy()
+  const checkedTables = new Set(originalPolicy.grants.map(row => row.table))
+  const identity = ({ table, column, operation }) => [table, column, operation].join(':')
+  const directKey = row => [identity(row), row.grantee, row.grantor, Boolean(row.grantable)].join(':')
+  const diff = (first, second) => {
+    const existing = new Set(second.map(directKey))
+    return first.filter(row => !existing.has(directKey(row)))
+  }
+  const replay = sources => {
+    const grants = []
+    for (const sql of [INSTALL_SQL, ...revisions.map(file => sources[file])]) applyWebGrants(grants, sql)
+    return grants
+  }
+  const originalCatalog = current(stable).controlSim
+  const replayed = replay(canonical)
+  const webKeys = grants => grants.filter(row => checkedTables.has(row.table) && row.grantee === webLogin).map(identity).sort()
+  const approvedKeys = originalPolicy.grants.map(identity).sort()
+  const scopes = ['C07 plan status UPDATE', 'C07 plan updated_at UPDATE', 'C07 payment reference UPDATE', 'C07 entitlement status UPDATE']
+  const omitted = ['plans:status:UPDATE', 'plans:updated_at:UPDATE', 'payment_records:reference:UPDATE', 'workspace_product_entitlements:status:UPDATE']
+  await t.test('review C07/C08 clean catalog matches the formally initialized receipt', async sub => {
+    assert.deepEqual(webKeys(replayed), approvedKeys, 'effective Web grants replayed from the production migration order')
+    assert.deepEqual(webKeys(originalCatalog.webAdministrationGrants), approvedKeys, 'effective Web grants installed by foundation:init')
+    const rejected = originalCatalog.webAdministrationGrants.filter(row => checkedTables.has(row.table) &&
+      (row.grantee === 'PUBLIC' || row.grantee === webLogin && (row.grantor !== 'techlongadmin' || row.grantable)))
+    assert.deepEqual(rejected, [])
+    assert.deepEqual(diff(replayed.filter(row => row.grantee !== webLogin), originalCatalog.webAdministrationGrants), [],
+      'migration grants to other recorded roles must match the initialized catalog')
+    const readback = await io.plan('prepare-platform-control.mjs', config)
+    assert.equal(readback.code, undefined)
+    assert.equal((await io.plan(deploy, web)).code, undefined)
+    const receipt = JSON.parse(original)
+    assert.equal(await webAdminReadinessDigest(receipt, originalCatalog.ledger, originalPolicy.contractSha256), receipt.evidence.webAdminAclSha256)
+    assert.deepEqual(writes(await io.read()), baselineCalls)
+    sub.diagnostic('ACL-BASELINE ' + JSON.stringify({ grants: approvedKeys.length, missing: 0, extra: 0, unauthorizedGrants: rejected.length,
+      sources: ['INSTALL_SQL', ...revisions], grantor: 'techlongadmin', grantable: false, contractSha256: originalPolicy.contractSha256,
+      controlReadback: 'PASS', webPlan: 'PASS' }))
+  })
+  for (const [index, [name, [filename]]] of Object.entries(aclMutations).entries()) await t.test(name, async sub => {
+    const childEnv = { NODE_OPTIONS: `--import=${loader}`, TECHLONG_OFFLINE_ACL_MUTATION: name }
+    if (index === 0) {
+      const { stdout } = await exec(process.execPath, ['--input-type=module', '-e', `import { adminAclPolicy } from './ops/platform-hosting-deploy-v1/permanent-admin-acl.mjs';
+        const { grants, contractSha256 } = await adminAclPolicy(); console.log(JSON.stringify({ count: grants.length, contractSha256 }));`],
+      { cwd: root, env: { ...process.env, ...childEnv }, windowsHide: true })
+      const variant = JSON.parse(stdout)
+      assert.equal(variant.count, originalPolicy.grants.length - 1)
+      assert.notEqual(variant.contractSha256, originalPolicy.contractSha256)
+      sub.diagnostic(`effective grants ${originalPolicy.grants.length} → ${variant.count}; recalculated contract changed`)
+    }
+    const output = join(folder, 'deploy-web-blocked-' + index + '.json')
+    const expected = 'PLATFORM_PERMANENT_CONTROL_ADMIN_ACL_READINESS'
+    const rejectedConfig = await io.run('build-permanent-foundation-config.mjs', [folder, '--web', '--out', output], 1, childEnv)
+    assert.equal(rejectedConfig.code, expected)
+    assert.equal(rejectedConfig.awsRequests, 0)
+    await assert.rejects(readFile(output), { code: 'ENOENT' })
+    assert.equal((await io.run(deploy, ['plan', '--config', web, '--offline-adapter', adapter,
+      '--out', join(folder, 'blocked-web-plan-' + index + '.json')], 2, childEnv)).code, expected)
+
+    const copy = await io.read()
+    const database = current(copy).controlSim
+    const changed = { ...canonical, [filename]: mutateAclSql(name, canonical[filename]) }
+    if (name.startsWith('C07')) {
+      const mutated = replay(changed)
+      const removed = diff(replayed, mutated)
+      const added = diff(mutated, replayed)
+      assert.deepEqual(diff(removed, database.webAdministrationGrants), [])
+      assert.deepEqual(diff(added, database.webAdministrationGrants), added)
+      const named = scopes.indexOf(name)
+      const expectedRemoved = named !== -1 ? [omitted[named]] : name === 'C07 wrong role'
+        ? originalPolicy.grants.filter(row => row.table === 'plans' && row.column && ['INSERT', 'UPDATE'].includes(row.operation)).map(identity) : []
+      const expectedAdded = name === 'C07 sensitive column' ? [['users:is_platform_admin:UPDATE', webLogin]]
+        : name === 'C07 whole table' ? [['users::UPDATE', webLogin]]
+          : name === 'C07 PUBLIC table' ? [['users::SELECT', 'PUBLIC']]
+            : name === 'C07 wrong role' ? expectedRemoved.map(key => [key, webhookLogin]) : []
+      assert.deepEqual(removed.map(row => [identity(row), row.grantee]).sort(), expectedRemoved.map(key => [key, webLogin]).sort())
+      assert.deepEqual(added.map(row => [identity(row), row.grantee]).sort(), expectedAdded.sort())
+      assert.ok([...removed, ...added].every(row => row.grantor === 'techlongadmin' && !row.grantable))
+      database.webAdministrationGrants = [...diff(database.webAdministrationGrants, removed), ...added]
+      assert.deepEqual(diff(database.webAdministrationGrants, originalCatalog.webAdministrationGrants), added)
+      assert.deepEqual(diff(originalCatalog.webAdministrationGrants, database.webAdministrationGrants), removed)
+      sub.diagnostic('ACL-MUTATION ' + JSON.stringify({ name, removed, added }))
+    } else {
+      database.webAdministrationGuard = readWebGuard(changed['0030_platform_web_administration.sql'] + '\n' + changed['0031_platform_web_administration_review.sql'])
+      assert.notDeepEqual(database.webAdministrationGuard, originalCatalog.webAdministrationGuard)
+    }
+    await io.save(copy)
+    try {
+      const denied = await io.plan('prepare-platform-control.mjs', config, 2)
+      assert.equal(denied.code, name.startsWith('C07') ? 'CONTROL_ADMIN_ACL_READBACK' : 'CONTROL_ADMIN_ACL_GUARD')
+      assert.equal(denied.controlReceipt, undefined)
+      const after = await io.read()
+      assert.deepEqual(writes(after), baselineCalls)
+      assert.equal(current(after).controlSim.writes, catalogWrites)
+      assert.equal(await readFile(readiness, 'utf8'), original)
+      assert.equal(await readFile(web, 'utf8'), webBytes)
+      sub.diagnostic(`${expected}; ${denied.code}; provider/SQL writes and Web receipts=0, receipts unchanged`)
+    } finally { await io.save(stable) }
+  })
+  assert.equal((await io.plan('prepare-platform-control.mjs', config)).code, undefined)
+  assert.equal((await io.plan(deploy, web)).code, undefined)
+  assert.equal(await readFile(readiness, 'utf8'), original)
+  assert.deepEqual(writes(await io.read()), baselineCalls)
+})
+
 test('recover-acceptance resumes the exact pending Web plan without publishing Web again', { timeout: 330_000 }, async t => {
   const { io, folder, target, current } = await privateInitScene(t)
   await io.initNpm(folder)
@@ -1876,7 +2055,7 @@ test('Stripe S21–S32 incrementally upgrades a recovered legacy Web deployment 
   assert.equal(control.createdSecrets, 0)
   assert.equal(control.policyWrites, 0)
   const initPreview = await io.initNpm(folder)
-  const expectedMigrations = ['0025','0026','0027','0028','0029']
+  const expectedMigrations = ['0025','0026','0027','0028','0029','0030','0031']
   assert.deepEqual(initPreview.plan.live.ledger.slice(14).map(row => row.filename.slice(0, 4)), expectedMigrations)
   const beforeMigration = await io.read()
   current(beforeMigration).privateInit.loseResult = true
@@ -2567,7 +2746,7 @@ test('foundation:init from PowerShell materials recovers a lost start and commit
   const finished = await io.read()
   const initialized = current(finished)
   assert.equal(initialized.controlSim.writes, 1)
-  assert.equal(initialized.controlSim.ledger.length, 19)
+  assert.equal(initialized.controlSim.ledger.length, 21)
   assert.equal(finished.calls.filter(row => row.operation === 'ecs:run-task').length, 2)
   verifyPrivateInitCleanup(finished, initialized)
   const webPath = join(folder, 'deploy-web.json')
@@ -2792,17 +2971,224 @@ test('foundation:init applies the approved existing control database lifecycle u
   await writeFile(join(directory, 'deploy-control.json'), JSON.stringify(config))
   await io.save(state)
   const preview = await io.initNpm(directory)
-  assert.equal(preview.plan.live.ledger.length, 29)
+  assert.equal(preview.plan.live.ledger.length, 31)
   const result = await io.initNpm(directory, ['--apply'])
   assert.equal(result.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
   const final = await io.read()
   const db = final.environments[io.byName('second')]
   assert.equal(db.controlSim.writes, baseline.writes + 1)
   assert.deepEqual(db.controlSim.ledger.filter(row => baseline.ledger.some(old => old.filename === row.filename)), baseline.ledger)
-  assert.equal(db.controlSim.ledger.length, 29)
+  assert.equal(db.controlSim.ledger.length, 31)
   assert.deepEqual(db.controlSim.record, baseline.record)
   assert.deepEqual(db.controlSim.session, baseline.session)
   verifyPrivateInitCleanup(final, db)
+})
+
+test('foundation:init upgrades 0028 with the observed legacy Web payment table SELECT', { timeout: 300_000 }, async t => {
+  const { io, folder, current, config } = await privateInitScene(t)
+  const web = 'techlong_platform_web_acceptance_v1', webhook = 'techlong_sandbox_first_purchase_webhook'
+  const signed = 'stripe_original_event_sha256'
+  await io.initNpm(folder)
+  await io.initNpm(folder, ['--apply'])
+  const seeded = await io.read()
+  const legacy = current(seeded).controlSim
+  assert.equal(legacy.paymentAcl.table.length, 0)
+  assert.equal(legacy.paymentAcl.columns.filter(row => row.grantee === web && row.privilege === 'SELECT').length, 17)
+  assert.deepEqual(legacy.paymentAcl.columns.filter(row => row.column === signed).map(row => [row.grantee, row.privilege]),
+    [[webhook, 'SELECT'], [webhook, 'UPDATE']])
+  t.diagnostic('Empty control catalog initialized with 17 Web payment SELECT column grants, no table SELECT and Webhook-only signed digest')
+  assert.equal(legacy.ledger.pop().filename, '0031_platform_web_administration_review.sql')
+  assert.equal(legacy.ledger.pop().filename, '0030_platform_web_administration.sql')
+  assert.equal(legacy.ledger.pop().filename, '0029_stripe_signed_payment_event.sql')
+  delete legacy.stripeSignedEventAcl
+  delete legacy.stripeSignedPurchaseExecute
+  legacy.paymentAcl = { owner: 'techlongadmin', table: [{ grantor: 'techlongadmin',
+    grantee: web, privilege: 'SELECT', grantable: false }], columns: legacy.paymentAcl.columns.filter(row =>
+    row.column !== signed && !(row.grantee === web && row.privilege === 'SELECT')) }
+  legacy.paymentAcl.table.push({ grantor: 'techlongadmin', grantee: 'auditor', privilege: 'SELECT', grantable: false })
+  legacy.businessTables = controlHistory()
+  for (const [label, mutate] of [['other grantor', acl => { acl.table[0].grantor = 'other_owner' }],
+    ['grant option', acl => { acl.table[0].grantable = true }], ['PUBLIC', acl => { acl.table[0].grantee = 'PUBLIC' }],
+    ['membership', acl => { acl.member = true }], ['ownership drift', acl => { acl.owner = 'other_owner' }],
+    ['foreign column grant', acl => { acl.columns.push({ column: 'id', grantee: web, privilege: 'SELECT', grantor: 'other_owner' }) }]]) {
+    const drift = structuredClone(seeded)
+    mutate(current(drift).controlSim.paymentAcl)
+    await io.save(drift)
+    const blocked = await io.plan('prepare-platform-control.mjs', config, 2)
+    assert.equal(blocked.code, 'CONTROL_WEB_PAYMENT_ACL_DRIFT', label)
+    assert.equal(current(await io.read()).controlSim.writes, legacy.writes, label)
+  }
+  t.diagnostic('Six ACL drift cases blocked before SQL writes')
+  current(seeded).suppressSignedEventGrant = true
+  await io.save(seeded)
+  const failedPlan = await io.initNpm(folder)
+  const failure = await io.initNpm(folder, ['--apply', '--approve', failedPlan.approval], 2)
+  const rolledBack = await io.read()
+  assert.equal(failure.outcome, 'CONTROL_INIT_DATABASE_RESULT_UNCONFIRMED')
+  assert.equal(failure.cleanupComplete, true)
+  assert.equal(failure.webDeploymentAllowed, false)
+  assert.deepEqual(current(rolledBack).controlSim, legacy)
+  verifyPrivateInitCleanup(rolledBack, current(rolledBack))
+  const oldJournal = join(folder, `foundation-init.${failedPlan.approval}.journal.json`)
+  const oldBytes = await readFile(oldJournal)
+  const oldPlan = await readFile(join(folder, 'foundation-init.plan.json'))
+  const ambiguous = JSON.parse(oldBytes)
+  assert.deepEqual(ambiguous.attempts.map(row => [row.captured.result.code, row.captured.result.writes]),
+    [['CONTROL_STRIPE_SIGNED_EVENT_ACL', 1], ['CONTROL_INIT_RECOVERY_READ_ONLY', 0]])
+  ambiguous.attempts[1].captured.result.code = 'CONTROL_INIT_RECOVERY_STATE_UNCONFIRMED'
+  await writeFile(oldJournal, JSON.stringify(ambiguous))
+  assert.equal((await io.initNpm(folder, [], 2)).outcome, 'CONTROL_INIT_RESUME_REQUIRED')
+  await writeFile(oldJournal, oldBytes)
+  delete current(rolledBack).suppressSignedEventGrant
+  await io.save(rolledBack)
+  const plan = await io.initNpm(folder)
+  assert.equal(plan.outcome, 'CONTROL_INIT_PLAN')
+  assert.equal(plan.plan.previousRolledBackApproval, failedPlan.approval)
+  assert.notEqual(plan.approval, failedPlan.approval)
+  const archived = join(folder, 'history', 'objects', createHash('sha256').update(oldPlan).digest('hex'), 'foundation-init.plan.json')
+  assert.deepEqual(await readFile(archived), oldPlan)
+  assert.deepEqual(await readFile(oldJournal), oldBytes)
+  const result = await io.run('prepare-foundation-init.mjs', [folder, '--offline-adapter', adapter, '--apply', '--approve', plan.approval], [0,2])
+  const after = await io.read()
+  const db = current(after).controlSim
+  const journal = JSON.parse(await readFile(join(folder, `foundation-init.${plan.approval}.journal.json`), 'utf8'))
+  t.diagnostic(JSON.stringify({ outcome: result.outcome, cleanupComplete: result.cleanupComplete, databaseReady: result.databaseReady,
+    webDeploymentAllowed: result.webDeploymentAllowed, commits: db.writes - legacy.writes, ledger0029: db.ledger.some(row => row.filename.startsWith('0029')),
+    attempts: journal.attempts.map(row => row.captured.result?.code ?? row.captured.result?.outcome) }))
+  assert.equal(result.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(db.writes, legacy.writes + 1)
+  assert.deepEqual(db.ledger.slice(0, -3), legacy.ledger)
+  assert.equal(db.ledger.at(-3).filename, '0029_stripe_signed_payment_event.sql')
+  assert.equal(db.ledger.at(-2).filename, '0030_platform_web_administration.sql')
+  assert.equal(db.ledger.at(-1).filename, '0031_platform_web_administration_review.sql')
+  assert.equal(db.stripeSignedPurchaseExecute, true)
+  assert.deepEqual(controlHistoryReadback(db.businessTables, legacy.businessTables), controlHistoryReadback(legacy.businessTables))
+  assert.deepEqual([db.record, db.session], [legacy.record, legacy.session])
+  assert.deepEqual(db.paymentAcl.table, legacy.paymentAcl.table.filter(row => row.grantee !== web))
+  assert.deepEqual(db.paymentAcl.columns.filter(row => row.grantee === web && row.privilege !== 'SELECT'),
+    legacy.paymentAcl.columns.filter(row => row.grantee === web))
+  assert.equal(db.paymentAcl.columns.filter(row => row.grantee === web && row.privilege === 'SELECT').length, 17)
+  assert.deepEqual(db.paymentAcl.columns.filter(row => row.column === signed).map(row => [row.grantee, row.privilege]),
+    [[webhook, 'SELECT'], [webhook, 'UPDATE']])
+  const beforeRepeat = after.calls.filter(row => row.operation === 'ecs:run-task').length
+  assert.equal((await io.initNpm(folder, ['--apply', '--approve', plan.approval])).outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  const repeated = await io.read()
+  assert.equal(repeated.calls.filter(row => row.operation === 'ecs:run-task').length, beforeRepeat)
+  assert.equal(current(repeated).controlSim.writes, db.writes)
+  verifyPrivateInitCleanup(after, current(after))
+  t.diagnostic('Injected signed ACL failure: rollback=1, commits=0, recovery writes=0, both tasks cleaned. Replanned exact 0028 rollback: commits=1, same approval replay writes=0, new tasks=0.')
+})
+
+test('foundation:init upgrades an existing 0029 database to the verified Web administration ACL', { timeout: 240_000 }, async t => {
+  const { io, folder, config, current } = await privateInitScene(t)
+  const { applyWebGrants, effectivePrivilege, readWebGuard, webLogin } = await import('./fixtures/control-web-acl.mjs')
+  const originalSql = await readFile('db/postgres-migrations/0030_platform_web_administration.sql', 'utf8')
+  const reviewedSql = await readFile('db/postgres-migrations/0031_platform_web_administration_review.sql', 'utf8')
+  const [{ INSTALL_SQL }, stripe, settlement] = await Promise.all([
+    import('../ops/platform-web-database-role-v1/contract.mjs'),
+    readFile('db/postgres-migrations/0025_platform_stripe_billing.sql', 'utf8'),
+    readFile('db/postgres-migrations/0026_stripe_subscription_settlement.sql', 'utf8'),
+  ])
+  await io.initNpm(folder)
+  const empty = await io.initNpm(folder, ['--apply'])
+  assert.equal(empty.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  const seeded = await io.read()
+  const legacy = current(seeded).controlSim
+  assert.equal(legacy.ledger.pop().filename, '0031_platform_web_administration_review.sql')
+  assert.equal(legacy.ledger.pop().filename, '0030_platform_web_administration.sql')
+  assert.equal(legacy.ledger.at(-1).filename, '0029_stripe_signed_payment_event.sql')
+  legacy.webAdministrationGrants = []
+  applyWebGrants(legacy.webAdministrationGrants, `${INSTALL_SQL};${stripe};${settlement};GRANT SELECT ON public.subscription_purchase_orders TO ${webLogin};`)
+  delete legacy.webAdministrationGuard
+  legacy.businessTables = controlHistory()
+  legacy.businessTables.workspace_product_entitlements = [{ id: 'ent-history', workspace_id: 'ws', product_id: 'prod',
+    current_subscription_id: 'sub', app_instance_id: 'app-history', status: 'active' }]
+  assert.equal(effectivePrivilege(legacy.webAdministrationGrants, webLogin, 'plans', 'UPDATE', 'status'), false)
+  assert.equal(effectivePrivilege(legacy.webAdministrationGrants, webLogin, 'subscription_purchase_orders', 'SELECT'), true)
+  current(seeded).omitAdminStatusGrant = true
+  await io.save(seeded)
+  const denied = await io.initNpm(folder)
+  const failure = await io.initNpm(folder, ['--apply', '--approve', denied.approval], 2)
+  assert.equal(failure.cleanupComplete, true, JSON.stringify(failure))
+  assert.equal(failure.databaseReady, false)
+  const failed = await io.read()
+  assert.deepEqual(current(failed).controlSim, legacy)
+  const attempts = JSON.parse(await readFile(join(folder, `foundation-init.${denied.approval}.journal.json`), 'utf8')).attempts
+  assert.deepEqual(attempts.map(row => [row.captured.result.code, row.captured.result.writes]),
+    [['CONTROL_ADMIN_ACL_READBACK', 1], ['CONTROL_INIT_RECOVERY_READ_ONLY', 0]])
+  delete current(failed).omitAdminStatusGrant
+  current(failed).privateInit.loseResult = true
+  await io.save(failed)
+  const approved = await io.initNpm(folder)
+  assert.equal(approved.plan.previousRolledBackApproval, denied.approval)
+  const result = await io.initNpm(folder, ['--apply', '--approve', approved.approval])
+  assert.equal(result.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(result.temporaryTaskAttempts, 2)
+  const observed = await io.read()
+  const db = current(observed).controlSim
+  assert.equal(db.writes, legacy.writes + 1)
+  assert.deepEqual(db.ledger.slice(0, -2), legacy.ledger)
+  assert.equal(db.ledger.at(-1).filename, '0031_platform_web_administration_review.sql')
+  assert.deepEqual(db.businessTables, legacy.businessTables)
+  t.diagnostic('B19: historical entitlement and related business rows retained exactly')
+  assert.equal(effectivePrivilege(db.webAdministrationGrants, webLogin, 'plans', 'UPDATE', 'status'), true)
+  assert.equal(effectivePrivilege(db.webAdministrationGrants, webLogin, 'subscription_purchase_orders', 'SELECT'), false)
+  assert.equal(effectivePrivilege(db.webAdministrationGrants, webLogin, 'subscription_purchase_orders', 'SELECT', 'status'), true)
+  assert.equal((await io.initNpm(folder, ['--apply', '--approve', approved.approval])).outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED')
+  assert.equal(current(await io.read()).controlSim.writes, db.writes)
+  const changedDefinition = (source, original, replacement) => row => {
+    const changed = source.replace(original, replacement)
+    assert.notEqual(changed, source)
+    row.webAdministrationGuard = readWebGuard(changed)
+  }
+  const definitions = originalSql + '\n' + reviewedSql
+  const guardCode = 'CONTROL_ADMIN_ACL_GUARD'
+  for (const [mutate, code] of [
+    [row => { row.webAdministrationGuard.publicExecute = true }, 'CONTROL_ADMIN_ACL_GUARD'],
+    [row => { row.webAdministrationGrants.push({ grantee: 'PUBLIC', table: 'plans', operation: 'UPDATE', column: '', grantor: 'techlongadmin' }) }, 'CONTROL_ADMIN_ACL_READBACK'],
+    [row => { row.webAdministrationGrants.push({ grantee: webLogin, table: 'users', operation: 'UPDATE', column: 'is_platform_admin', grantor: 'techlongadmin' }) }, 'CONTROL_ADMIN_ACL_READBACK'],
+    [changedDefinition(definitions, "'user_credentials', 'auth_invitations', 'app_instances'", "'auth_invitations', 'app_instances'"), guardCode],
+    [changedDefinition(definitions, 'CREATE TRIGGER platform_web_business_write_guard BEFORE INSERT OR UPDATE', 'CREATE TRIGGER platform_web_business_write_guard BEFORE INSERT'), guardCode],
+    [changedDefinition(definitions, 'CREATE TRIGGER platform_web_business_write_guard BEFORE INSERT OR UPDATE', 'CREATE TRIGGER platform_web_business_write_guard BEFORE UPDATE'), guardCode],
+    [changedDefinition(definitions, "'user_credentials', 'auth_invitations', 'app_instances'", "'auth_sessions', 'auth_invitations', 'app_instances'"), guardCode],
+    [changedDefinition(definitions, '$admin_acl$;', "$admin_acl$;\nALTER TABLE public.user_credentials DISABLE TRIGGER platform_web_business_write_guard;"), guardCode],
+    [changedDefinition(definitions, /u\.is_platform_admin = 0(?=[\s\S]*\$entitlement_scope\$)(?![\s\S]*CREATE OR REPLACE FUNCTION public.guard_platform_web_business_write)/, 'u.is_platform_admin = 1'), guardCode],
+    [changedDefinition(definitions, 'IS DISTINCT FROM (pg_catalog.to_jsonb(OLD)', 'IS NOT DISTINCT FROM (pg_catalog.to_jsonb(OLD)'), guardCode],
+    [changedDefinition(definitions, /current_user <> 'techlong_platform_web_acceptance_v1'(?=[\s\S]*\$entitlement_scope\$)(?![\s\S]*CREATE OR REPLACE FUNCTION public.guard_platform_web_business_write)/, "current_user <> 'unrelated_login'"), guardCode],
+    [changedDefinition(definitions, "to_jsonb(NEW) - ARRAY['failed_attempts'", "to_jsonb(NEW) - ARRAY['password_hash', 'failed_attempts'"), guardCode],
+    [changedDefinition(definitions, 'CREATE TRIGGER workspace_entitlement_scope_guard BEFORE INSERT OR UPDATE', 'CREATE TRIGGER workspace_entitlement_scope_guard BEFORE INSERT'), guardCode],
+    [row => { row.webAdministrationGrants = row.webAdministrationGrants.filter(entry =>
+      !(entry.grantee === webLogin && entry.table === 'plans' && entry.operation === 'UPDATE' && entry.column === 'status')) }, 'CONTROL_ADMIN_ACL_READBACK'],
+    [row => { row.businessTables.workspace_product_entitlements[0].current_subscription_id = 'sub-manual' }, 'PLATFORM_ENTITLEMENT_SCOPE_DRIFT'],
+  ]) {
+    const drift = structuredClone(observed)
+    mutate(current(drift).controlSim)
+    await io.save(drift)
+    assert.equal((await io.plan('prepare-platform-control.mjs', config, 2)).code, code)
+    assert.equal(current(await io.read()).controlSim.writes, db.writes)
+  }
+  t.diagnostic('0030–0031: empty install; 0029 rollback writes=0; resumed upgrade commits=1, read-only recovery writes=0, repeat writes=0; trigger/ACL mutations and B20 historic scope drift rejected before writes')
+})
+
+test('foundation:init upgrades an original 0030 already applied without replaying it', { timeout: 240_000 }, async t => {
+  const { io, folder, current } = await privateInitScene(t)
+  const { readWebGuard } = await import('./fixtures/control-web-acl.mjs')
+  await io.initNpm(folder)
+  assert.equal((await io.initNpm(folder, ['--apply'])).databaseReady, true)
+  const legacy = await io.read()
+  const database = current(legacy).controlSim
+  assert.equal(database.ledger.pop().filename, '0031_platform_web_administration_review.sql')
+  database.webAdministrationGuard = readWebGuard(await readFile('db/postgres-migrations/0030_platform_web_administration.sql', 'utf8'))
+  await io.save(legacy)
+  const preview = await io.initNpm(folder)
+  const ready = await io.initNpm(folder, ['--apply', '--approve', preview.approval])
+  assert.equal(ready.outcome, 'CONTROL_READY_INDEPENDENTLY_VERIFIED', JSON.stringify(ready))
+  const verified = current(await io.read()).controlSim
+  assert.equal(verified.writes, database.writes + 1)
+  assert.deepEqual(verified.ledger.slice(0, -1), database.ledger)
+  assert.deepEqual(verified.webAdministrationGrants, database.webAdministrationGrants)
+  assert.deepEqual(verified.roles, database.roles)
+  t.diagnostic('original 0030 already applied: 0031 only; migration commits=1; existing grants, roles and prior ledger retained')
 })
 
 test('foundation:init supplements a completed legacy plan by digest and builds Web config offline', { timeout: 240_000 }, async t => {
@@ -3433,7 +3819,7 @@ test('control setup keeps the baseline in public and independently reads the tar
   const config = await io.materials(normal)
   const approved = await io.plan(control, config)
   assert.equal(approved.manifest.details.catalog.mode, 'initialize')
-  assert.equal(approved.manifest.details.ledger.length, 19)
+  assert.equal(approved.manifest.details.ledger.length, 21)
   const before = writes(await io.read()).length
   await io.fault('second', 'nonempty')
   assert.equal((await io.apply(control, config, approved, 2)).code, 'CONTROL_EMPTY_CATALOG_REQUIRED')
@@ -3469,7 +3855,7 @@ test('control setup keeps the baseline in public and independently reads the tar
     `Web ${deploymentEnvironment.platformDomain}。历史 Sandbox ${deploymentEnvironment.historicalSandboxStatus}。初始化写入 ${applied.writes}，复核写入 ${verified.writes}。`)
   assert.deepEqual(facts.unexpected, [])
   // Older installations retained the original full index after migration 0025.
-  database.ledger.splice(-4)
+  database.ledger = database.ledger.filter(row => row.filename < '0026')
   database.stripeIndex = 'all'
   delete database.stripeWebAcl
   delete database.stripeWebhookAcl
@@ -3495,7 +3881,7 @@ test('control setup keeps the baseline in public and independently reads the tar
   await io.save(migratedState)
   assert.equal((await io.plan(control, config, 2)).code, 'CONTROL_STRIPE_CONFIRMATION_ACL')
   upgraded.stripeConfirmationAcl = true
-  upgraded.ledger.splice(-2)
+  upgraded.ledger = upgraded.ledger.filter(row => row.filename < '0028')
   delete upgraded.stripeOriginalEventAcl
   delete upgraded.stripeReviewAcl
   await io.save(migratedState)
@@ -3516,7 +3902,9 @@ test('control setup keeps the baseline in public and independently reads the tar
     current[field] = original
   }
   t.diagnostic('0027 → 0028/0029: one upgrade commit, no repeat writes, history retained; missing Webhook or excess Web privilege rejected')
-  current.ledger.pop()
+  assert.equal(current.ledger.pop().filename, '0031_platform_web_administration_review.sql')
+  assert.equal(current.ledger.pop().filename, '0030_platform_web_administration.sql')
+  assert.equal(current.ledger.pop().filename, '0029_stripe_signed_payment_event.sql')
   delete current.stripeSignedEventAcl
   delete current.stripeSignedPurchaseExecute
   current.businessTables = controlHistory()
@@ -3734,7 +4122,7 @@ test('portable opening trusts only the target and observed bindings from the for
   const tool = 'prepare-platform-control.mjs'
   const config = await io.materials(normal)
   const plan = await io.plan(tool, config)
-  assert.equal(plan.manifest.details.ledger.length, 21)
+  assert.equal(plan.manifest.details.ledger.length, 23)
   const before = (await io.read()).environments[io.byName('second')].controlSim
   await io.fault('second', 'wrong-tenant-image')
   const rejected = await io.apply(tool, config, plan, 2)
@@ -3811,13 +4199,14 @@ test('portable opening trusts only the target and observed bindings from the for
   assert.ok(db.resourceMigration)
   assert.ok(db.resourceBindingRoutine)
   assert.equal(Object.keys(db.purchase.routines).length, 6)
-  assert.deepEqual(db.ledger.slice(-15).map(row => row.filename),
+  assert.deepEqual(db.ledger.slice(-17).map(row => row.filename),
     ['0015_first_open_resource_bindings.sql', '0016_first_open_write_resource_binding.sql',
       '0017_first_open_approval_snapshots.sql', '0018_tenant_payment_authorizations.sql',
       '0019_tenant_payment_authorization_registration.sql', '0020_tenant_retirements.sql', '0021_failed_tenant_retirements.sql',
       '0022_first_open_payment_reapproval.sql', '0023_first_open_writer_lifecycle_claim.sql',
       '0024_first_open_tenant_namespace.sql', '0025_platform_stripe_billing.sql', '0026_stripe_subscription_settlement.sql',
-      '0027_stripe_settlement_confirmation.sql', '0028_stripe_original_event_and_review.sql', '0029_stripe_signed_payment_event.sql'])
+      '0027_stripe_settlement_confirmation.sql', '0028_stripe_original_event_and_review.sql', '0029_stripe_signed_payment_event.sql',
+      '0030_platform_web_administration.sql', '0031_platform_web_administration_review.sql'])
   assert.ok(db.tenantPaymentAuthorization && db.tenantRetirements && db.failedTenantRetirementGuard)
   assert.ok(db.paymentRecovery && db.tenantNamespaceGuard && db.writerSelect['public.first_open_executions'].includes('approved_scope'))
   const { actual: claimFields } = await writerClaimFields()
@@ -4193,7 +4582,7 @@ async function verifyZeroOrderInstallations(t, independentStripe = false, upgrad
       assert.deepEqual(after.stacks.cell, platform.stacks.cell)
       assert.deepEqual(after.controlSim.releases, platform.controlSim.releases)
       assert.deepEqual(after.controlSim.ledger.slice(0, 24), platform.controlSim.ledger)
-      assert.deepEqual(after.controlSim.ledger.slice(24).map(row => row.filename.slice(0, 4)), ['0025','0026','0027','0028','0029'])
+      assert.deepEqual(after.controlSim.ledger.slice(24).map(row => row.filename.slice(0, 4)), ['0025','0026','0027','0028','0029','0030','0031'])
       const historyConfig = await read('deploy-control.json')
       const upgradedBilling = await inspectModeledHistory(io, historyConfig, historyConfig.scope)
       assert.deepEqual(controlHistoryReadback(upgradedBilling, platform.controlSim.businessTables), controlHistoryReadback(platform.controlSim.businessTables))
@@ -4205,7 +4594,7 @@ async function verifyZeroOrderInstallations(t, independentStripe = false, upgrad
       assert.equal(after.controlSim.writes, platform.controlSim.writes + 1)
       assert.deepEqual(after.controlFoundation.secrets, platform.controlFoundation.secrets)
       assert.equal(after.dbi, platform.dbi)
-      t.diagnostic(`${normal.region} upgraded existing Web; added 0025–0029 in one commit; shared state, releases, control logins and customer records retained`)
+      t.diagnostic(`${normal.region} upgraded existing Web; added 0025–0031 in one commit; shared state, releases, control logins and customer records retained`)
     }
     if (independentStripe) {
       const status = await io.stripeStatusNpm(dirname(config))
@@ -4270,6 +4659,10 @@ async function verifyZeroOrderInstallations(t, independentStripe = false, upgrad
     assert.ok(stdout.includes(`${bound.region} reused formal deployment ${hosting.taskDefinitionArn}`))
     if (independentStripe) assert.match(stdout, new RegExp(`INDEPENDENT_STRIPE_CHAIN {"region":"${bound.region}"`))
     if (independentStripe) {
+      const entitlements = stdout.split(/\r?\n/).filter(row => row.startsWith(`# ${bound.region} B15 `))
+      assert.equal(entitlements.length, 3)
+      assert.equal(new Set(entitlements).size, 3)
+      assert.equal(stdout.split(/\r?\n/).filter(row => row.startsWith(`# ${bound.region} B15-FAULT `)).length, Object.keys(readbackFaults).length)
       const prefix = `# ${bound.region} R11 two-Web-replicas executions=1 launches=1 claims=1 `
       const evidence = stdout.split(/\r?\n/).filter(row => row.startsWith(prefix))
       assert.equal(evidence.length, 1, `missing or duplicated A14 for ${bound.region}`)
@@ -4396,7 +4789,7 @@ async function verifyZeroOrderInstallations(t, independentStripe = false, upgrad
     row.includes('formal-tenant-handler=') || row.includes('authorized-tenant-payment=') ||
     row.includes('tenant-payment-denied=') || row.includes('sandbox-test-payment=') || row.includes('tenant-isolation') || row.includes('lifecycle-orders') ||
     row.includes('lifecycle-isolation') || row.includes('lifecycle-wait') || row.includes('native-baseline') || row.includes('expired-tenant-tls') ||
-    row.includes('INDEPENDENT_STRIPE_CHAIN') || row.includes('HISTORICAL_SUBSCRIPTION') || /# [a-z]+-[a-z]+-\d R\d\d\b/.test(row))) t.diagnostic(row.slice(2))
+    row.includes('INDEPENDENT_STRIPE_CHAIN') || row.includes('HISTORICAL_SUBSCRIPTION') || /# [a-z]+-[a-z]+-\d (?:R\d\d|B15)\b/.test(row))) t.diagnostic(row.slice(2))
 }
 
 test('both zero-order CLI installations carry their bound Web and tenant images through three dynamic openings',

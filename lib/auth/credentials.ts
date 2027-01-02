@@ -224,8 +224,8 @@ export async function registerAccount(input: {
       db
         .prepare(
           `INSERT INTO users (
-            id, email, name, status, is_platform_admin, created_at, updated_at
-          ) VALUES (?, ?, ?, 'active', 0, ?, ?)`,
+            id, email, name, status, created_at, updated_at
+          ) VALUES (?, ?, ?, 'active', ?, ?)`,
         )
         .bind(userId, email, input.name.trim(), now, now),
       db

@@ -215,9 +215,14 @@ export async function firstOpenLoopbackControl(input: LoopbackTarget & {
     if (tenantBackendRoot) {
       formalTenant = formalServer(input, certificatePem, privateKeyPem, jwtPublicKeyPem,
         input.readiness && { ...input.readiness, hmac: randomBytes(32).toString("hex") });
-      const listening = await listenInfo(formalTenant);
-      formalPublicPort = listening.publicPort;
-      return listening.port;
+      try {
+        const listening = await listenInfo(formalTenant);
+        formalPublicPort = listening.publicPort;
+        return listening.port;
+      } catch (error) {
+        formalTenant.kill();
+        throw error;
+      }
     }
     // The platform-only test suites do not install the tenant repository.
     server.listen(0, "127.0.0.1");
